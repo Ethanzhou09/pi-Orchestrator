@@ -33,15 +33,16 @@ Throughout the entire flow, internal planning drafts, tool-call chatter, and rew
 ## Features
 
 - **Dual-Path Intelligence**: Conversational questions and read-only codebase analyses are answered directly via `answer_directly` (zero executor calls), while tasks requiring edits, commands, or verification automatically route through `submit_plan` → Executor → `finish_review`.
-- **Evidence &amp; Revision Ledger**: Every host tool execution gets an immutable evidence ID (`E1..En`) tagged with a file-mutation revision (`rev`). Acceptance requires valid, current-revision, non-error evidence mapped to every criterion (`C1..Cn`).
+- **Evidence &amp; Revision Ledger**: Every host tool execution gets an immutable evidence ID (`E1..En`) tagged with a workspace revision (`rev`). `edit` and `write` track mutations via targeted file snapshots, while `bash` and custom/MCP tools use abortable Git-root or directory fingerprinting — conservatively advancing `rev` when a potentially mutating tool fails, throws, or triggers the large-repo circuit breaker. Acceptance requires valid, current-revision, non-error evidence mapped to every criterion (`C1..Cn`).
 - **Automated Repair Loop**: When verification reveals missing checks or failed assertions, the Reviewer sends only the unmet criteria back to the Executor (configurable `maxRepairRounds`, `0–5`, default `1`).
-- **Per-Role Context Budgeting**: The shared Pi session uses the smaller context window of the two models, while each Planner, Executor, and Reviewer call independently budgets against its own physical model window and output cap — compacting older tool outputs and preserving an index of dropped evidence before pruning history.
+- **Per-Role Context Budgeting &amp; Prompt-Cache Preservation**: The shared Pi session uses the smaller context window of the two models, while each Planner, Executor, and Reviewer call independently budgets against its own physical model window and output cap. Each stage uses an isolated `sessionId` and prefix-stable packing — compacting earlier tool outputs in batches only at high-water thresholds, preserving an index of dropped evidence, and safely folding unchanged large repeated reads when prior evidence remains intact.
 - **Crafted Interactive TUI**:
   - **Bilingual English &amp; Chinese UI**: defaults to English (`locale: "en"`), and supports switching to Chinese or OS-locale auto-detection at any time via `/orchestrator config lang en|zh|auto`, `PI_ORCHESTRATOR_LANG`, or `Ctrl+L` inside the role picker.
-  - **Dual-Column Fuzzy Picker** (`/orchestrator`): per-column live fuzzy filtering, thinking-level cycling (`Tab`), live capability &amp; pricing strips, shared window indicator, `Ctrl+X` role swap, `Ctrl+L` live language toggle, and mouse support.
-  - **Live Workflow Inspector** (`workflow.ts`): real-time stage stepper (`Plan ── Execute ── Review` / `规划 ── 执行 ── 验收`), nested tool activity, live token/context budget, and expanded (`Ctrl+O`) acceptance criteria matrix plus per-role token &amp; cost breakdown.
+  - **Dual-Column Fuzzy Picker** (`/orchestrator`): per-column live fuzzy filtering (blocking `Enter` save while either column has an active zero-match filter), thinking-level cycling (`Tab`), live capability &amp; pricing strips, shared window indicator, `Ctrl+X` role swap, `Ctrl+L` live language toggle, and mouse support.
+  - **Live Workflow Inspector** (`workflow.ts`): real-time stage stepper (`Plan ── Execute ── Review` / `规划 ── 执行 ── 验收`), live model-phase feedback (`waiting` → `generating` with elapsed time), nested tool activity, live token/context budget, and expanded (`Ctrl+O`) acceptance criteria matrix plus per-role token, cost, and **input cache hit rate** (`cacheRead / (input + cacheRead + cacheWrite)`) breakdown.
   - **Persistent Footer Status**: displays the active role pairing and thinking levels in the Pi status bar.
 - **Resilient Execution**:
+  - **Bounded Concurrent Reads**: independent built-in read-only tool batches (`read`, `grep`, `find`, `ls`) execute concurrently (up to 4) and commit evidence in deterministic call order.
   - Automatic exponential backoff retries (up to 2 attempts) for transient `429` / `5xx` / network errors.
   - Multi-step dynamic window shrinking on confirmed context-overflow errors.
   - **Graceful Steering**: sending a `steer` message mid-run aborts the current attempt cleanly (`steered` terminal status) and hands workspace context to the next replanned turn.
@@ -69,12 +70,12 @@ Run `/orchestrator` (or pick `orchestrator` in `/model` for the first time) to c
 | `Tab` | Cycle thinking level for the selected model (`off`, `minimal`, `low`, `medium`, `high`, …) |
 | `Ctrl+X` | Swap Planner and Executor models (re-validates thinking levels) |
 | `Ctrl+L` | Live-toggle UI language between English and Chinese (`en` ↔ `zh`) |
-| `Enter` | Save both roles to `orchestrator.json` and activate `orchestrator` |
+| `Enter` | Save both roles to `orchestrator.json` and activate `orchestrator` (blocked while either column has an active zero-match filter) |
 | `Esc` | Clear active column filter if non-empty; otherwise cancel without saving |
 
 ### Live Workflow &amp; Expanded Audit View
 
-During a run, Pi displays live progress (`Orchestrator is planning` / `Executor is working` / `Orchestrator is reviewing` + active tool). Press your tool-expand shortcut (`Ctrl+O` by default) to inspect the full timeline, nested tool trace, acceptance matrix, and per-role cost:
+During a run, Pi displays live progress (`Orchestrator is planning` / `Executor is working` / `Orchestrator is reviewing` + active tool or live model-phase status such as `waiting for response` → `generating` with elapsed time on long waits). Press your tool-expand shortcut (`Ctrl+O` by default) to inspect the full timeline, nested tool trace, acceptance matrix, and per-role token, cost, and input cache hit rate breakdown:
 
 <div align="center">
 <img src="docs/assets/tui-workflow.svg" alt="Pi Orchestrator Workflow View" width="92%" />
@@ -124,7 +125,7 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 | --- | --- |
 | `/orchestrator` | Open the dual-column role picker (TUI) or step-by-step selector (RPC) |
 | `/orchestrator <planner> <executor>` | Directly bind two `provider/model` IDs (e.g. `/orchestrator deepseek/deepseek-v4-pro deepseek/deepseek-flash`) |
-| `/orchestrator status` | Show active state, roles, thinking levels, shared context window, repair/timeout settings, and last task token &amp; cost breakdown |
+| `/orchestrator status` | Show active state, roles, thinking levels, shared context window, repair/timeout settings, and last task token, cost, and input cache hit rate breakdown |
 | `/orchestrator swap` | Swap the configured Planner and Executor models |
 | `/orchestrator config` | Interactively adjust `locale` (`auto`/`zh`/`en`), `maxRepairRounds` (`0–5`), and `deadlineSeconds` (`1–3600`) |
 | `/orchestrator config repair <n> timeout <s> lang <l>` | Update repair rounds, timeout, and/or UI language inline |
@@ -180,7 +181,7 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
 | `deadlineSeconds` | Integer `1–3600` | `600` | Total task timeout in seconds |
 | `locale` | `"en" \| "zh" \| "auto"` | `"en"` | UI display language (`"auto"` detects OS locale; `PI_ORCHESTRATOR_LANG=zh\|en` overrides for a single process) |
 
-*(Legacy `maxModelCalls` fields from older configs are automatically stripped on load/save.)*
+*(Unsupported schema versions other than `1` are rejected on both load and save without overwriting existing files; legacy `maxModelCalls` fields from older v1 configs are automatically stripped on load/save.)*
 
 ---
 
@@ -245,8 +246,8 @@ sequenceDiagram
 
 1. **Single Public Reply Boundary**: Pi's `message_update` streams assistant text directly to clients. To prevent private planning drafts or unverified executor claims from leaking into the session transcript, `extension.ts` routes normal turns through a deterministic local stream adapter (`provider.ts`) that emits only a `toolCall` to `orchestrate_run` and streams the final verified text only once after `orchestrate_run` returns. (`reason === "direct"` calls such as compaction bypass the adapter and route directly to the Executor model.)
 2. **Typed Internal Contracts (`contracts.ts`)**: Plain assistant text inside any internal stage never mutates state or finishes a stage — models must invoke `answer_directly`, `submit_plan`, `submit_work`, or `finish_review` (each validated via TypeBox).
-3. **Evidence &amp; Revision Integrity (`run.ts`)**: `write` and `edit` increment a monotonic `revision` counter. `checkReview()` blocks `verdict: "accept"` unless every criterion `C1..Cn` cites non-error evidence from the current revision and at least one post-edit read or command check exists.
-4. **Role-Isolated Context Budgeting (`context.ts`)**: `prepareRoleRequest()` calculates token budgets against each physical model's `contextWindow` and `maxTokens` (accounting for dense UTF-8/CJK text), keeping system instructions, current user prompt, handoff packet, and latest exchange intact while compacting earlier tool outputs and preserving an evidence header index before dropping history.
+3. **Evidence &amp; Revision Integrity (`evidence.ts`, `workspace.ts`, `criteria.ts`)**: `edit` and `write` track file mutations via targeted snapshots, while `bash` and custom/MCP tools use abortable Git-root-aware (with non-Git fallback and large-repo circuit-breaker) workspace fingerprinting — conservatively advancing `revision` when a potentially mutating tool fails, throws, or cannot be fingerprinted (`null`). `checkReview()` blocks `verdict: "accept"` unless every criterion `C1..Cn` cites non-error evidence from the current revision and at least one post-edit read or command check exists.
+4. **Role-Isolated Context &amp; Cache-Friendly Packing (`context.ts`, `run.ts`)**: `StageContextState` and `prepareRoleRequest()` calculate token budgets against each physical model's `contextWindow` and `maxTokens` (accounting for dense UTF-8/CJK text), isolate each stage under its own `sessionId`, preserve a stable turn prefix for prompt-cache reuse, compact older tool outputs in batches only at high-water thresholds with an evidence-index summary, and gate folding of unchanged large repeated reads via `intactEvidenceIds`.
 
 ### Module Map
 
@@ -255,17 +256,17 @@ sequenceDiagram
 | [`src/extension.ts`](src/extension.ts) | Registers virtual model `orchestrator`, local provider, CLI flags, steering/shutdown hooks, status bar, and `orchestrate_run` tool |
 | [`src/commands.ts`](src/commands.ts) | `/orchestrator` slash-command parsing, subcommand routing (`status`, `swap`, `config`), autocomplete, and role selection |
 | [`src/provider.ts`](src/provider.ts) | Deterministic local stream adapter, conversation `Snapshot` extraction (including interrupted `steered` context), and `runId` / `toolCallId` pairing |
-| [`src/run.ts`](src/run.ts) | Multi-stage orchestration (`plan` / `execute` / `review` / `repair`), completion-tool validation, steering/timeout handling, and telemetry |
-| [`src/workflow-state.ts`](src/workflow-state.ts) | Pure workflow state types, `Usage` aggregation, `SteerAbortError`, and deterministic stage-chip state resolution |
+| [`src/run.ts`](src/run.ts) | Multi-stage orchestration (`plan` / `execute` / `review` / `repair`), live model-phase streaming, completion-tool validation, steering/timeout handling, per-stage `sessionId` cleanup, and call/cache telemetry |
+| [`src/workflow-state.ts`](src/workflow-state.ts) | Pure workflow state types, `Usage` &amp; input cache-hit aggregation (`summarizeInputCacheHit` / `summarizeTotalsCacheHit`), `SteerAbortError`, and deterministic stage-chip state resolution |
 | [`src/criteria.ts`](src/criteria.ts) | Lightweight criterion matching (`findCriterionCheck`), keyword extraction, and pass/evidence display resolution |
-| [`src/evidence.ts`](src/evidence.ts) | `EvidenceLedger`, `ReadLoopTracker`, workspace-mutation revision tracking, and `checkReview` |
+| [`src/evidence.ts`](src/evidence.ts) | `EvidenceLedger`, bounded concurrent read batches, large repeated-read folding, `ReadLoopTracker`, workspace-mutation revision tracking, and `checkReview` |
 | [`src/retry.ts`](src/retry.ts) | Transient stream/exception classification and bounded backoff retry helper (`callModelWithRetry`) |
-| [`src/workspace.ts`](src/workspace.ts) | Git-aware and bounded fallback `workspaceFingerprint` for detecting side effects from arbitrary tools |
-| [`src/context.ts`](src/context.ts) | Per-role token estimation, overflow shrinking, earlier-turn tool compaction, and evidence-index retention |
+| [`src/workspace.ts`](src/workspace.ts) | Abortable Git-root-aware `workspaceFingerprint` (with large-repo circuit-breaker and non-Git fallback) plus targeted file snapshots for detecting tool side effects |
+| [`src/context.ts`](src/context.ts) | Per-role token estimation, prefix-stable `StageContextState`, high-water batch compaction, `intactEvidenceIds` tracking, and overflow shrinking |
 | [`src/contracts.ts`](src/contracts.ts) | TypeBox schemas for `answer_directly`, `submit_plan`, `submit_work`, and `finish_review` |
-| [`src/profile.ts`](src/profile.ts) | Pure candidate model resolution, role swapping/validation, atomic `orchestrator.json` persistence, and settings updates |
-| [`src/picker.ts`](src/picker.ts) | Interactive dual-column TUI picker with fuzzy search, thinking-level toggle, capability badges, `Ctrl+X` swap, and mouse support |
-| [`src/workflow.ts`](src/workflow.ts) | Responsive TUI renderer (`workflowCallView` &amp; `workflowView`) for live stage stepper, nested tool logs, criteria matrix, and usage/cost breakdown |
+| [`src/profile.ts`](src/profile.ts) | Pure candidate model resolution (zero locale side effects), role swapping/validation, config version guards, atomic `orchestrator.json` persistence, and settings updates |
+| [`src/picker.ts`](src/picker.ts) | Interactive dual-column TUI picker with fuzzy search, zero-match save guard, thinking-level toggle, capability badges, `Ctrl+X` swap, `Ctrl+L` language toggle, and mouse support |
+| [`src/workflow.ts`](src/workflow.ts) | Responsive TUI renderer (`workflowCallView` &amp; `workflowView`) with O(1) collapsed counts, live model-phase status, nested tool logs, criteria matrix, and usage/cost/cache-hit breakdown |
 | [`src/i18n.ts`](src/i18n.ts) | Automatic system locale detection and bilingual Chinese/English UI message catalogs |
 | [`src/format.ts`](src/format.ts) | Shared formatting and clipping helpers for tokens, USD costs, durations, short model IDs, and bounded text |
 
@@ -273,17 +274,18 @@ sequenceDiagram
 
 ## Testing &amp; Documentation
 
-Run the automated integration suite (which spawns real `pi` CLI processes in isolated temporary directories using offline fixture providers and Expect PTY scripts):
+Run the combined unit and integration suite (`test/unit.test.mjs` + `test/orchestrator.test.mjs`, spawning real `pi` CLI processes in isolated temporary directories using offline fixture providers and Expect PTY scripts):
 
 ```sh
 npm test
 ```
 
 The test suite covers:
-- Direct answers (`direct`, `direct-image`), read-only codebase analysis (`architecture`, `project-analysis`), and read/grep loop termination (`read-loop`, `grep-loop`)
-- Full Plan → Execute → Review cycles, repair rework (`repair`), long review outputs (`long-review`), host tool blocking (`denied`), and `--mode print`
-- Transient `429` retry recovery (`transient-retry`), non-consecutive format corrections, per-role context window budgeting (`windows`, `oversize`), and legacy `maxModelCalls` migration
-- Interactive PTY TUI picker navigation, fuzzy filtering, `Esc` filter clear, `Ctrl+X` swap, and live workflow rendering (`interactive.exp`, `interactive-picker.exp`)
+- Unit tests (`test/unit.test.mjs`): stage-state transitions, criterion matching &amp; revision checks, `EvidenceLedger` mutation/throw/null-fingerprint soundness, bounded concurrent read batches, large repeated-read folding, abortable Git-root &amp; non-Git fingerprinting, transient retry logic, format helpers, and input cache-hit calculations
+- Direct answers (`direct`, `direct-image`), read-only codebase analysis (`architecture`, `project-analysis`), clarification &amp; read/grep loop termination (`missing-file-clarify`, `read-loop`, `grep-loop`)
+- Full Plan → Execute → Review cycles (`success`, `en-success`), repair rework (`repair`), shell-based mutations (`shell-mutation`), large evidence/review outputs (`many-evidence-review`, `long-review`), historical image turns (`historical-image`), host tool blocking (`denied`, `en-denied`), and `--mode print`
+- Transient `429` retry recovery (`transient-retry`), planning errors (`plan-error`), non-consecutive format corrections (`non-consecutive-corrections`), per-role context window budgeting (`windows`, `oversize`), legacy `maxModelCalls` migration (`legacy-call-limit`), profile purity &amp; prefix-stable `StageContextState`, and expanded/collapsed cache-hit UI rendering
+- Interactive PTY TUI picker navigation, fuzzy filtering, `Esc` filter clear, zero-match `Enter` guard, `Ctrl+X` swap, `Ctrl+L` live language toggle, and live workflow rendering (`interactive.exp`, `interactive-picker.exp`, `interactive-picker-empty.exp`, `interactive-en.exp`)
 - RPC role selection, `/orchestrator swap`, `/orchestrator config`, `/orchestrator status`, mid-run `steer` interruption, and live extension reload upgrade
 
 For deeper architectural specifications and verification logs, see:
