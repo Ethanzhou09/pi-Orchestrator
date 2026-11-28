@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-for (const scenario of ["direct", "direct-image", "architecture", "read-loop", "grep-loop", "project-analysis", "long-task", "legacy-call-limit", "inspected", "mixed", "success", "en-success", "auto-locale-en", "repair", "transient-retry", "long-review", "non-consecutive-corrections", "denied", "en-denied", "print", "windows", "oversize"]) {
+for (const scenario of ["direct", "direct-image", "architecture", "read-loop", "grep-loop", "missing-file-clarify", "project-analysis", "long-task", "legacy-call-limit", "many-evidence-review", "inspected", "mixed", "success", "en-success", "auto-locale-en", "historical-image", "repair", "shell-mutation", "transient-retry", "long-review", "non-consecutive-corrections", "denied", "en-denied", "print", "windows", "oversize"]) {
   test("Pi: " + scenario, t => {
     const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-"));
     t.after(() => rmSync(cwd, {recursive: true, force: true}));
@@ -25,6 +25,9 @@ for (const scenario of ["direct", "direct-image", "architecture", "read-loop", "
     if (scenario === "project-analysis") cpSync(join(root, "src"), join(cwd, "src"), {recursive: true});
     const longTask = scenario === "long-task" || scenario === "legacy-call-limit";
     if (longTask) writeFileSync(join(cwd, "checklist.txt"), Array.from({length: 18}, (_, i) => "Check " + (i + 1)).join("\n"));
+    if (scenario === "many-evidence-review") {
+      writeFileSync(join(cwd, "checklist.txt"), Array.from({length: 35}, (_, i) => `Check ${i + 1} ` + "detail-".repeat(36)).join("\n"));
+    }
     if (scenario === "legacy-call-limit") {
       mkdirSync(join(cwd, "config"));
       writeFileSync(join(cwd, "config/orchestrator.json"), JSON.stringify({version: 1, maxModelCalls: 5}));
@@ -84,6 +87,13 @@ for (const scenario of ["direct", "direct-image", "architecture", "read-loop", "
     assert.equal(result.details.totals.executor.model, "fixture-e/e");
     assert.equal(result.usage.totalTokens, Object.values(result.details.totals).reduce((n,t) => n+t.usage.totalTokens,0));
     assert.ok(result.usage.totalTokens > 0);
+    if (scenario === "missing-file-clarify") {
+      assert.equal(result.details.status, "answered", publicText);
+      assert.equal(result.details.totals.executor.calls, 0);
+      assert.match(publicText, /not found.*confirm the path/);
+      assert.doesNotMatch(publicText, /PRIVATE_DRAFT/);
+      return;
+    }
     if (scenario === "project-analysis") {
       assert.equal(result.details.status, "answered", publicText);
       assert.match(publicText, /extension\.ts.*run\.ts/);
@@ -129,6 +139,10 @@ for (const scenario of ["direct", "direct-image", "architecture", "read-loop", "
       assert.equal(result.details.totals.executor.calls, 20);
       assert.equal(result.details.operations.filter(op => op.target === "checklist.txt" && !op.error).length, 18);
     }
+    if (scenario === "many-evidence-review") {
+      assert.equal(result.details.status, "accepted", publicText);
+      assert.equal(result.details.operations.filter(op => op.target === "checklist.txt" && !op.error).length, 35);
+    }
     if (scenario === "mixed") assert.equal(result.details.operations[0].tool, "write");
     if (scenario === "inspected") assert.equal(result.details.operations[0].tool, "read");
     if (scenario === "denied" || scenario === "en-denied") {
@@ -144,7 +158,7 @@ for (const scenario of ["direct", "direct-image", "architecture", "read-loop", "
       assert.equal(publicText, "Reviewed fixture.");
       assert.equal(readFileSync(join(cwd, "sample.txt"), "utf8"), "OK");
       assert.equal(result.details.status, "accepted");
-      assert.equal(events.filter(e => e.type === "tool_execution_end" && e.toolName === "write" && e.parentToolCallId).length, scenario === "repair" ? 2 : 1);
+      assert.equal(events.filter(e => e.type === "tool_execution_end" && e.toolName === "write" && e.parentToolCallId).length, scenario === "repair" || scenario === "shell-mutation" ? 2 : 1);
       if (scenario === "transient-retry") assert.equal(result.details.totals.executor.calls, 3);
     }
   });

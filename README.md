@@ -95,7 +95,7 @@ pi install git:github.com/Ethanzhou09/pi-Orchestrator
 To pin a specific release tag:
 
 ```sh
-pi install git:github.com/Ethanzhou09/pi-Orchestrator@v0.1.0
+pi install git:github.com/Ethanzhou09/pi-Orchestrator@v0.1.1
 ```
 
 > For local development from a cloned repository, run `pi install "$PWD"` in the repo root.

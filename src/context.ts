@@ -27,6 +27,17 @@ function exchanges(messages: Message[]) {
   return groups;
 }
 
+function sanitizeImagesForModel(message: Message, supportsImages: boolean): Message {
+  if (supportsImages || !Array.isArray(message.content)) return message;
+  if (!message.content.some(b => b.type === "image")) return message;
+  return {
+    ...message,
+    content: message.content.map(b => b.type === "image"
+      ? {type: "text" as const, text: "[Earlier image omitted: model accepts text only]"}
+      : b),
+  };
+}
+
 function shortenToolOutput(message: Message, excessTokens: number): Message {
   if (message.role !== "toolResult" || message.content[0]?.type !== "text") return message;
   const text = message.content[0].text;
@@ -40,8 +51,17 @@ function shortenToolOutput(message: Message, excessTokens: number): Message {
   return {...message, content: [{type: "text", text: JSON.stringify({...record, output})}, ...message.content.slice(1)]};
 }
 
-export function prepareRoleRequest(model: Model<Api>, systemPrompt: string, tools: Tool[], history: Message[],
-  handoff: string, observations: string[], trail: Message[], window = model.contextWindow) {
+export function prepareRoleRequest(
+  model: Model<Api>,
+  systemPrompt: string,
+  tools: Tool[],
+  history: Message[],
+  handoff: string,
+  observations: string[],
+  trail: Message[],
+  window = model.contextWindow,
+  evidenceIndex: string[] = [],
+) {
   const usable = window - Math.max(32, Math.ceil(window * 0.05));
   const reserve = Math.min(model.maxTokens, Math.max(1, Math.floor(usable / 8)));
   const current = history.at(-1);
@@ -62,7 +82,32 @@ export function prepareRoleRequest(model: Model<Api>, systemPrompt: string, tool
     throw new Error(t().context.windowTooSmall(model.provider + "/" + model.id, model.contextWindow, used));
   }
 
-  // Give the most recent execution evidence and tool exchanges priority over older chat.
+  // Fit current-revision valid evidence index within remaining budget before observations.
+  let validIndexLine = "";
+  let droppedIndex = 0;
+  if (evidenceIndex.length) {
+    const keptIndex: string[] = [];
+    const prefix = "[Current-revision valid evidence: ";
+    const suffixReserve = 24;
+    let indexTokens = size({role: "user", content: prefix + "]", timestamp: 0}) + Math.ceil(suffixReserve / 4);
+    for (let i = evidenceIndex.length - 1; i >= 0; i--) {
+      const entryCost = Math.ceil((evidenceIndex[i].length + 2) / 3);
+      if (used + indexTokens + entryCost + reserve > usable) {
+        droppedIndex = i + 1;
+        break;
+      }
+      keptIndex.unshift(evidenceIndex[i]);
+      indexTokens += entryCost;
+    }
+    if (keptIndex.length) {
+      validIndexLine = prefix + (droppedIndex ? `(+${droppedIndex} more), ` : "") + keptIndex.join(", ") + "]";
+      used += size({role: "user", content: validIndexLine, timestamp: 0});
+    } else {
+      droppedIndex = evidenceIndex.length;
+    }
+  }
+
+  // Give the most recent/prioritized execution evidence and tool exchanges priority over older chat.
   const evidence: string[] = [];
   let droppedObservations = 0;
   for (let i = observations.length - 1; i >= 0; i--) {
@@ -99,16 +144,19 @@ export function prepareRoleRequest(model: Model<Api>, systemPrompt: string, tool
     recent.unshift(...group);
     used += cost;
   }
+  const supportsImages = model.input.includes("image");
   const older: Message[] = [];
   for (let i = history.length - 2; i >= 0; i--) {
-    const cost = size(history[i]);
+    const sanitized = sanitizeImagesForModel(history[i], supportsImages);
+    const cost = size(sanitized);
     if (used + cost + reserve > usable) break;
-    older.unshift(history[i]);
+    older.unshift(sanitized);
     used += cost;
   }
-  if (older.length < history.length - 1 || recent.length + latest.length < trail.length || droppedObservations > 0) {
+  if (older.length < history.length - 1 || recent.length + latest.length < trail.length || droppedObservations > 0 || droppedIndex > 0) {
     packet.content += notice;
   } else used -= noticeTokens;
+  if (validIndexLine) packet.content += "\n" + validIndexLine;
   if (evidence.length) packet.content += "\n" + evidence.join("\n");
   const context: Context = {systemPrompt, tools, messages: [...older, current, packet, ...recent, ...latest]};
   return {context, maxTokens: Math.min(model.maxTokens, usable - used), estimatedInput: used};

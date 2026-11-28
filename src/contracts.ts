@@ -9,7 +9,7 @@ export const answerTool = {
   description: "Answer a question or ask for clarification. For read-only analysis of the workspace, cite the successful evidence IDs supporting the answer. Delegate tasks that require action.",
   parameters: Type.Object({
     answer: Type.String({minLength: 1}),
-    evidence: Type.Optional(Type.Array(Type.String({description: "An observed read-only evidence ID, e.g. E2."}))),
+    evidence: Type.Optional(Type.Array(Type.String({description: "Observed read-only evidence IDs supporting the answer (or failed read IDs when reporting missing files/gaps or asking for clarification)."}))),
   }),
 };
 export const planTool = {

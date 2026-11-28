@@ -95,7 +95,7 @@ pi install git:github.com/Ethanzhou09/pi-Orchestrator
 如需锁定特定发版标签：
 
 ```sh
-pi install git:github.com/Ethanzhou09/pi-Orchestrator@v0.1.0
+pi install git:github.com/Ethanzhou09/pi-Orchestrator@v0.1.1
 ```
 
 > 如需本地开发调试，可在克隆后的仓库根目录运行 `pi install "$PWD"`。
