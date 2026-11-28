@@ -87,16 +87,10 @@ The collapsed workflow shows up to three recent stages, the active tool or model
 
 ### 1. Installation
 
-Requires **Pi Coding Agent `1.6.1+`** and **Node.js `22+`**. The unpinned install tracks `main`, which defaults to three review-requested repair rounds and an unlimited task duration.
+Requires **Pi Coding Agent `1.6.1+`** and **Node.js `22+`**. Install from GitHub with the following command.
 
 ```sh
 pi install git:github.com/Ethanzhou09/pi-Orchestrator
-```
-
-To pin `v0.1.1`, which defaults to one repair round and a 600-second task deadline, install the tagged version.
-
-```sh
-pi install git:github.com/Ethanzhou09/pi-Orchestrator@v0.1.1
 ```
 
 > For local development from a cloned repository, run `pi install "$PWD"` in the repo root.
@@ -113,7 +107,7 @@ pi update --extensions
 pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 ```
 
-A tagged install stays pinned on update. After upgrading to `main`, previously saved settings still apply. Run `/orchestrator config repair 3 timeout 0` to adopt both current defaults.
+Updates preserve your saved settings. To use the current defaults of three repair rounds and no task deadline, run `/orchestrator config repair 3 timeout 0`.
 
 ### 2. Select Models &amp; Run
 

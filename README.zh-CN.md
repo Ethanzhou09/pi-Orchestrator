@@ -87,16 +87,10 @@
 
 ### 1. 安装扩展
 
-运行环境需要 **Pi Coding Agent `1.6.1+`** 和 **Node.js `22+`**。以下命令跟随 `main` 分支安装，默认最多返工 3 轮，单次编排任务不限时。
+运行环境需要 **Pi Coding Agent `1.6.1+`** 和 **Node.js `22+`**。用以下命令从 GitHub 安装扩展。
 
 ```sh
 pi install git:github.com/Ethanzhou09/pi-Orchestrator
-```
-
-如果要固定使用 `v0.1.1`，可以按标签安装。该版本默认最多返工 1 轮，单次编排任务限时 600 秒。
-
-```sh
-pi install git:github.com/Ethanzhou09/pi-Orchestrator@v0.1.1
 ```
 
 > 如需本地开发调试，可在克隆后的仓库根目录运行 `pi install "$PWD"`。
@@ -113,7 +107,7 @@ pi update --extensions
 pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 ```
 
-按标签安装的扩展在更新时仍固定在该版本。升级到 `main` 后，已保存的设置继续生效。要采用当前的两项默认值，运行 `/orchestrator config repair 3 timeout 0`。
+升级后，已保存的设置继续生效。如需采用当前默认值（最多返工 3 轮，任务不限时），运行 `/orchestrator config repair 3 timeout 0`。
 
 ### 2. 配置组合并开始使用
 
