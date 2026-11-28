@@ -1,0 +1,49 @@
+# The terminal UI is exercised with offline Pi fixture models.
+set timeout 8
+set stty_init "rows 30 columns 90"
+log_user 0
+proc see {pattern} {
+    expect {
+        -re $pattern {return}
+        timeout {puts stderr "Timed out waiting for $pattern"; exit 1}
+        eof {puts stderr "Pi exited while waiting for $pattern"; exit 1}
+    }
+}
+proc submit {value} {
+    send -- $value
+    after 80
+    send -- "\r"
+}
+set root [lindex $argv 0]
+spawn -noecho pi -na -ne -ns -np -nc --no-mcp --no-session -e $root -e [file join $root test models.ts] --model fixture-p/p
+see {\(fixture-p\) p}
+submit "/orchestrator"
+see {▸ Orchestrator Model[^\r\n]*Executor Model}
+send -- "\033\[C"
+see {▸ Executor Model}
+send -- "\033\[A"
+see {→ fixture-e/e}
+send -- "\033\[D"
+see {▸ Orchestrator Model}
+send -- "\t"
+see {思考 off}
+send -- "\t"
+see {思考 minimal}
+send -- "\r"
+see {已启用 Orchestrator}
+submit "/orchestrator"
+see {▸ Orchestrator Model}
+send -- "\033\[B"
+see {→ fixture-e/e}
+send -- "\033"
+after 200
+submit "Update sample.txt to OK and verify it."
+see {Orchestrator.*指派任务}
+see {Check its contents}
+see {Executor is working}
+send -- "\017"
+see {E1 write sample.txt}
+see {提交验收}
+see {E2 read sample.txt}
+see {Reviewed fixture\.}
+send -- "\004"

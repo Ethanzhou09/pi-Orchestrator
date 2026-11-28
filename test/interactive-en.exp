@@ -1,0 +1,29 @@
+# Exercises English picker UI and live Ctrl+L language toggle.
+set timeout 8
+set stty_init "rows 30 columns 90"
+log_user 0
+proc see {pattern} {
+    expect {
+        -re $pattern {return}
+        timeout {puts stderr "Timed out waiting for $pattern"; exit 1}
+        eof {puts stderr "Pi exited while waiting for $pattern"; exit 1}
+    }
+}
+proc submit {value} {
+    send -- $value
+    after 80
+    send -- "\r"
+}
+set root [lindex $argv 0]
+spawn -noecho pi -na -ne -ns -np -nc --no-mcp --no-session -e $root -e [file join $root test models.ts] --model fixture-p/p
+see {\(fixture-p\) p}
+submit "/orchestrator"
+see {Dual-Model Setup}
+see {Thinking}
+send -- "\014"
+see {双模型编排配置}
+send -- "\014"
+see {Dual-Model Setup}
+send -- "\r"
+see {Orchestrator enabled}
+send -- "\004"

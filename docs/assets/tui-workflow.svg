@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 650" width="960" height="650" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Monaco, Consolas, monospace">
+  <defs>
+    <linearGradient id="wfBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#0B1120"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Terminal Window -->
+  <rect width="960" height="650" rx="14" fill="url(#wfBg)" stroke="#334155" stroke-width="1.5"/>
+  <!-- Titlebar -->
+  <rect width="960" height="38" rx="14" fill="#1E293B"/>
+  <rect y="24" width="960" height="14" fill="#1E293B"/>
+  <circle cx="24" cy="19" r="6" fill="#EF4444"/>
+  <circle cx="44" cy="19" r="6" fill="#F59E0B"/>
+  <circle cx="64" cy="19" r="6" fill="#10B981"/>
+  <text x="480" y="23" text-anchor="middle" fill="#94A3B8" font-size="12.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">pi — Orchestrator Workflow View (Expanded)</text>
+
+  <!-- User Prompt -->
+  <rect x="24" y="54" width="912" height="36" rx="8" fill="#1E293B" fill-opacity="0.7"/>
+  <text x="40" y="77" font-size="13">
+    <tspan fill="#38BDF8" font-weight="700">&gt; </tspan>
+    <tspan fill="#F1F5F9">Fix empty list handling in src/paginate.ts and add a regression test.</tspan>
+  </text>
+
+  <!-- Tool Execution Card -->
+  <rect x="24" y="104" width="912" height="448" rx="10" fill="#111C2D" stroke="#1E3A5F" stroke-width="1.2"/>
+
+  <!-- Call Title -->
+  <text x="42" y="128" font-size="13.5">
+    <tspan fill="#7DD3FC" font-weight="700">Orchestrator</tspan>
+    <tspan fill="#64748B"> · </tspan>
+    <tspan fill="#94A3B8">claude-opus-4-6 ⟶ deepseek-flash</tspan>
+    <tspan fill="#64748B"> · 4.8s</tspan>
+  </text>
+
+  <!-- Stage Stepper -->
+  <text x="42" y="154" font-size="13">
+    <tspan fill="#34D399">✓ </tspan><tspan fill="#94A3B8">规划</tspan>
+    <tspan fill="#334155"> ── </tspan>
+    <tspan fill="#34D399">✓ </tspan><tspan fill="#94A3B8">执行</tspan>
+    <tspan fill="#334155"> ── </tspan>
+    <tspan fill="#34D399">✓ </tspan><tspan fill="#94A3B8">验收</tspan>
+    <tspan fill="#64748B" font-size="12">   4 次调用 · 6.4K tok</tspan>
+  </text>
+
+  <line x1="42" y1="168" x2="918" y2="168" stroke="#1E293B" stroke-width="1"/>
+
+  <!-- Timeline Nodes -->
+  <text x="42" y="190" font-size="13">
+    <tspan fill="#94A3B8">✓ Orchestrator · 分析请求</tspan>
+    <tspan fill="#64748B" font-size="12">  anthropic/claude-opus-4-6</tspan>
+  </text>
+
+  <text x="42" y="216" font-size="13">
+    <tspan fill="#94A3B8">✓ Orchestrator → Executor · 指派任务</tspan>
+    <tspan fill="#64748B" font-size="12"> · 2 次工具调用  deepseek/deepseek-flash</tspan>
+  </text>
+  <text x="54" y="236" fill="#CBD5E1" font-size="12.5">├ Guard empty input arrays in paginate.ts</text>
+  <text x="54" y="254" fill="#CBD5E1" font-size="12.5">└ Add regression test and run npm test</text>
+  <text x="66" y="274" font-size="12">
+    <tspan fill="#94A3B8">✓ E1 edit src/paginate.ts</tspan>
+    <tspan fill="#64748B"> · 142ms</tspan>
+  </text>
+  <text x="66" y="292" font-size="12">
+    <tspan fill="#94A3B8">✓ E2 bash npm test</tspan>
+    <tspan fill="#64748B"> · 1.9s</tspan>
+  </text>
+
+  <text x="42" y="318" font-size="13">
+    <tspan fill="#94A3B8">✓ Executor → Orchestrator · 提交验收</tspan>
+    <tspan fill="#64748B" font-size="12"> · 1 次工具调用  anthropic/claude-opus-4-6</tspan>
+  </text>
+  <text x="54" y="338" fill="#CBD5E1" font-size="12.5">└ Fixed paginate.ts empty-list handling and verified 12 tests pass.</text>
+  <text x="66" y="358" font-size="12">
+    <tspan fill="#94A3B8">✓ E3 read src/paginate.ts</tspan>
+    <tspan fill="#64748B"> L1-45 · 18ms</tspan>
+  </text>
+
+  <!-- Acceptance Criteria -->
+  <text x="42" y="388" fill="#94A3B8" font-size="12.5" font-weight="700">验收条件</text>
+  <text x="54" y="408" font-size="12">
+    <tspan fill="#34D399">✓ </tspan><tspan fill="#94A3B8">C1 </tspan><tspan fill="#CBD5E1">Empty list returns [] without error</tspan><tspan fill="#64748B">  [E3]</tspan>
+  </text>
+  <text x="54" y="426" font-size="12">
+    <tspan fill="#34D399">✓ </tspan><tspan fill="#94A3B8">C2 </tspan><tspan fill="#CBD5E1">Regression test passes under npm test</tspan><tspan fill="#64748B">  [E2]</tspan>
+  </text>
+
+  <!-- Role Usage -->
+  <text x="42" y="456" fill="#94A3B8" font-size="12.5" font-weight="700">角色用量</text>
+  <text x="54" y="476" fill="#94A3B8" font-size="12">Planner   anthropic/claude-opus-4-6 · 2 次 · 2.1K/420 tok · $0.06</text>
+  <text x="54" y="494" fill="#94A3B8" font-size="12">Executor  deepseek/deepseek-flash   · 2 次 · 3.1K/780 tok · $0.001</text>
+
+  <line x1="42" y1="510" x2="918" y2="510" stroke="#1E293B" stroke-width="1"/>
+
+  <!-- Status Footer -->
+  <text x="42" y="536" font-size="13">
+    <tspan fill="#34D399" font-weight="700">✓ 已验收</tspan>
+    <tspan fill="#64748B" font-size="12.5">  ·  P:2 E:2 · 6.4K tok · $0.06 · 4.8s</tspan>
+  </text>
+
+  <!-- Single Final Assistant Message -->
+  <text x="28" y="582" fill="#F8FAFC" font-size="13.5">Updated `src/paginate.ts` to return `[]` immediately on empty input and added a</text>
+  <text x="28" y="604" fill="#F8FAFC" font-size="13.5">regression test in `test/paginate.test.mjs`. Verified all 12 tests pass.</text>
+
+  <!-- Footer Status Bar -->
+  <text x="28" y="634" fill="#64748B" font-size="11.5">Orchestrator · claude-opus-4-6 (high) → deepseek-flash (low)</text>
+  <text x="932" y="634" text-anchor="end" fill="#475569" font-size="11.5">shared window: 32K</text>
+</svg>

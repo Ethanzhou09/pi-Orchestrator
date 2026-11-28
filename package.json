@@ -1,0 +1,45 @@
+{
+  "name": "pi-orchestrator",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Plan and review with one Pi model, execute with another.",
+  "keywords": [
+    "pi-package",
+    "pi-coding-agent",
+    "orchestrator",
+    "dual-model"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Ethanzhou09/pi-Orchestrator.git"
+  },
+  "homepage": "https://github.com/Ethanzhou09/pi-Orchestrator#readme",
+  "bugs": {
+    "url": "https://github.com/Ethanzhou09/pi-Orchestrator/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/orchestrator.test.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "^1.6.1",
+    "@earendil-works/pi-coding-agent": "^1.6.1",
+    "@earendil-works/pi-tui": "^1.6.1",
+    "typebox": "^1"
+  }
+}

@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 660" width="1120" height="660" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090E1A"/>
+      <stop offset="50%" stop-color="#0D1426"/>
+      <stop offset="100%" stop-color="#0B1320"/>
+    </linearGradient>
+    <linearGradient id="plannerGlow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E1B4B" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#111827" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="executorGlow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#082F49" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#111827" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="ledgerGlow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#064E3B" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#111827" stop-opacity="0.92"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1E293B" stroke-width="0.6" stroke-opacity="0.45"/>
+    </pattern>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#60A5FA"/>
+    </marker>
+    <marker id="arrowIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#818CF8"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34D399"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1120" height="660" rx="16" fill="url(#bgGrad)"/>
+  <rect width="1120" height="660" rx="16" fill="url(#grid)"/>
+
+  <!-- Header -->
+  <text x="40" y="42" fill="#F8FAFC" font-size="20" font-weight="700">Pi Orchestrator · System Architecture</text>
+  <text x="1080" y="42" text-anchor="end" fill="#94A3B8" font-size="13">Virtual Model Entry · Single-Reply Boundary · Evidence-Verified Loop</text>
+
+  <!-- Top Row: Request Entry Pipeline -->
+  <!-- 1. User Prompt -->
+  <rect x="40" y="68" width="185" height="92" rx="12" fill="#131C31" stroke="#334155" stroke-width="1.4"/>
+  <text x="58" y="96" fill="#93C5FD" font-size="12" font-weight="700">1. USER PROMPT</text>
+  <text x="58" y="119" fill="#E2E8F0" font-size="13" font-weight="600">Pi TUI / RPC / Print</text>
+  <text x="58" y="140" fill="#94A3B8" font-size="11.5">/model orchestrator</text>
+
+  <line x1="225" y1="114" x2="255" y2="114" stroke="#60A5FA" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <!-- 2. Virtual Model Router -->
+  <rect x="259" y="68" width="236" height="92" rx="12" fill="#131C31" stroke="#4F46E5" stroke-width="1.5"/>
+  <text x="277" y="96" fill="#A5B4FC" font-size="12" font-weight="700">2. VIRTUAL MODEL ROUTER</text>
+  <text x="277" y="119" fill="#E2E8F0" font-size="13" font-weight="600">extension.ts (orchestrator)</text>
+  <text x="277" y="140" fill="#94A3B8" font-size="11.5">normal → dispatch · direct → executor</text>
+
+  <line x1="495" y1="114" x2="525" y2="114" stroke="#60A5FA" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <!-- 3. Local Stream Adapter -->
+  <rect x="529" y="68" width="246" height="92" rx="12" fill="#131C31" stroke="#3B82F6" stroke-width="1.5"/>
+  <text x="547" y="96" fill="#7DD3FC" font-size="12" font-weight="700">3. LOCAL STREAM ADAPTER</text>
+  <text x="547" y="119" fill="#E2E8F0" font-size="13" font-weight="600">provider.ts (Snapshot + runId)</text>
+  <text x="547" y="140" fill="#94A3B8" font-size="11.5">Emits toolCall → Streams final reply</text>
+
+  <line x1="775" y1="114" x2="805" y2="114" stroke="#60A5FA" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <!-- 4. orchestrate_run Tool -->
+  <rect x="809" y="68" width="271" height="92" rx="12" fill="#131C31" stroke="#06B6D4" stroke-width="1.5"/>
+  <text x="827" y="96" fill="#67E8F9" font-size="12" font-weight="700">4. ORCHESTRATION TOOL</text>
+  <text x="827" y="119" fill="#E2E8F0" font-size="13" font-weight="600">orchestrate_run (model-only)</text>
+  <text x="827" y="140" fill="#94A3B8" font-size="11.5">Branch checkpoint · Steer · Abort</text>
+
+  <!-- Connector down from orchestrate_run to State Machine -->
+  <path d="M 944 160 L 944 184 L 560 184 L 560 202" fill="none" stroke="#34D399" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+
+  <!-- Middle Row: Dual-Model Core -->
+  <!-- Planner / Reviewer Card -->
+  <rect x="40" y="208" width="320" height="260" rx="14" fill="url(#plannerGlow)" stroke="#6366F1" stroke-width="1.6"/>
+  <rect x="56" y="224" width="118" height="22" rx="6" fill="#312E81"/>
+  <text x="115" y="239" text-anchor="middle" fill="#C7D2FE" font-size="11" font-weight="700">PLANNER / REVIEWER</text>
+  <text x="56" y="270" fill="#F8FAFC" font-size="16" font-weight="700">Architect Model</text>
+  <text x="56" y="292" fill="#94A3B8" font-size="12">Strong reasoning model · Own context budget</text>
+
+  <line x1="56" y1="306" x2="344" y2="306" stroke="#312E81" stroke-width="1"/>
+  <text x="56" y="328" fill="#E2E8F0" font-size="12.5" font-weight="600">• Stage 1: Analyze &amp; Decide</text>
+  <text x="68" y="347" fill="#A5B4FC" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">answer_directly(answer, evidence?)</text>
+  <text x="68" y="365" fill="#A5B4FC" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">submit_plan(kind, steps, criteria)</text>
+
+  <text x="56" y="394" fill="#E2E8F0" font-size="12.5" font-weight="600">• Stage 3: Independent Review</text>
+  <text x="68" y="413" fill="#A5B4FC" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">finish_review(verdict, checks, msg)</text>
+
+  <rect x="56" y="428" width="288" height="26" rx="6" fill="#0F172A" stroke="#3730A3" stroke-width="1"/>
+  <text x="200" y="445" text-anchor="middle" fill="#C7D2FE" font-size="11">Tools: read, grep, find, ls + readOnlyHint MCP</text>
+
+  <!-- Center Ledger / Runtime Card -->
+  <rect x="394" y="208" width="332" height="260" rx="14" fill="url(#ledgerGlow)" stroke="#10B981" stroke-width="1.6"/>
+  <rect x="410" y="224" width="142" height="22" rx="6" fill="#064E3B"/>
+  <text x="481" y="239" text-anchor="middle" fill="#A7F3D0" font-size="11" font-weight="700">STATE &amp; VERIFICATION</text>
+  <text x="410" y="270" fill="#F8FAFC" font-size="16" font-weight="700">run.ts · context.ts</text>
+  <text x="410" y="292" fill="#94A3B8" font-size="12">Private transcripts · Clean role handoffs</text>
+
+  <line x1="410" y1="306" x2="710" y2="306" stroke="#065F46" stroke-width="1"/>
+  <text x="410" y="328" fill="#D1FAE5" font-size="12">✓ Evidence Ledger: E1..En + file revision rev</text>
+  <text x="410" y="350" fill="#D1FAE5" font-size="12">✓ Criteria Check: C1..Cn mapped to rev-valid IDs</text>
+  <text x="410" y="372" fill="#D1FAE5" font-size="12">✓ Per-Role Budget: compact old turns &amp; index</text>
+  <text x="410" y="394" fill="#D1FAE5" font-size="12">✓ Loop Guard: repeated read/grep/find/ls check</text>
+  <text x="410" y="416" fill="#D1FAE5" font-size="12">✓ Resilience: 429/5xx backoff retry · Steer · Esc</text>
+  <text x="410" y="446" fill="#6EE7B7" font-size="11.5" font-weight="600">maxRepairRounds (0-5) · deadlineSeconds (1-3600)</text>
+
+  <!-- Executor Card -->
+  <rect x="760" y="208" width="320" height="260" rx="14" fill="url(#executorGlow)" stroke="#06B6D4" stroke-width="1.6"/>
+  <rect x="776" y="224" width="96" height="22" rx="6" fill="#164E63"/>
+  <text x="824" y="239" text-anchor="middle" fill="#A5F3FC" font-size="11" font-weight="700">EXECUTOR</text>
+  <text x="776" y="270" fill="#F8FAFC" font-size="16" font-weight="700">Worker Model</text>
+  <text x="776" y="292" fill="#94A3B8" font-size="12">Fast coding model · Isolated work context</text>
+
+  <line x1="776" y1="306" x2="1064" y2="306" stroke="#155E75" stroke-width="1"/>
+  <text x="776" y="328" fill="#E2E8F0" font-size="12.5" font-weight="600">• Stage 2: Implement &amp; Verify</text>
+  <text x="788" y="348" fill="#94A3B8" font-size="11.5">Receives numbered steps, criteria C1..Cn,</text>
+  <text x="788" y="366" fill="#94A3B8" font-size="11.5">and attached planning evidence</text>
+  <text x="776" y="394" fill="#E2E8F0" font-size="12.5" font-weight="600">• Repair Loop (on verdict = revise)</text>
+  <text x="788" y="413" fill="#7DD3FC" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">submit_work(summary)</text>
+
+  <rect x="776" y="428" width="288" height="26" rx="6" fill="#0F172A" stroke="#155E75" stroke-width="1"/>
+  <text x="920" y="445" text-anchor="middle" fill="#A5F3FC" font-size="11">Tools: edit, write, bash, read, custom &amp; MCP</text>
+
+  <!-- Arrows between Middle Row Cards -->
+  <line x1="360" y1="302" x2="390" y2="302" stroke="#818CF8" stroke-width="1.8" marker-end="url(#arrowIndigo)"/>
+  <line x1="394" y1="362" x2="364" y2="362" stroke="#34D399" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+  <line x1="726" y1="302" x2="756" y2="302" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+  <line x1="760" y1="362" x2="730" y2="362" stroke="#34D399" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+
+  <!-- Bottom Row -->
+  <!-- Host Tool Bridge & TUI -->
+  <rect x="40" y="504" width="686" height="118" rx="14" fill="#131C31" stroke="#334155" stroke-width="1.4"/>
+  <text x="60" y="532" fill="#93C5FD" font-size="12" font-weight="700">HOST EXECUTION &amp; LIVE TUI OBSERVABILITY</text>
+  <text x="60" y="556" fill="#E2E8F0" font-size="12.5">• Nested Host Tools via ctx.executeTool(): honors Pi validation, tool_call hooks, and parentToolCallId</text>
+  <text x="60" y="578" fill="#E2E8F0" font-size="12.5">• Live TUI (workflow.ts): stage stepper, nested operations, acceptance matrix, per-role tokens &amp; cost</text>
+  <text x="60" y="600" fill="#94A3B8" font-size="12">• Dual-Column Picker (picker.ts): per-column fuzzy filter, thinking level, capability strip, Ctrl+X swap</text>
+
+  <line x1="560" y1="468" x2="560" y2="500" stroke="#34D399" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+
+  <!-- Single Public Reply -->
+  <rect x="760" y="504" width="320" height="118" rx="14" fill="#0A2922" stroke="#10B981" stroke-width="1.6"/>
+  <text x="780" y="532" fill="#6EE7B7" font-size="12" font-weight="700">SINGLE PUBLIC REPLY</text>
+  <text x="780" y="558" fill="#ECFDF5" font-size="14" font-weight="700">provider.ts → Pi Session</text>
+  <text x="780" y="582" fill="#A7F3D0" font-size="12">• Terminal status: answered | accepted</text>
+  <text x="780" y="602" fill="#A7F3D0" font-size="12">  partial | steered (private drafts hidden)</text>
+
+  <line x1="726" y1="563" x2="756" y2="563" stroke="#34D399" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+</svg>

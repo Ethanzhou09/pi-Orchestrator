@@ -1,0 +1,35 @@
+# Exercises fuzzy filter, Esc clearing filter before closing, and Ctrl+X role swap.
+set timeout 8
+set stty_init "rows 30 columns 90"
+log_user 0
+proc see {pattern} {
+    expect {
+        -re $pattern {return}
+        timeout {puts stderr "Timed out waiting for $pattern"; exit 1}
+        eof {puts stderr "Pi exited while waiting for $pattern"; exit 1}
+    }
+}
+proc submit {value} {
+    send -- $value
+    after 80
+    send -- "\r"
+}
+set root [lindex $argv 0]
+spawn -noecho pi -na -ne -ns -np -nc --no-mcp --no-session -e $root -e [file join $root test models.ts] --model fixture-p/p
+see {\(fixture-p\) p}
+submit "/orchestrator"
+see {▸ Orchestrator Model}
+send -- "-e"
+see {筛选:}
+see {→ fixture-e/e}
+send -- "\033"
+see {输入筛选}
+after 80
+send -- "\033\[C"
+see {▸ Executor Model}
+send -- "\030"
+see {组合}
+see {fixture-p/p}
+send -- "\r"
+see {已启用 Orchestrator · fixture-p/p → fixture-e/e}
+send -- "\004"

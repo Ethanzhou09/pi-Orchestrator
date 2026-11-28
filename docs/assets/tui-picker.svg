@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Monaco, Consolas, monospace">
+  <defs>
+    <linearGradient id="termBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#0B1120"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Terminal Window -->
+  <rect width="960" height="540" rx="14" fill="url(#termBg)" stroke="#334155" stroke-width="1.5"/>
+  <!-- Titlebar -->
+  <rect width="960" height="38" rx="14" fill="#1E293B"/>
+  <rect y="24" width="960" height="14" fill="#1E293B"/>
+  <circle cx="24" cy="19" r="6" fill="#EF4444"/>
+  <circle cx="44" cy="19" r="6" fill="#F59E0B"/>
+  <circle cx="64" cy="19" r="6" fill="#10B981"/>
+  <text x="480" y="23" text-anchor="middle" fill="#94A3B8" font-size="12.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">pi — /orchestrator</text>
+
+  <!-- Outer Rule -->
+  <line x1="24" y1="58" x2="936" y2="58" stroke="#334155" stroke-width="1"/>
+
+  <!-- Header Bar -->
+  <text x="28" y="80" font-size="13.5">
+    <tspan fill="#38BDF8" font-weight="700">Pi Orchestrator</tspan>
+    <tspan fill="#94A3B8"> · 双模型编排配置</tspan>
+  </text>
+  <rect x="822" y="65" width="110" height="22" rx="5" fill="#451A03" stroke="#D97706" stroke-width="1"/>
+  <text x="877" y="80" text-anchor="middle" fill="#FBBF24" font-size="12" font-weight="600">共享窗口 32K</text>
+
+  <line x1="24" y1="96" x2="936" y2="96" stroke="#334155" stroke-width="1"/>
+
+  <!-- Column Headers -->
+  <text x="28" y="120" font-size="13.5">
+    <tspan fill="#38BDF8" font-weight="700">▸ Orchestrator Model</tspan>
+    <tspan fill="#64748B" font-size="12"> · 规划/验收</tspan>
+  </text>
+
+  <text x="504" y="120" font-size="13.5">
+    <tspan fill="#94A3B8" font-weight="600">  Executor Model</tspan>
+    <tspan fill="#64748B" font-size="12"> · 执行</tspan>
+  </text>
+
+  <!-- Inner Rule -->
+  <line x1="24" y1="134" x2="936" y2="134" stroke="#334155" stroke-width="1"/>
+  <line x1="484" y1="96" x2="484" y2="414" stroke="#334155" stroke-width="1"/>
+
+  <!-- Filter Row -->
+  <rect x="34" y="144" width="430" height="28" rx="6" fill="#172554" fill-opacity="0.45" stroke="#1D4ED8" stroke-opacity="0.5"/>
+  <text x="44" y="162" font-size="13">
+    <tspan fill="#94A3B8">筛选: </tspan>
+    <tspan fill="#F8FAFC">claude</tspan>
+    <tspan fill="#38BDF8">▏</tspan>
+    <tspan fill="#64748B" font-size="12"> (3)</tspan>
+  </text>
+
+  <text x="508" y="162" fill="#64748B" font-size="13">  12 个模型</text>
+
+  <!-- Left Column Rows -->
+  <rect x="34" y="182" width="430" height="28" rx="5" fill="#0EA5E9" fill-opacity="0.14"/>
+  <text x="42" y="201" fill="#38BDF8" font-size="13" font-weight="700">→ anthropic/claude-opus-4-6</text>
+  <text x="454" y="201" text-anchor="end" fill="#64748B" font-size="12">200K</text>
+
+  <text x="42" y="231" fill="#CBD5E1" font-size="13">  anthropic/claude-sonnet-4-6</text>
+  <text x="454" y="231" text-anchor="end" fill="#64748B" font-size="12">200K</text>
+
+  <text x="42" y="261" fill="#CBD5E1" font-size="13">  anthropic/claude-haiku-4-5</text>
+  <text x="454" y="261" text-anchor="end" fill="#64748B" font-size="12">200K</text>
+
+  <!-- Right Column Rows -->
+  <text x="508" y="201" fill="#CBD5E1" font-size="13">  anthropic/claude-haiku-4-5</text>
+  <text x="924" y="201" text-anchor="end" fill="#64748B" font-size="12">200K</text>
+
+  <rect x="500" y="212" width="432" height="28" rx="5" fill="#334155" fill-opacity="0.32"/>
+  <text x="508" y="231" fill="#94A3B8" font-size="13" font-weight="600">• deepseek/deepseek-flash</text>
+  <text x="924" y="231" text-anchor="end" fill="#64748B" font-size="12">32K</text>
+
+  <text x="508" y="261" fill="#CBD5E1" font-size="13">  deepseek/deepseek-v4-pro</text>
+  <text x="924" y="261" text-anchor="end" fill="#64748B" font-size="12">96K</text>
+
+  <text x="508" y="291" fill="#CBD5E1" font-size="13">  google/gemini-3-flash</text>
+  <text x="924" y="291" text-anchor="end" fill="#64748B" font-size="12">1M</text>
+
+  <text x="508" y="321" fill="#CBD5E1" font-size="13">  openai/gpt-5-mini</text>
+  <text x="924" y="321" text-anchor="end" fill="#64748B" font-size="12">128K</text>
+
+  <text x="508" y="348" fill="#64748B" font-size="12">  (2/12)</text>
+
+  <!-- Per-Column Metadata Footer -->
+  <text x="42" y="376" font-size="13">
+    <tspan fill="#94A3B8">思考 </tspan>
+    <tspan fill="#A855F7" font-weight="700">high</tspan>
+    <tspan fill="#64748B" font-size="12"> [Tab]</tspan>
+  </text>
+  <text x="42" y="398" fill="#64748B" font-size="12">200K 上下文 · 32K 输出 · 图片 · $15/$75</text>
+
+  <text x="508" y="376" font-size="13">
+    <tspan fill="#94A3B8">思考 </tspan>
+    <tspan fill="#38BDF8" font-weight="600">low</tspan>
+  </text>
+  <text x="508" y="398" fill="#64748B" font-size="12">32K 上下文 · 10K 输出 · $0.14/$0.28</text>
+
+  <!-- Bottom Rule -->
+  <line x1="24" y1="414" x2="936" y2="414" stroke="#334155" stroke-width="1"/>
+
+  <!-- Live Pairing Preview -->
+  <text x="28" y="444" font-size="13">
+    <tspan fill="#94A3B8">组合  </tspan>
+    <tspan fill="#38BDF8" font-weight="600">anthropic/claude-opus-4-6</tspan>
+    <tspan fill="#64748B" font-size="12"> (high)</tspan>
+    <tspan fill="#94A3B8">  ⟶  </tspan>
+    <tspan fill="#38BDF8" font-weight="600">deepseek/deepseek-flash</tspan>
+    <tspan fill="#64748B" font-size="12"> (low)</tspan>
+  </text>
+
+  <!-- Keybinding Hints -->
+  <text x="28" y="476" fill="#64748B" font-size="12">← → 切换列 · ↑ ↓ 选择 · 输入筛选 · Tab 思考级别 · Ctrl+X 互换 · Enter 保存 · Esc 清除筛选</text>
+  <line x1="24" y1="498" x2="936" y2="498" stroke="#334155" stroke-width="1"/>
+  <text x="932" y="520" text-anchor="end" fill="#475569" font-size="11.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif">Pi Orchestrator · Dual-Column Role Picker</text>
+</svg>
