@@ -11,6 +11,7 @@ export type RetryInfo = { attempt: number; maxAttempts: number; reason: string }
 export type ModelPhase = "waiting" | "generating";
 export type ModelState = { phase: ModelPhase; startedAt: number };
 export type Totals = Record<Role, { model: string; calls: number; usage: Usage }>;
+export type CacheHitSummary = { cacheRead: number; totalInput: number; ratio: number; percent: number };
 export type CallMetric = {
   stage: Stage;
   callIndex: number;
@@ -88,6 +89,31 @@ export function cloneTotals(totals: Totals): Totals {
     planner: { model: totals.planner.model, calls: totals.planner.calls, usage: structuredClone(totals.planner.usage) },
     executor: { model: totals.executor.model, calls: totals.executor.calls, usage: structuredClone(totals.executor.usage) },
   };
+}
+
+/** Summarize input prompt-cache reuse over non-overlapping input token counts (excluding output). */
+export function summarizeInputCacheHit(
+  usage: Pick<Usage, "input" | "cacheRead" | "cacheWrite">,
+): CacheHitSummary | undefined {
+  const cacheRead = Math.max(0, usage.cacheRead || 0);
+  const totalInput = Math.max(0, usage.input || 0) + cacheRead + Math.max(0, usage.cacheWrite || 0);
+  if (!(totalInput > 0)) return undefined;
+  const ratio = Math.min(1, cacheRead / totalInput);
+  return {
+    cacheRead,
+    totalInput,
+    ratio,
+    percent: Math.round(ratio * 100),
+  };
+}
+
+export function summarizeTotalsCacheHit(totals?: Totals): CacheHitSummary | undefined {
+  if (!totals) return undefined;
+  return summarizeInputCacheHit({
+    input: totals.planner.usage.input + totals.executor.usage.input,
+    cacheRead: totals.planner.usage.cacheRead + totals.executor.usage.cacheRead,
+    cacheWrite: totals.planner.usage.cacheWrite + totals.executor.usage.cacheWrite,
+  });
 }
 
 /** Resolve the stage where an orchestration stopped, supporting legacy persisted records without `stage`. */

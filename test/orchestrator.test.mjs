@@ -567,3 +567,58 @@ test("StageContextState keeps prefix immutable across turns and tracks intactEvi
   ]);
   await command("prompt", {message: "/probe-context"});
 });
+
+test("workflowView shows input cache hit rate when expanded in zh and en, and omits it when collapsed", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-cache-ui-"));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const probePath = join(cwd, "cache-ui-probe.ts");
+  writeFileSync(probePath, `import assert from "node:assert/strict";
+    import { setLocaleSetting } from ${JSON.stringify(join(root, "src/i18n.ts"))};
+    import { emptyUsage } from ${JSON.stringify(join(root, "src/workflow-state.ts"))};
+    import { workflowView } from ${JSON.stringify(join(root, "src/workflow.ts"))};
+    export default function(pi) {
+      pi.registerCommand("probe-cache-ui", {
+        async handler() {
+          const theme = { fg: (_c, s) => s, bold: s => s };
+          const ctx = { isError: false, keyHint: (_k, label) => label };
+          const details = {
+            status: "accepted",
+            stage: "review",
+            timeline: [
+              { stage: "plan", title: "Plan", model: "p/p", messages: [] },
+              { stage: "execute", title: "Execute", model: "e/e", messages: ["Step 1"] },
+              { stage: "review", title: "Review", model: "p/p", messages: ["OK"] },
+            ],
+            operations: [],
+            nodeOperationCounts: [0, 0, 0],
+            startedAt: 0,
+            durationMs: 1200,
+            repairRounds: 0,
+            totals: {
+              planner: { model: "p/p", calls: 2, usage: { ...emptyUsage(), input: 1500, output: 300, cacheRead: 500, cacheWrite: 0 } },
+              executor: { model: "e/e", calls: 4, usage: { ...emptyUsage(), input: 500, output: 700, cacheRead: 6700, cacheWrite: 800 } },
+            },
+          };
+
+          setLocaleSetting("zh");
+          const zhExpanded = workflowView(details, { expanded: true }, theme, ctx).render(100).join("\\n");
+          assert.match(zhExpanded, /输入缓存命中率 72%（7\\.2K \\/ 10K tok）/);
+          assert.match(zhExpanded, /缓存 84% \\(6\\.7K\\/8K\\)/);
+          const zhCollapsed = workflowView(details, { expanded: false }, theme, ctx).render(100).join("\\n");
+          assert.doesNotMatch(zhCollapsed, /输入缓存命中率/);
+
+          setLocaleSetting("en");
+          const enExpanded = workflowView(details, { expanded: true }, theme, ctx).render(100).join("\\n");
+          assert.match(enExpanded, /Input cache hit rate 72% \\(7\\.2K \\/ 10K tok\\)/);
+          assert.match(enExpanded, /cache 84% \\(6\\.7K\\/8K\\)/);
+        },
+      });
+    }`);
+  const env = {...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"), PI_OFFLINE: "1", PI_TELEMETRY: "0"};
+  delete env.PI_ORCHESTRATOR_LANG;
+  const {command} = startRpc(t, cwd, env, [
+    "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session",
+    "-e", probePath, "-e", join(root, "test/models.ts"), "--model", "fixture-e/e",
+  ]);
+  await command("prompt", {message: "/probe-cache-ui"});
+});

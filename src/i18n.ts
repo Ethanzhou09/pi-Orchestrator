@@ -97,6 +97,8 @@ const zh = {
     usageHeader: "角色用量",
     usageRow: (label: string, model: string, calls: number, inp: string, out: string, cache: string, cost: string) =>
       `${label}  ${model} · ${calls} 次 · ${inp}/${out} tok${cache ? ` · 缓存 ${cache}` : ""}${cost ? ` · ${cost}` : ""}`,
+    cacheHitRate: (percent: number, hit: string, total: string) =>
+      `输入缓存命中率 ${percent}%（${hit} / ${total} tok）`,
     statusLabels: {
       answered: "✓ 规划者已回复",
       accepted: "✓ 已验收",
@@ -265,6 +267,8 @@ const en: typeof zh = {
     usageHeader: "Role Usage",
     usageRow: (label: string, model: string, calls: number, inp: string, out: string, cache: string, cost: string) =>
       `${label}  ${model} · ${calls} calls · ${inp}/${out} tok${cache ? ` · cache ${cache}` : ""}${cost ? ` · ${cost}` : ""}`,
+    cacheHitRate: (percent: number, hit: string, total: string) =>
+      `Input cache hit rate ${percent}% (${hit} / ${total} tok)`,
     statusLabels: {
       answered: "✓ Answered by planner",
       accepted: "✓ Accepted",

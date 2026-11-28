@@ -11,7 +11,7 @@ import {
 } from "../src/evidence.ts";
 import { clip, clipOneLine, formatCost, formatDuration, formatTokens, shortModelId } from "../src/format.ts";
 import { callModelWithRetry, isTransientStreamError } from "../src/retry.ts";
-import { emptyUsage, resolveStageStates, resolveStoppedStage } from "../src/workflow-state.ts";
+import { emptyUsage, resolveStageStates, resolveStoppedStage, summarizeInputCacheHit, summarizeTotalsCacheHit } from "../src/workflow-state.ts";
 import { parsePorcelainV2Paths, targetFileFingerprint, workspaceFingerprint } from "../src/workspace.ts";
 
 function totals() {
@@ -881,4 +881,27 @@ test("format helpers format numbers, costs, durations, and clipped strings", () 
   assert.equal(clip("abcdefghij", 6), "abc\n[… truncated …]\nhij");
   assert.equal(clipOneLine("  hello\n   world  ", 20), "hello world");
   assert.equal(clipOneLine("abcdefghij", 5), "abcd…");
+});
+
+test("summarizeInputCacheHit and summarizeTotalsCacheHit compute ratio over non-overlapping input tokens", () => {
+  // 7200 / (2000 + 7200 + 800) = 72% (output tokens excluded)
+  const hit = summarizeInputCacheHit({ input: 2000, cacheRead: 7200, cacheWrite: 800, output: 5000 });
+  assert.deepEqual(hit, { cacheRead: 7200, totalInput: 10000, ratio: 0.72, percent: 72 });
+
+  const cold = summarizeInputCacheHit({ input: 4000, cacheRead: 0, cacheWrite: 1000 });
+  assert.deepEqual(cold, { cacheRead: 0, totalInput: 5000, ratio: 0, percent: 0 });
+
+  assert.equal(summarizeInputCacheHit({ input: 0, cacheRead: 0, cacheWrite: 0 }), undefined);
+
+  const planner = { model: "p/p", calls: 1, usage: { ...emptyUsage(), input: 1000, cacheRead: 0, cacheWrite: 1000 } };
+  const executor = { model: "e/e", calls: 3, usage: { ...emptyUsage(), input: 1000, cacheRead: 7200, cacheWrite: 0, output: 900 } };
+  const combined = summarizeTotalsCacheHit({ planner, executor });
+  // Combined: 7200 / (1000 + 1000 + 7200 + 1000) = 7200 / 10200 = 70.588% -> 71%
+  assert.deepEqual(combined, {
+    cacheRead: 7200,
+    totalInput: 10200,
+    ratio: 7200 / 10200,
+    percent: 71,
+  });
+  assert.equal(summarizeTotalsCacheHit(undefined), undefined);
 });

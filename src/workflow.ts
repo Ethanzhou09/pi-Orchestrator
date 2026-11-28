@@ -4,7 +4,8 @@ import { resolveCriterionDisplay } from "./criteria.ts";
 import { formatCost, formatDuration, formatTokens, shortModelId } from "./format.ts";
 import { resolveLanguage, t } from "./i18n.ts";
 import {
-  resolveStageStates, type FinishedDetails, type Operation, type StageChipState, type Totals, type WorkflowDetails,
+  resolveStageStates, summarizeInputCacheHit, summarizeTotalsCacheHit,
+  type FinishedDetails, type Operation, type StageChipState, type Totals, type WorkflowDetails,
 } from "./workflow-state.ts";
 
 export type { WorkflowDetails };
@@ -208,17 +209,25 @@ function renderUsageBreakdown(
   lines.push(theme.fg("muted", theme.bold(m.workflow.usageHeader)));
   for (const [label, role] of [["Planner ", details.totals.planner], ["Executor", details.totals.executor]] as const) {
     const cost = formatCost(role.usage.cost.total);
-    const cache = role.usage.cacheRead > 0 ? formatTokens(role.usage.cacheRead) : "";
+    const roleCache = summarizeInputCacheHit(role.usage);
+    const totalInput = roleCache?.totalInput ?? role.usage.input;
+    const cache = roleCache && roleCache.cacheRead > 0
+      ? `${roleCache.percent}% (${formatTokens(roleCache.cacheRead)}/${formatTokens(roleCache.totalInput)})`
+      : "";
     const row = "  " + m.workflow.usageRow(
       theme.fg("dim", label),
       plain(role.model),
       role.calls,
-      formatTokens(role.usage.input),
+      formatTokens(totalInput),
       formatTokens(role.usage.output),
       cache,
       cost,
     );
     pushWrapped(theme.fg("muted", row));
+  }
+  const overall = summarizeTotalsCacheHit(details.totals);
+  if (overall) {
+    pushWrapped(theme.fg("muted", "  " + m.workflow.cacheHitRate(overall.percent, formatTokens(overall.cacheRead), formatTokens(overall.totalInput))));
   }
 }
 

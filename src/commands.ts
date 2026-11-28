@@ -9,7 +9,7 @@ import {
   type Profile, type Roles, type SettingsPatch, type StoredSettings,
 } from "./profile.ts";
 import { RUN_TOOL, type ModelLimits } from "./provider.ts";
-import type { FinishedDetails } from "./workflow-state.ts";
+import { summarizeTotalsCacheHit, type FinishedDetails } from "./workflow-state.ts";
 
 function lastResult(branch: SessionEntry[]) {
   for (const entry of branch.toReversed()) {
@@ -183,6 +183,10 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
         roleTotals.usage.cacheRead,
         cost,
       ));
+    }
+    const overall = summarizeTotalsCacheHit(details.totals);
+    if (overall) {
+      lines.push("  " + m.workflow.cacheHitRate(overall.percent, formatTokens(overall.cacheRead), formatTokens(overall.totalInput)));
     }
   }
   ctx.ui.notify(lines.join("\n"), "info");
