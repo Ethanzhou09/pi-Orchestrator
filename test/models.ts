@@ -104,6 +104,46 @@ export default function(pi: ExtensionAPI) {
       ],
     }));
   }
+  if (scenario === "required-command") {
+    const command = "printf '%s\\n' verified";
+    const base = {kind: "work", steps: ["Run the configured check"], criteria: ["Check succeeds"]};
+    const binding = (criterion: string) => call("submit_plan", { ...base, requiredCommands: [{ criterion, tool: "bash", command }] });
+    const hasBinding = context => context.messages.some(m => m.role === "user" && typeof m.content === "string" &&
+      m.content.includes("C1 bash: " + JSON.stringify(command)));
+    planner.setResponses([
+      binding("C2"),
+      context => {
+        const last = context.messages.at(-1);
+        if (last?.role !== "toolResult" || !last.isError) throw Error("accepted a binding to a non-existent criterion");
+        return binding("C1");
+      },
+      context => {
+        if (!hasBinding(context) || !JSON.stringify(context.messages).includes("1. C1: E3")) throw Error("missing reviewer command handoff");
+        if (getCurrentTools(context.messages).some(t => t.name === "bash")) throw Error("reviewer can execute commands");
+        return accept("E1");
+      },
+      context => {
+        const last = context.messages.at(-1);
+        if (last?.role !== "toolResult" || !last.isError) throw Error("ls receipt was accepted for the command");
+        return accept("E2");
+      },
+      context => {
+        const last = context.messages.at(-1);
+        if (last?.role !== "toolResult" || !last.isError) throw Error("similar command receipt was accepted");
+        return accept("E3", "Accepted exact command evidence.");
+      },
+    ]);
+    worker.setResponses([
+      context => {
+        if (!hasBinding(context)) throw Error("missing executor command handoff");
+        return call("ls", {path: "."});
+      },
+      call("bash", {command: command + "; true"}),
+      call("bash", {command}),
+      report("Ran the requested check."),
+    ]);
+    return;
+  }
   if (scenario === "shell-mutation") {
     planner.setResponses([
       call("submit_plan", {kind: "work", steps: ["Write sample.txt and verify"], criteria: ["sample.txt contains OK"]}),
@@ -121,8 +161,9 @@ export default function(pi: ExtensionAPI) {
       call("read", {path: "sample.txt"}),
       context => {
         const last = context.messages.at(-1);
+        if (last?.role !== "toolResult" || last.isError || last.content[0]?.type !== "text") throw Error("missing read of restored file");
         const record = JSON.parse(last.content[0].text);
-        if (last.role !== "toolResult" || last.isError || record.output !== "OK") throw Error("reviewer did not observe restored OK");
+        if (record.output !== "OK") throw Error("reviewer did not observe restored OK");
         return accept(record.evidenceId);
       },
     ]);
@@ -146,7 +187,8 @@ export default function(pi: ExtensionAPI) {
     pi.on("context", event => ({messages: event.messages.map(m => m.role === "user"
       ? {...m, content: "这是必须保留的当前请求。".repeat(4800)} : m)}));
   }
-  if (scenario === "steer") {
+  if (scenario === "steer" || scenario === "steer-after-write") {
+    const afterWrite = scenario === "steer-after-write";
     planner.setResponses([
       call("submit_plan", {kind: "work", steps: ["Run slow check"], criteria: ["Check completed"]}),
       context => {
@@ -154,11 +196,14 @@ export default function(pi: ExtensionAPI) {
         if (!text.includes("STEER_OVERRIDE") || !text.includes("interrupted by user steering")) {
           throw Error("missing steered handoff context");
         }
+        if (afterWrite && (!text.includes("side-effect.txt") || !text.includes("outcome unknown") || !text.includes("Check their targets"))) {
+          throw Error("missing the uncertain target and re-check instruction in the next planner context");
+        }
         return call("answer_directly", {answer: "Steered fixture OK."});
       },
     ]);
     worker.setResponses([
-      call("bash", {command: "sleep 1.5"}),
+      call("bash", {command: afterWrite ? "printf written > side-effect.txt; printf SIDE_EFFECT_READY; sleep 30" : "sleep 1.5"}),
       report("Slow check finished."),
     ]);
     return;

@@ -177,22 +177,17 @@ test("EvidenceLedger records failed operations and bumps revision when throwing 
   assert.equal(ledger.revision, 0);
 
   // 2. Read throws -> clears read tracker, records failed entry & operation, keeps revision 0
-  await assert.rejects(
-    ledger.executeAndRecordTool({
-      ctx: {
-        cwd,
-        executeTool: async () => { throw new Error("READ_BOOM"); },
-      },
-      toolCall: { type: "toolCall", id: "r2", name: "read", arguments: { path: "a.txt" } },
-      nodeIndex: 0,
-      isReadAllowed: isRead,
-      acceptsImages: false,
-      readTracker: tracker,
-      signal: new AbortController().signal,
-      onStart: () => {},
-    }),
-    /READ_BOOM/,
-  );
+  const readError = await ledger.executeAndRecordTool({
+    ctx: { cwd, executeTool: async () => { throw new Error("READ_BOOM"); } },
+    toolCall: { type: "toolCall", id: "r2", name: "read", arguments: { path: "a.txt" } },
+    nodeIndex: 0,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal: new AbortController().signal,
+    onStart: () => {},
+  });
+  assert.deepEqual(JSON.parse(readError.content[0].text), { evidenceId: "E2", isError: true, output: "READ_BOOM" });
   assert.equal(ledger.revision, 0);
   assert.equal(ledger.entries.at(-1)?.error, true);
   assert.equal(ledger.operations.at(-1)?.error, true);
@@ -214,46 +209,42 @@ test("EvidenceLedger records failed operations and bumps revision when throwing 
   assert.equal(r3.repeated, false);
 
   // 3. Mutating tool throws WITHOUT modifying disk -> records error, revision stays 0
-  await assert.rejects(
-    ledger.executeAndRecordTool({
-      ctx: {
-        cwd,
-        executeTool: async () => { throw new Error("NOOP_BOOM"); },
-      },
-      toolCall: { type: "toolCall", id: "b1", name: "bash", arguments: { command: "false" } },
-      nodeIndex: 1,
-      isReadAllowed: isRead,
-      acceptsImages: false,
-      readTracker: tracker,
-      signal: new AbortController().signal,
-      onStart: () => {},
-    }),
-    /NOOP_BOOM/,
-  );
+  const noopError = await ledger.executeAndRecordTool({
+    ctx: { cwd, executeTool: async () => { throw new Error("NOOP_BOOM"); } },
+    toolCall: { type: "toolCall", id: "b1", name: "bash", arguments: { command: "false" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal: new AbortController().signal,
+    onStart: () => {},
+  });
+  assert.equal(noopError.isError, true);
+  assert.equal(noopError.error?.message, "NOOP_BOOM");
   assert.equal(ledger.revision, 0);
   assert.equal(ledger.entries.at(-1)?.mutated, false);
   assert.equal(ledger.operations.at(-1)?.error, true);
 
   // 4. Mutating tool modifies disk AND THEN throws -> bumps revision to 1 and invalidates E1/E3
-  await assert.rejects(
-    ledger.executeAndRecordTool({
-      ctx: {
-        cwd,
-        executeTool: async () => {
-          writeFileSync(join(cwd, "a.txt"), "corrupted-halfway");
-          throw new Error("PARTIAL_WRITE_BOOM");
-        },
+  const writeError = await ledger.executeAndRecordTool({
+    ctx: {
+      cwd,
+      executeTool: async () => {
+        writeFileSync(join(cwd, "a.txt"), "corrupted-halfway");
+        throw new Error("PARTIAL_WRITE_BOOM");
       },
-      toolCall: { type: "toolCall", id: "b2", name: "bash", arguments: { command: "write && fail" } },
-      nodeIndex: 1,
-      isReadAllowed: isRead,
-      acceptsImages: false,
-      readTracker: tracker,
-      signal: new AbortController().signal,
-      onStart: () => {},
-    }),
-    /PARTIAL_WRITE_BOOM/,
-  );
+    },
+    toolCall: { type: "toolCall", id: "b2", name: "bash", arguments: { command: "write && fail" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal: new AbortController().signal,
+    onStart: () => {},
+  });
+  assert.equal(writeError.isError, true);
+  assert.equal(writeError.error?.message, "PARTIAL_WRITE_BOOM");
+  assert.equal(writeError.workspaceChanged, true);
   assert.equal(ledger.revision, 1);
   assert.equal(ledger.entries.at(-1)?.error, true);
   assert.equal(ledger.entries.at(-1)?.mutated, true);
@@ -499,25 +490,24 @@ test("EvidenceLedger records fingerprintMs and folds large repeated reads only w
   assert.equal(wOk.record.mutated, true);
 
   // 2. Write throws after mutating target file -> targetFileFingerprint catches it and bumps revision to 2
-  await assert.rejects(
-    ledger.executeAndRecordTool({
-      ctx: {
-        cwd,
-        executeTool: async () => {
-          writeFileSync(join(cwd, "out.txt"), "v2-corrupt");
-          throw new Error("WRITE_HALF_FAILED");
-        },
+  const editError = await ledger.executeAndRecordTool({
+    ctx: {
+      cwd,
+      executeTool: async () => {
+        writeFileSync(join(cwd, "out.txt"), "v2-corrupt");
+        throw new Error("WRITE_HALF_FAILED");
       },
-      toolCall: { type: "toolCall", id: "w2", name: "edit", arguments: { path: "out.txt" } },
-      nodeIndex: 1,
-      isReadAllowed: isRead,
-      acceptsImages: false,
-      readTracker: tracker,
-      signal,
-      onStart: () => {},
-    }),
-    /WRITE_HALF_FAILED/,
-  );
+    },
+    toolCall: { type: "toolCall", id: "w2", name: "edit", arguments: { path: "out.txt" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal,
+    onStart: () => {},
+  });
+  assert.equal(editError.isError, true);
+  assert.equal(editError.error?.message, "WRITE_HALF_FAILED");
   assert.equal(ledger.revision, 2);
 
   // 3. Large read first time (E3) -> full text
@@ -756,25 +746,25 @@ test("EvidenceLedger advances revision and invalidates prior reads on failed or 
   assert.equal(ledger.revision, 1);
 
   // 4. Mutating bash modifies target.txt and THROWS while fingerprint is null
-  await assert.rejects(
-    ledger.executeAndRecordTool({
-      ctx: {
-        cwd,
-        executeTool: async () => {
-          writeFileSync(join(cwd, "target.txt"), "after-throw");
-          throw new Error("HALF_FAIL");
-        },
+  const bError = await ledger.executeAndRecordTool({
+    ctx: {
+      cwd,
+      executeTool: async () => {
+        writeFileSync(join(cwd, "target.txt"), "after-throw");
+        throw new Error("HALF_FAIL");
       },
-      toolCall: { type: "toolCall", id: "b2", name: "bash", arguments: { command: "echo after-throw > target.txt" } },
-      nodeIndex: 1,
-      isReadAllowed: isRead,
-      acceptsImages: false,
-      readTracker: tracker,
-      signal,
-      onStart: () => {},
-    }),
-    /HALF_FAIL/,
-  );
+    },
+    toolCall: { type: "toolCall", id: "b2", name: "bash", arguments: { command: "echo after-throw > target.txt" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal,
+    onStart: () => {},
+  });
+  assert.equal(bError.isError, true);
+  assert.equal(bError.error?.message, "HALF_FAIL");
+  assert.equal(bError.workspaceChanged, false);
   assert.equal(ledger.revision, 2);
   assert.equal(ledger.entries.at(-1)?.mutated, true);
   assert.throws(
@@ -837,8 +827,10 @@ test("EvidenceLedger.executeReadBatch runs with bounded concurrency, commits in 
   assert.deepEqual(results.map(r => r.record?.id), ["E1", "E2", "E3", "E4"]);
   assert.equal(results[0].folded, false);
   assert.equal(results[1].repeated, true);
-  assert.equal(results[1].folded, true);
-  assert.equal(JSON.parse(results[1].content[0].text).output, "[Unchanged content already shown in E1]");
+  assert.equal(results[1].alreadyVisible, false); // E1 had not yet been sent to the model.
+  assert.equal(results[1].folded, false);
+  assert.equal(JSON.parse(results[1].content[0].text).output, large);
+  assert.equal(visible.size, 0);
   assert.equal(results[2].isError, true);
   assert.ok(results[2].error);
   assert.equal(results[3].isError, false);

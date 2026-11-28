@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { EventEmitter, once } from "node:events";
+import { EventEmitter, on, once } from "node:events";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { tmpdir } from "node:os";
@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { resolveStageStates } from "../src/workflow-state.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-for (const scenario of ["direct", "direct-image", "plan-error", "architecture", "read-loop", "grep-loop", "missing-file-clarify", "project-analysis", "long-task", "legacy-call-limit", "many-evidence-review", "inspected", "mixed", "success", "en-success", "auto-locale-en", "historical-image", "repair", "shell-mutation", "transient-retry", "long-review", "non-consecutive-corrections", "denied", "en-denied", "print", "windows", "oversize"]) {
+for (const scenario of ["direct", "direct-image", "plan-error", "architecture", "read-loop", "grep-loop", "missing-file-clarify", "project-analysis", "long-task", "legacy-call-limit", "many-evidence-review", "inspected", "mixed", "success", "en-success", "auto-locale-en", "historical-image", "repair", "shell-mutation", "required-command", "transient-retry", "long-review", "non-consecutive-corrections", "denied", "en-denied", "print", "windows", "oversize"]) {
   test("Pi: " + scenario, t => {
     const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-"));
     t.after(() => rmSync(cwd, {recursive: true, force: true}));
@@ -18,6 +18,7 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
       "-e", root, "-e", join(root, "test/models.ts"), "--model", scenario === "print" ? "orchestrator/default" : "orchestrator",
       "--orchestrator-planner", "fixture-p/p", "--orchestrator-executor", "fixture-e/e"];
     if (scenario === "grep-loop") args.push("--tools", "orchestrate_run,read,grep");
+    if (scenario === "required-command") args.push("--tools", "orchestrate_run,ls,bash");
     if (scenario !== "print") args.push("--mode", "json");
     const direct = scenario === "direct" || scenario === "direct-image";
     if (scenario === "inspected") writeFileSync(join(cwd, "sample.txt"), "pending");
@@ -37,6 +38,7 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
     if (direct) prompt = "Explain recursion in a sentence.";
     if (analysis) prompt = "Explain the architecture described in sample.txt.";
     if (scenario === "project-analysis") prompt = "你能帮我分析下这个项目的实现的架构吗";
+    if (scenario === "required-command") prompt = "Run the exact shell check and verify that it passed.";
     const env = {...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"),
       PI_OFFLINE: "1", PI_TELEMETRY: "0", PI_ORCHESTRATOR_RETRY_MS: "10", ORCHESTRATOR_TEST: scenario};
     if (scenario === "auto-locale-en") {
@@ -148,6 +150,14 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
       assert.equal(existsSync(join(cwd, "sample.txt")), false);
       return;
     }
+    if (scenario === "required-command") {
+      assert.equal(result.details.status, "accepted", publicText);
+      assert.equal(publicText, "Accepted exact command evidence.");
+      assert.deepEqual(result.details.checks, [{criterion: "C1", evidence: ["E3"]}]);
+      assert.deepEqual(result.details.operations.map(op => [op.tool, op.error]), [["ls", false], ["bash", false], ["bash", false]]);
+      assert.equal(result.details.totals.planner.calls, 5);
+      return;
+    }
     if (scenario === "oversize") {
       assert.equal(result.details.status, "partial");
       assert.equal(result.details.totals.planner.calls, 1);
@@ -229,6 +239,7 @@ function startRpc(t, cwd, env, args, responders = {}) {
   rl.on("line", line => {
     const event = JSON.parse(line);
     events.push(event);
+    notifications.emit("event", event);
     if (event.type === "agent_settled") notifications.emit("settled");
     if (event.type === "extension_ui_request" && event.method === "select") {
       picks.push(event.options);
@@ -261,7 +272,13 @@ function startRpc(t, cwd, env, args, responders = {}) {
     ]);
     return events.slice(start).filter(e => e.type === "message_end" && e.message.role === "assistant").map(e => e.message);
   }
-  return {command, picks, inputs, promptAndSettle};
+  return {command, picks, inputs, promptAndSettle, events, notifications};
+}
+
+async function waitForRpcEvent(notifications, matches) {
+  for await (const [event] of on(notifications, "event", {signal: AbortSignal.timeout(8000)})) {
+    if (matches(event)) return event;
+  }
 }
 
 for (const [deadlineSeconds, expected, forbidden] of [
@@ -469,6 +486,44 @@ test("RPC steering aborts active execution gracefully and replans with steered i
   assert.equal(assistants.at(-1)?.content?.[0]?.text, "Steered fixture OK.");
 });
 
+test("RPC steering records a dispatched shell operation even when interrupted after it writes", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-steer-write-"));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const env = {...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"), PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    PI_ORCHESTRATOR_LANG: "en", ORCHESTRATOR_TEST: "steer-after-write"};
+  const {command, events, notifications} = startRpc(t, cwd, env, [
+    "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session", "-e", root, "-e", join(root, "test/models.ts"),
+    "--model", "orchestrator", "--orchestrator-planner", "fixture-p/p", "--orchestrator-executor", "fixture-e/e",
+  ]);
+  // The child only emits this output after writing the file and is still awaiting sleep.
+  await Promise.all([
+    waitForRpcEvent(notifications, event => event.type === "tool_execution_update" && event.toolName === "bash" &&
+      event.partialResult?.content.some(block => block.type === "text" && block.text.includes("SIDE_EFFECT_READY"))),
+    command("prompt", {message: "Run slow check"}),
+  ]);
+  assert.equal(readFileSync(join(cwd, "side-effect.txt"), "utf8"), "written");
+  assert.equal(events.some(ev => ev.type === "tool_execution_end" && ev.toolName === "bash"), false);
+  await Promise.all([
+    once(notifications, "settled", {signal: AbortSignal.timeout(8000)}),
+    command("steer", {message: "STEER_OVERRIDE"}),
+  ]);
+  const results = events.filter(ev => ev.type === "message_end" && ev.message.role === "toolResult" && ev.message.toolName === "orchestrate_run")
+    .map(ev => ev.message);
+  assert.deepEqual(results.map(result => result.details.status), ["steered", "answered"], JSON.stringify(results));
+  const [op] = results[0].details.operations;
+  assert.equal(results[0].details.operations.length, 1);
+  assert.deepEqual(results[0].details.nodeOperationCounts, [0, 1]);
+  assert.equal(op.tool, "bash");
+  assert.equal(op.state, "interrupted");
+  assert.equal(op.error, true);
+  assert.match(op.target, /side-effect\.txt/);
+  assert.match(results[0].content[0].text, /Check their targets[\s\S]*outcome unknown/);
+  assert.equal(results[1].content[0].text, "Steered fixture OK.");
+  assert.deepEqual(results[1].details.operations, []);
+  assert.equal(events.filter(ev => ev.type === "tool_execution_start" && ev.toolName === "bash").length, 1);
+  assert.equal(readFileSync(join(cwd, "side-effect.txt"), "utf8"), "written");
+});
+
 test("first prompt after upgrading the legacy virtual model in a running Pi session", async t => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-upgrade-"));
   t.after(() => rmSync(cwd, {recursive: true, force: true}));
@@ -592,7 +647,7 @@ test("StageContextState keeps prefix immutable across turns and tracks intactEvi
   t.after(() => rmSync(cwd, {recursive: true, force: true}));
   const probePath = join(cwd, "ctx-probe.ts");
   writeFileSync(probePath, `import assert from "node:assert/strict";
-    import { createStageContextState, prepareRoleRequest } from ${JSON.stringify(join(root, "src/context.ts"))};
+    import { appendStageExchange, createStageContextState, prepareRoleRequest } from ${JSON.stringify(join(root, "src/context.ts"))};
     export default function(pi) {
       pi.registerCommand("probe-context", {
         async handler(_, ctx) {
@@ -604,8 +659,7 @@ test("StageContextState keeps prefix immutable across turns and tracks intactEvi
             {role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [{type: "text", text: "Earlier reply"}], stopReason: "stop", usage: {input:1,output:1,cacheRead:0,cacheWrite:0,totalTokens:2,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}, timestamp: 2},
             {role: "user", timestamp: 3, content: "Current request"},
           ];
-          const trail = [];
-          const req1 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], trail, 2200, [], state);
+          const req1 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], state, 2200);
           const prefix0 = structuredClone(req1.context.messages);
 
           const makeTurn = (id, text) => ([
@@ -613,20 +667,20 @@ test("StageContextState keeps prefix immutable across turns and tracks intactEvi
             {role: "toolResult", toolCallId: id, toolName: "read", content: [{type: "text", text: JSON.stringify({evidenceId: id, isError: false, output: text})}], isError: false, timestamp: 11},
           ]);
 
-          trail.push(...makeTurn("E1", "A".repeat(1200)));
-          const req2 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], trail, 2200, [], state);
+          appendStageExchange(state, makeTurn("E1", "A".repeat(1200)));
+          const req2 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], state, 2200);
           assert.deepEqual(req2.context.messages.slice(0, prefix0.length), prefix0);
           assert.equal(req2.intactEvidenceIds.has("E1"), true);
 
-          trail.push(...makeTurn("E2", "B".repeat(1200)));
-          const req3 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], trail, 2200, [], state);
+          appendStageExchange(state, makeTurn("E2", "B".repeat(1200)));
+          const req3 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], state, 2200);
           assert.deepEqual(req3.context.messages.slice(0, prefix0.length), prefix0);
           assert.equal(req3.intactEvidenceIds.has("E1"), true);
           assert.equal(req3.intactEvidenceIds.has("E2"), true);
 
           // Push past usable budget (2200 window) to trigger high-water compaction while preserving prefix0
-          trail.push(...makeTurn("E3", "C".repeat(2800)));
-          const req4 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], trail, 2200, [], state);
+          appendStageExchange(state, makeTurn("E3", "C".repeat(5000)));
+          const req4 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], state, 2200);
           assert.deepEqual(req4.context.messages.slice(0, prefix0.length), prefix0);
           assert.equal(req4.intactEvidenceIds.has("E3"), true);
           assert.equal(req4.intactEvidenceIds.has("E1"), false);
@@ -634,11 +688,14 @@ test("StageContextState keeps prefix immutable across turns and tracks intactEvi
         },
       });
     }`);
-  const {command} = startRpc(t, cwd, {...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"), PI_OFFLINE: "1", PI_TELEMETRY: "0"}, [
+  const {command, notifications} = startRpc(t, cwd, {...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"), PI_OFFLINE: "1", PI_TELEMETRY: "0"}, [
     "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session",
     "-e", probePath, "-e", join(root, "test/models.ts"), "--model", "fixture-e/e",
   ]);
-  await command("prompt", {message: "/probe-context"});
+  await Promise.all([
+    waitForRpcEvent(notifications, event => event.type === "extension_ui_request" && event.method === "notify" && event.message === "CTX_PREFIX_OK"),
+    command("prompt", {message: "/probe-context"}),
+  ]);
 });
 
 test("workflowView shows input cache hit rate when expanded in zh and en, and omits it when collapsed", async t => {

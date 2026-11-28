@@ -5,7 +5,12 @@ import type { Role } from "./profile.ts";
 
 export type Stage = "plan" | "execute" | "review";
 export type Milestone = { stage: Stage; title: string; model: string; messages: string[] };
-export type Operation = { id: string; tool: string; target?: string; detail?: string; error: boolean; node: number; durationMs?: number; fingerprintMs?: number };
+export type Operation = {
+  id: string; tool: string; target?: string; detail?: string; error: boolean; node: number;
+  durationMs?: number; fingerprintMs?: number;
+  /** Terminal success/failure omits state for compatibility with persisted records. */
+  state?: "running" | "interrupted";
+};
 export type BudgetInfo = { model: string; estimatedInput: number; contextWindow: number };
 export type RetryInfo = { attempt: number; maxAttempts: number; reason: string };
 export type ModelPhase = "waiting" | "generating";

@@ -14,10 +14,15 @@ export const answerTool = {
 };
 export const planTool = {
   name: "submit_plan",
-  description: "Delegate to the executor. List concrete steps and verifiable criteria, numbered C1, C2, ... by the host. The user sees the assigned steps: write them in the user's language. Use work for files, commands or verification. Use answer for a self-contained text task only when delegation is requested.",
+  description: "Delegate to the executor. List concrete steps and verifiable criteria, numbered C1, C2, ... by the host. Bind each explicitly required test or command to its criterion with requiredCommands. Use exact commands that preserve the required exit status. Write steps in the user's language. Use work for files, commands or verification; use answer for self-contained text only when delegation is requested.",
   parameters: Type.Object({
     kind: Type.Union([Type.Literal("work"), Type.Literal("answer")]),
     steps: list(text), criteria: list(text),
+    requiredCommands: Type.Optional(Type.Array(Type.Object({
+      criterion: Type.String({pattern: "^C[1-9][0-9]*$", description: "The criterion ID this command verifies, such as C1."}),
+      tool: Type.Union([Type.Literal("bash"), Type.Literal("powershell")]),
+      command: Type.String({minLength: 1, maxLength: 8000, description: "Exact shell tool command argument; must exit successfully on the final revision."}),
+    }), {maxItems: 24})),
   }),
 };
 export const reportTool = {

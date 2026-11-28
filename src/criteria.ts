@@ -1,5 +1,42 @@
-import type { Review } from "./contracts.ts";
+import type { Plan, Review } from "./contracts.ts";
 import type { FinishedDetails } from "./workflow-state.ts";
+
+export type CommandRequirement = NonNullable<Plan["requiredCommands"]>[number];
+export type ShellTool = CommandRequirement["tool"];
+export const defaultShell: ShellTool = process.platform === "win32" ? "powershell" : "bash";
+
+export function isShellTool(name: string): name is ShellTool {
+  return name === "bash" || name === "powershell";
+}
+
+/** Explicit bindings are authoritative. Infer only standalone command criteria, not arbitrary prose. */
+export function requiredCommandsForPlan(plan: Plan, shell = defaultShell): CommandRequirement[] {
+  const byKey = new Map<string, CommandRequirement>();
+  for (const required of plan.requiredCommands ?? []) {
+    const { criterion, command, tool } = required;
+    if (!command.trim() || !isShellTool(tool) || !/^C[1-9]\d*$/.test(criterion) || Number(criterion.slice(1)) > plan.criteria.length) {
+      throw new Error("Bind each required command to an existing criterion ID, a shell tool, and a non-empty command.");
+    }
+    byKey.set(JSON.stringify([criterion, tool, command]), { criterion, command, tool });
+  }
+  for (const [i, text] of plan.criteria.entries()) {
+    const criterion = `C${i + 1}`;
+    const c = text.trim();
+    const runQuoted = c.match(/^(?:(?:run|rerun|re-run|execute|verify with)\s+|(?:重新运行|运行|执行)\s*)`([^`\r\n]+)`(?:\s*(?:and pass|successfully|并通过|通过))?[.。]?$/i)?.[1];
+    const passingQuoted = c.match(/^`([^`\r\n]+)`\s*(?:must\s+)?(?:pass(?:es)?\b|succeed(?:s)?\b|通过|成功)[.。]?$/i)?.[1];
+    const npmTest = c.match(/^(?:(?:run|rerun|re-run|execute)\s+|(?:重新运行|运行|执行)\s*)?(npm test)(?:\s*(?:并通过|通过|(?:and\s+)?(?:must\s+)?pass(?:es)?\b))?[.。]?$/i)?.[1];
+    // A leading quoted filename or identifier followed by 'passes' is not necessarily a shell command.
+    const command = runQuoted?.trim() || (passingQuoted && /\s|^\.\//.test(passingQuoted.trim()) ? passingQuoted.trim() : npmTest);
+    if (command && ![...byKey.values()].some(binding => binding.criterion === criterion && binding.command.trim() === command)) {
+      byKey.set(JSON.stringify([criterion, shell, command]), { criterion, command, tool: shell });
+    }
+  }
+  return [...byKey.values()];
+}
+
+export function criterionIdMatches(label: string, index: number): boolean {
+  return label.trim().match(/^C\s*(\d+)\b/i)?.[1] === String(index + 1);
+}
 
 export type CriterionDisplay = {
   id: string;
@@ -22,12 +59,8 @@ export function findCriterionCheck(
   index: number,
   criterionText: string,
 ): Review["checks"][number] | undefined {
-  const expectedText = criterionText.trim();
-  const expectedNumber = String(index + 1);
-  return checks?.find(c => {
-    const label = c.criterion.trim();
-    return label === expectedText || label.match(/^C\s*(\d+)\b/i)?.[1] === expectedNumber;
-  });
+  return checks?.find(c => criterionIdMatches(c.criterion, index))
+    ?? checks?.find(c => c.criterion.trim() === criterionText.trim());
 }
 
 /** Separate whether a criterion passed overall review from whether evidence IDs exist to display. */

@@ -8,6 +8,12 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - **Task deadline defaults to unlimited (`src/settings.ts`, `src/deadline.ts`, `src/extension.ts`)**: `deadlineSeconds: 0` (the new default) skips the task timer so long exploratory runs are not cut off; positive values `1–3600` still abort with `Task timed out`. `/orchestrator config timeout 0` disables the limit, status/config labels report "unlimited" instead of `0s`, and manual cancel plus steering still interrupt the run. Existing positive settings continue to apply until changed.
 - **Blank interactive input keeps the stored setting (`src/commands.ts`, `src/settings.ts`)**: the interactive `/orchestrator config` prompt now parses numeric answers with `parseInteractiveNumber`, so an empty or whitespace-only timeout answer keeps the current deadline instead of coercing `""` to `0` and silently disabling the limit; only an explicit `0` does. Non-integer input still raises the validation error.
 
+### Fixed
+- Stop consecutive identical tool failures without adding a total time or tool-call limit. Read-loop checks only count outputs that are still fully visible to the model.
+- Record dispatched side-effecting tools once, with an unknown outcome on interruption; carry the target into the next steering turn for verification before retrying.
+- Keep an incremental stage transcript and release compacted or evicted payloads, including old images, without dropping the latest call/result exchange.
+- Require exact, current-revision successful shell receipts for any acceptance criterion that binds a command.
+
 ## [0.1.1] - 2026-11-28
 
 ### Fixed

@@ -33,9 +33,10 @@ Throughout the entire flow, internal planning drafts, tool-call chatter, and rew
 ## Features
 
 - **Dual-Path Intelligence**: Conversational questions and read-only codebase analyses are answered directly via `answer_directly` (zero executor calls), while tasks requiring edits, commands, or verification automatically route through `submit_plan` → Executor → `finish_review`.
-- **Evidence &amp; Revision Ledger**: Every host tool execution gets an immutable evidence ID (`E1..En`) tagged with a workspace revision (`rev`). `edit` and `write` track mutations via targeted file snapshots, while `bash` and custom/MCP tools use abortable Git-root or directory fingerprinting — conservatively advancing `rev` when a potentially mutating tool fails, throws, or triggers the large-repo circuit breaker. Acceptance requires valid, current-revision, non-error evidence mapped to every criterion (`C1..Cn`).
+- **Evidence &amp; Revision Ledger**: Host tool executions get evidence IDs (`E1..En`) and workspace revisions (`rev`). The revision advances after observed changes, successful writes, or when a dispatched tool's side effects cannot be determined. Acceptance requires successful evidence from the current revision for each work criterion (`C1..Cn`).
+- **Required Command Evidence**: A plan can bind exact `bash` or `powershell` commands to criteria. Each bound command needs a successful host execution on the current revision, cited under that criterion. Exit codes come from host metadata, not stdout or the worker's report. Unbound qualitative criteria still use ordinary evidence.
 - **Automated Repair Loop**: When verification reveals missing checks or failed assertions, the Reviewer sends only the unmet criteria back to the Executor (configurable `maxRepairRounds`, `0–5`, default `1`).
-- **Per-Role Context Budgeting &amp; Prompt-Cache Preservation**: The shared Pi session uses the smaller context window of the two models, while each Planner, Executor, and Reviewer call independently budgets against its own physical model window and output cap. Each stage uses an isolated `sessionId` and prefix-stable packing — compacting earlier tool outputs in batches only at high-water thresholds, preserving an index of dropped evidence, and safely folding unchanged large repeated reads when prior evidence remains intact.
+- **Per-Role Context Budgeting &amp; Prompt-Cache Preservation**: The shared Pi session uses the smaller context window of the two models, while each Planner, Executor, and Reviewer call independently budgets against its own physical model window and output cap. Each stage uses an isolated `sessionId` and keeps an incremental transcript of paired tool-call exchanges. When the window fills or shrinks, it compacts or releases old text and images while preserving evidence summaries and re-check hints and reusing the prompt prefix where it fits.
 - **Crafted Interactive TUI**:
   - **Bilingual English &amp; Chinese UI**: defaults to English (`locale: "en"`), and supports switching to Chinese or OS-locale auto-detection at any time via `/orchestrator config lang en|zh|auto`, `PI_ORCHESTRATOR_LANG`, or `Ctrl+L` inside the role picker.
   - **Dual-Column Fuzzy Picker** (`/orchestrator`): per-column live fuzzy filtering (blocking `Enter` save while either column has an active zero-match filter), thinking-level cycling (`Tab`), live capability &amp; pricing strips, shared window indicator, `Ctrl+X` role swap, `Ctrl+L` live language toggle, and mouse support.
@@ -45,8 +46,8 @@ Throughout the entire flow, internal planning drafts, tool-call chatter, and rew
   - **Bounded Concurrent Reads**: independent built-in read-only tool batches (`read`, `grep`, `find`, `ls`) execute concurrently (up to 4) and commit evidence in deterministic call order.
   - Automatic exponential backoff retries (up to 2 attempts) for transient `429` / `5xx` / network errors.
   - Multi-step dynamic window shrinking on confirmed context-overflow errors.
-  - **Graceful Steering**: sending a `steer` message mid-run aborts the current attempt cleanly (`steered` terminal status) and hands workspace context to the next replanned turn.
-  - **Read-Loop Guard**: detects consecutive identical `read` / `grep` / `find` / `ls` batches with unchanged results and nudges the model to conclude.
+  - **Graceful Steering**: a dispatched side-effecting operation that is interrupted is recorded once as **outcome unknown**. The next plan is told which target to check before retrying; the operation is not replayed automatically.
+  - **No-Progress Guards**: identical reads count as repeats only if their full earlier output was still in the outgoing context. Identical tool failures across consecutive batches without new evidence or observed workspace changes first prompt a change of approach; continued identical failures close the stage with a report or blocker. These guards add no total call or time limit.
   - **Crash / Retry Guard**: records branch checkpoints via `pi.appendEntry` to prevent blind replay of interrupted side effects.
 - **Custom &amp; MCP Tool Support**: Executor inherits host-enabled tools (excluding `orchestrate_run`), while Planner/Reviewer automatically get read-only tools plus any custom/MCP tools annotated with `readOnlyHint: true`.
 
@@ -246,8 +247,8 @@ sequenceDiagram
 
 1. **Single Public Reply Boundary**: Pi's `message_update` streams assistant text directly to clients. To prevent private planning drafts or unverified executor claims from leaking into the session transcript, `extension.ts` routes normal turns through a deterministic local stream adapter (`provider.ts`) that emits only a `toolCall` to `orchestrate_run` and streams the final verified text only once after `orchestrate_run` returns. (`reason === "direct"` calls such as compaction bypass the adapter and route directly to the Executor model.)
 2. **Typed Internal Contracts (`contracts.ts`)**: Plain assistant text inside any internal stage never mutates state or finishes a stage — models must invoke `answer_directly`, `submit_plan`, `submit_work`, or `finish_review` (each validated via TypeBox).
-3. **Evidence &amp; Revision Integrity (`evidence.ts`, `workspace.ts`, `criteria.ts`)**: `edit` and `write` track file mutations via targeted snapshots, while `bash` and custom/MCP tools use abortable Git-root-aware (with non-Git fallback and large-repo circuit-breaker) workspace fingerprinting — conservatively advancing `revision` when a potentially mutating tool fails, throws, or cannot be fingerprinted (`null`). `checkReview()` blocks `verdict: "accept"` unless every criterion `C1..Cn` cites non-error evidence from the current revision and at least one post-edit read or command check exists.
-4. **Role-Isolated Context &amp; Cache-Friendly Packing (`context.ts`, `run.ts`)**: `StageContextState` and `prepareRoleRequest()` calculate token budgets against each physical model's `contextWindow` and `maxTokens` (accounting for dense UTF-8/CJK text), isolate each stage under its own `sessionId`, preserve a stable turn prefix for prompt-cache reuse, compact older tool outputs in batches only at high-water thresholds with an evidence-index summary, and gate folding of unchanged large repeated reads via `intactEvidenceIds`.
+3. **Evidence &amp; Revision Integrity (`evidence.ts`, `workspace.ts`, `criteria.ts`)**: Targeted snapshots track `edit` and `write`; abortable Git or directory fingerprints track shell and other potentially mutating tools. Unknown side effects invalidate prior evidence. `checkReview()` requires current-revision evidence for each work criterion, a fresh non-mutating check after workspace changes, and every bound command's exact shell and successful host receipt under its own criterion.
+4. **Role-Isolated Context &amp; Cache-Friendly Packing (`context.ts`, `run.ts`)**: `StageContextState` appends whole exchanges with cached token estimates and releases payloads that are replaced or evicted. `prepareRoleRequest()` preserves the latest exchange and reuses the prefix when possible. Its `intactEvidenceIds` describes the outgoing context, not every result ever read in the stage.
 
 ### Module Map
 
@@ -274,13 +275,15 @@ sequenceDiagram
 
 ## Testing &amp; Documentation
 
-Run the combined unit and integration suite (`test/unit.test.mjs` + `test/orchestrator.test.mjs`, spawning real `pi` CLI processes in isolated temporary directories using offline fixture providers and Expect PTY scripts):
+Install the local test dependencies, then run the combined suite (`test/unit.test.mjs`, `test/long-run.test.mjs`, and `test/orchestrator.test.mjs`). Integration tests spawn real `pi` CLI processes in isolated directories with offline fixture providers and Expect PTY scripts:
 
 ```sh
+npm install
 npm test
 ```
 
 The test suite covers:
+- Long-run regressions: repeated failures versus productive exploration, steering after a file is written, bounded transcript retention and re-reading evicted evidence, and exact required-command verification
 - Unit tests (`test/unit.test.mjs`): stage-state transitions, criterion matching &amp; revision checks, `EvidenceLedger` mutation/throw/null-fingerprint soundness, bounded concurrent read batches, large repeated-read folding, abortable Git-root &amp; non-Git fingerprinting, transient retry logic, format helpers, and input cache-hit calculations
 - Direct answers (`direct`, `direct-image`), read-only codebase analysis (`architecture`, `project-analysis`), clarification &amp; read/grep loop termination (`missing-file-clarify`, `read-loop`, `grep-loop`)
 - Full Plan → Execute → Review cycles (`success`, `en-success`), repair rework (`repair`), shell-based mutations (`shell-mutation`), large evidence/review outputs (`many-evidence-review`, `long-review`), historical image turns (`historical-image`), host tool blocking (`denied`, `en-denied`), and `--mode print`

@@ -1,4 +1,4 @@
-import type { KeybindingHints, Theme, ToolRenderContext, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
+import type { KeybindingHints, Theme, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, stripTerminalSequences, truncateToWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
 import { resolveCriterionDisplay } from "./criteria.ts";
 import { formatCost, formatDuration, formatTokens, shortModelId } from "./format.ts";
@@ -48,7 +48,7 @@ function countNodeOperations(operations: readonly Operation[], nodeIndex: number
 
 export function workflowCallView(
   theme: Theme,
-  context: Pick<ToolRenderContext, "durationMs" | "isPartial">,
+  context: { durationMs?: number; isPartial: boolean },
   pair?: { planner: string; executor: string },
 ): Component {
   return {
@@ -94,9 +94,12 @@ function renderOperationLine(op: Operation, expanded: boolean, width: number, th
     ? ` +${formatDuration(op.fingerprintMs)} fp`
     : "";
   const suffix = (op.detail ? " " + op.detail : "") +
+    (op.state === "interrupted" ? " " + t().run.actionInterrupted.trim() : "") +
     (expanded && op.durationMs !== undefined ? " · " + formatDuration(op.durationMs) + fpSuffix : "");
+  const [color, icon] = op.state === "interrupted" ? ["warning", "?"] as const
+    : op.state === "running" ? ["accent", "…"] as const : op.error ? ["error", "×"] as const : ["muted", "✓"] as const;
   return truncateToWidth(
-    theme.fg(op.error ? "error" : "muted", "    " + (op.error ? "× " : "✓ ") + plain(parts)) +
+    theme.fg(color, `    ${icon} ` + plain(parts)) +
       (suffix ? theme.fg("dim", plain(suffix)) : ""),
     width,
     "…",

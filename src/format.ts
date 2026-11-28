@@ -33,10 +33,13 @@ export function shortModelId(full: string): string {
 
 export function clip(s: string, max: number): string {
   if (s.length <= max) return s;
-  return s.slice(0, Math.floor(max / 2)) + "\n[… truncated …]\n" + s.slice(-Math.floor(max / 2));
+  const half = Math.floor(max / 2);
+  const summary = s.slice(0, half) + "\n[… truncated …]\n" + s.slice(-half);
+  // Copy the small summary instead of retaining large backing strings through slices/ropes.
+  return Buffer.from(summary, "utf16le").toString("utf16le");
 }
 
 export function clipOneLine(s: string, max: number): string {
   const single = s.replace(/\s+/g, " ").trim();
-  return single.length <= max ? single : single.slice(0, max - 1) + "…";
+  return single.length <= max ? single : Buffer.from(single.slice(0, max - 1) + "…", "utf16le").toString("utf16le");
 }

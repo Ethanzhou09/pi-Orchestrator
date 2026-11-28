@@ -34,7 +34,7 @@
     ]
   },
   "scripts": {
-    "test": "node --test test/unit.test.mjs test/orchestrator.test.mjs"
+    "test": "node --test test/unit.test.mjs test/long-run.test.mjs test/orchestrator.test.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "^1.6.1",

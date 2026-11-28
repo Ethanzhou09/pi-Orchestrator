@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import type { ImageContent, TextContent, ToolCall } from "@earendil-works/pi-ai";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { Plan, Review } from "./contracts.ts";
-import { extractCriterionKeywords, findCriterionCheck } from "./criteria.ts";
+import {
+  criterionIdMatches, extractCriterionKeywords, findCriterionCheck, isShellTool, requiredCommandsForPlan, type CommandRequirement,
+} from "./criteria.ts";
 import { clip, clipOneLine } from "./format.ts";
 import type { Operation, Stage } from "./workflow-state.ts";
 import { targetFileFingerprint, workspaceFingerprint } from "./workspace.ts";
@@ -23,7 +25,25 @@ export type Evidence = {
   error: boolean;
   revision: number;
   mutated: boolean;
+  interrupted?: true;
+  /** Host-confirmed shell success, keyed by the exact, unabridged command argument. */
+  commandDigest?: string;
 };
+
+function digest(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function commandDigest(command: string): string {
+  return digest(JSON.stringify(command));
+}
+
+function callKey(name: string, args: Record<string, unknown>): string {
+  // Tool arguments are JSON. Object key order (including nested objects) is not significant.
+  return digest(JSON.stringify([name, args], (_key, value) => value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]]))
+    : value));
+}
 
 export function describeToolCall(name: string, args: Record<string, unknown>): { target?: string; detail?: string } {
   const path = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : undefined;
@@ -70,10 +90,18 @@ function extractWriteTargetPath(name: string, args: Record<string, unknown>): st
   return p && p.trim() ? p : undefined;
 }
 
+export function formatEvidenceHeader(e: Evidence): string {
+  const status = e.interrupted ? "interrupted; outcome unknown" : e.error ? "error" : "ok";
+  return `[${e.id}] ${[e.tool, e.target, e.detail].filter(Boolean).join(" ")} (rev ${e.revision}, ${status})`;
+}
+
 export function formatEvidenceObservation(e: Evidence): string {
-  const status = e.error ? "error" : "ok";
-  const header = `[${e.id}] ${[e.tool, e.target, e.detail].filter(Boolean).join(" ")} (rev ${e.revision}, ${status})`;
+  const header = formatEvidenceHeader(e);
   return e.result ? `${header}\n${e.result}` : header;
+}
+
+function matchesCommand(e: Evidence, tool: string, digest: string, revision: number): boolean {
+  return !e.error && !e.interrupted && e.revision === revision && e.tool === tool && e.commandDigest === digest;
 }
 
 export function prioritizeReviewEvidence(evidence: readonly Evidence[], criteria: string[], revision: number) {
@@ -99,23 +127,37 @@ export function prioritizeReviewEvidence(evidence: readonly Evidence[], criteria
 export function checkReview(review: Review, plan: Plan, evidence: readonly Evidence[], revision: number): void {
   if (!review.message.trim()) throw new Error("Provide a non-empty review message.");
   if (review.verdict !== "accept") return;
-  const latest = evidence.filter(e => !e.error && e.revision === revision);
+  const byId = new Map(evidence.map(e => [e.id, e]));
+  const latest = evidence.filter(e => !e.error && !e.interrupted && e.revision === revision);
+  const requiredCommands = requiredCommandsForPlan(plan);
   const needsEvidence = plan.kind === "work" || evidence.length > 0;
   if (revision > 0 && !latest.some(e => !e.mutated)) {
     throw new Error("Re-read or test the final change before acceptance.");
   }
   for (const [index, criterionText] of plan.criteria.entries()) {
     const id = "C" + (index + 1);
-    const check = findCriterionCheck(review.checks, index, criterionText);
-    if (
-      !check ||
-      check.evidence.some(ref => !evidence.some(e => e.id === ref && !e.error)) ||
-      (needsEvidence && !check.evidence.some(ref => latest.some(e => e.id === ref)))
-    ) {
+    const required = requiredCommands.filter(binding => binding.criterion === id);
+    const check = required.length
+      ? review.checks.find(c => criterionIdMatches(c.criterion, index))
+      : findCriterionCheck(review.checks, index, criterionText);
+    const cited = check?.evidence.flatMap(ref => {
+      const entry = byId.get(ref);
+      return entry && !entry.error && !entry.interrupted ? [entry] : [];
+    }) ?? [];
+    for (const binding of required) {
+      const hash = commandDigest(binding.command);
+      const matches = (e: Evidence) => matchesCommand(e, binding.tool, hash, revision);
+      if (!cited.some(matches)) {
+        const observed = latest.filter(matches).slice(-6).map(e => e.id);
+        throw new Error(`Missing successful ${binding.tool} command evidence for ${id}: ${JSON.stringify(binding.command)}. ` +
+          (observed.length ? `Cite ${observed.join(", ")} in ${id}.` : "Not observed on the current revision; revise or block."));
+      }
+    }
+    if (!check || cited.length !== check.evidence.length || (needsEvidence && !cited.some(e => e.revision === revision))) {
       throw new Error(
         "Missing valid evidence for " + id + ". Your checks must look like " +
         JSON.stringify({ criterion: id, evidence: [latest.at(-1)?.id ?? "E1"] }) +
-        ". Current successful IDs: " + latest.map(e => e.id).join(", ") + ". Otherwise revise or block.",
+        ". Recent current successful IDs: " + latest.slice(-20).map(e => e.id).join(", ") + ". Otherwise revise or block.",
       );
     }
   }
@@ -151,22 +193,21 @@ export class ReadLoopTracker {
   }
 
   check(toolName: string, args: Record<string, unknown>, isError: boolean, rawContent: unknown): ReadCheckResult {
-    const key = toolName + ":" + JSON.stringify(Object.keys(args).sort().map(k => [k, args[k]]));
+    const key = callKey(toolName, args);
     if (isError) {
       this.#previousReads.delete(key);
       return { repeated: false };
     }
-    const digest = createHash("sha256").update(JSON.stringify(rawContent)).digest("hex");
+    const hash = digest(JSON.stringify(rawContent));
     const prev = this.#previousReads.get(key);
-    if (prev && prev.digest === digest) {
-      return { repeated: true, digest, previousEvidenceId: prev.evidenceId };
+    if (prev && prev.digest === hash) {
+      return { repeated: true, digest: hash, previousEvidenceId: prev.evidenceId };
     }
-    return { repeated: false, digest };
+    return { repeated: false, digest: hash };
   }
 
   remember(toolName: string, args: Record<string, unknown>, digest: string, evidenceId: string): void {
-    const key = toolName + ":" + JSON.stringify(Object.keys(args).sort().map(k => [k, args[k]]));
-    this.#previousReads.set(key, { digest, evidenceId });
+    this.#previousReads.set(callKey(toolName, args), { digest, evidenceId });
   }
 
   record(toolName: string, args: Record<string, unknown>, isError: boolean, rawContent: unknown, evidenceId = ""): boolean {
@@ -179,6 +220,42 @@ export class ReadLoopTracker {
 }
 
 type ToolOutcome = Awaited<ReturnType<ExtensionToolContext["executeTool"]>>;
+type HostResult = { outcome: ToolOutcome; error?: never } | { outcome?: never; error: Error };
+
+export type RecordedResult = {
+  content: (TextContent | ImageContent)[];
+  isError: boolean;
+  repeated: boolean;
+  alreadyVisible: boolean;
+  folded: boolean;
+  record: Evidence;
+  /** Actual fingerprint change; a conservative revision bump alone doesn't prove progress. */
+  workspaceChanged: boolean;
+  failureKey?: string;
+  error?: Error;
+};
+
+function hostError(result: HostResult): boolean {
+  return Boolean(result.error || result.outcome?.isError || result.outcome?.result.isError);
+}
+
+async function dispatch(ctx: ExtensionToolContext, call: ToolCall, signal: AbortSignal): Promise<HostResult> {
+  try {
+    return { outcome: await ctx.executeTool(call.name, call.arguments, { signal }) };
+  } catch (err) {
+    return { error: err instanceof Error ? err : new Error(String(err)) };
+  }
+}
+
+function successfulCommand(call: ToolCall, command: unknown, outcome?: ToolOutcome): string | undefined {
+  // Pi provides exit_code as structured host metadata, separate from stdout/stderr.
+  const metadata = outcome?.result.structuredContent;
+  if (isShellTool(call.name) && typeof command === "string" && outcome?.durationMs !== undefined &&
+    outcome.toolCall.name === call.name && outcome.toolCall.arguments.command === command &&
+    metadata && typeof metadata === "object" && "exit_code" in metadata && metadata.exit_code === 0) {
+    return commandDigest(command);
+  }
+}
 
 /** Owns the evidence, revision, and operation ledger so mutations and revision bumps stay atomic. */
 export class EvidenceLedger {
@@ -213,113 +290,105 @@ export class EvidenceLedger {
     return this.#countsSnapshot;
   }
 
-  #recordEntry(params: {
+  #beginOperation(tool: string, node: number, desc: ReturnType<typeof describeToolCall>): number {
+    const index = this.#operations.length;
+    this.#operations.push({ id: `E${index + 1}`, tool, ...desc, node, error: false, state: "running" });
+    this.#nodeOpCounts[node] = (this.#nodeOpCounts[node] ?? 0) + 1;
+    this.#opsSnapshot = undefined;
+    this.#countsSnapshot = undefined;
+    return index;
+  }
+
+  #settleOperation(index: number, params: {
     toolCall: ToolCall;
-    target?: string;
-    detail?: string;
     output: string;
-    diff?: unknown;
     isError: boolean;
     didMutate: boolean;
-    nodeIndex: number;
     durationMs: number;
     fingerprintMs?: number;
+    interrupted?: true;
+    commandDigest?: string;
   }): Evidence {
-    const { toolCall, target, detail, output, diff, isError, didMutate, nodeIndex, durationMs, fingerprintMs } = params;
+    const { toolCall, output, isError, didMutate, durationMs, fingerprintMs, interrupted, commandDigest } = params;
+    const { state, ...op } = this.#operations[index];
+    if (state !== "running") throw new Error(`Operation ${op.id} was already settled.`);
     if (didMutate) this.#revision++;
-
-    const id = "E" + (this.#entries.length + 1);
     const record: Evidence = {
-      id,
-      tool: toolCall.name,
-      target,
-      detail,
+      id: op.id,
+      tool: op.tool,
+      target: op.target,
+      detail: op.detail,
       args: clip(JSON.stringify(toolCall.arguments), 2400),
-      result: clip(output + (typeof diff === "string" ? "\n" + diff : ""), 4000),
+      result: clip(output, 4000),
       error: isError,
       revision: this.#revision,
       mutated: didMutate,
+      ...(interrupted ? { interrupted } : {}),
+      ...(commandDigest ? { commandDigest } : {}),
     };
     this.#entries.push(record);
-    this.#operations.push({
-      id,
-      tool: toolCall.name,
-      target,
-      detail,
+    this.#operations[index] = {
+      ...op,
       error: isError,
-      node: nodeIndex,
       durationMs,
       ...(fingerprintMs !== undefined ? { fingerprintMs } : {}),
-    });
-    this.#nodeOpCounts[nodeIndex] = (this.#nodeOpCounts[nodeIndex] ?? 0) + 1;
+      ...(interrupted ? { state: "interrupted" } : {}),
+    };
     this.#opsSnapshot = undefined;
-    this.#countsSnapshot = undefined;
     return record;
   }
 
   #finalizeOutcome(params: {
     toolCall: ToolCall;
-    target?: string;
-    detail?: string;
-    nodeIndex: number;
+    operation: number;
     durationMs: number;
-    outcome: ToolOutcome;
+    host: HostResult;
     mayMutate: boolean;
     didMutate: boolean;
+    workspaceChanged: boolean;
+    beforeFingerprint?: string | null;
+    command?: unknown;
     fingerprintMs?: number;
     acceptsImages: boolean;
     readTracker: ReadLoopTracker;
-    visibleEvidenceIds?: Set<string>;
+    visibleEvidenceIds?: ReadonlySet<string>;
     dedupMinChars: number;
-  }): { content: (TextContent | ImageContent)[]; isError: boolean; repeated: boolean; folded: boolean; record: Evidence } {
+  }): RecordedResult {
     const {
-      toolCall, target, detail, nodeIndex, durationMs, outcome, mayMutate, didMutate, fingerprintMs,
+      toolCall, operation, durationMs, host, mayMutate, didMutate, workspaceChanged, beforeFingerprint, command, fingerprintMs,
       acceptsImages, readTracker, visibleEvidenceIds, dedupMinChars,
     } = params;
-    const isError = outcome.isError;
-    const output = outcome.result.content.filter(b => b.type === "text").map(b => b.text).join("\n");
+    const { outcome, error } = host;
+    const isError = hostError(host);
+    const raw = outcome?.result.content ?? [];
+    const output = error?.message ?? raw.filter(b => b.type === "text").map(b => b.text).join("\n");
+    const images = raw.filter(b => b.type === "image");
+    const readCheck = mayMutate
+      ? { repeated: false }
+      : readTracker.check(toolCall.name, toolCall.arguments, isError, raw);
+    const alreadyVisible = Boolean(readCheck.previousEvidenceId && visibleEvidenceIds?.has(readCheck.previousEvidenceId));
+    const folded = alreadyVisible && !images.length && output.length >= dedupMinChars;
 
-    let readCheck: ReadCheckResult = { repeated: false };
-    let canFold = false;
-    if (!mayMutate) {
-      readCheck = readTracker.check(toolCall.name, toolCall.arguments, isError, outcome.result.content);
-      const hasImages = outcome.result.content.some(b => b.type === "image");
-      canFold = Boolean(
-        !isError &&
-        readCheck.repeated &&
-        readCheck.previousEvidenceId &&
-        !hasImages &&
-        output.length >= dedupMinChars &&
-        visibleEvidenceIds?.has(readCheck.previousEvidenceId),
-      );
-    }
-
-    const record = this.#recordEntry({
-      toolCall,
-      target,
-      detail,
-      output,
-      diff: outcome.result.details?.diff,
-      isError,
-      didMutate,
-      nodeIndex,
-      durationMs,
-      fingerprintMs,
+    const diff = outcome?.result.details?.diff;
+    const record = this.#settleOperation(operation, {
+      toolCall, output: output + (typeof diff === "string" ? "\n" + diff : ""),
+      isError, didMutate, durationMs, fingerprintMs,
+      commandDigest: isError ? undefined : successfulCommand(toolCall, command, outcome),
     });
-
-    if (!mayMutate && !isError && !canFold && readCheck.digest) {
+    if (!isError && !alreadyVisible && readCheck.digest) {
       readTracker.remember(toolCall.name, toolCall.arguments, readCheck.digest, record.id);
-      visibleEvidenceIds?.add(record.id);
     }
 
-    const envelopeOutput = canFold
+    const envelopeOutput = folded
       ? `[Unchanged content already shown in ${readCheck.previousEvidenceId}]`
       : clip(output, 48000);
+    const outputReduced = folded || output.length > 48000 || (!acceptsImages && images.length > 0);
     const content: (TextContent | ImageContent)[] = [
-      { type: "text", text: JSON.stringify({ evidenceId: record.id, isError, output: envelopeOutput }) },
+      { type: "text", text: JSON.stringify({ evidenceId: record.id, isError, output: envelopeOutput, ...(outputReduced ? { outputReduced } : {}) }) },
     ];
-    if (acceptsImages) content.push(...outcome.result.content.filter(b => b.type === "image"));
-    return { content, isError, repeated: readCheck.repeated, folded: canFold, record };
+    if (acceptsImages) content.push(...images);
+    const failureKey = isError ? digest(JSON.stringify([callKey(toolCall.name, toolCall.arguments), output, beforeFingerprint])) : undefined;
+    return { content, isError, repeated: readCheck.repeated, alreadyVisible, folded, record, workspaceChanged, failureKey, error };
   }
 
   async executeAndRecordTool(params: {
@@ -331,96 +400,72 @@ export class EvidenceLedger {
     readTracker: ReadLoopTracker;
     signal: AbortSignal;
     onStart: (label: string, detail?: string) => void;
-    visibleEvidenceIds?: Set<string>;
+    visibleEvidenceIds?: ReadonlySet<string>;
     dedupMinChars?: number;
-  }): Promise<{ content: (TextContent | ImageContent)[]; isError: boolean; repeated: boolean; folded: boolean; record: Evidence }> {
+  }): Promise<RecordedResult> {
     const {
       ctx, toolCall, nodeIndex, isReadAllowed, acceptsImages, readTracker, signal, onStart,
       visibleEvidenceIds, dedupMinChars = DEDUP_READ_MIN_CHARS,
     } = params;
-    const { target, detail } = describeToolCall(toolCall.name, toolCall.arguments);
-    onStart([toolCall.name, target].filter(Boolean).join(" "), detail);
+    signal.throwIfAborted();
+    const desc = describeToolCall(toolCall.name, toolCall.arguments);
+    onStart([toolCall.name, desc.target].filter(Boolean).join(" "), desc.detail);
+    signal.throwIfAborted();
 
     const mayMutate = !isReadAllowed(toolCall.name);
-    if (mayMutate) readTracker.clear();
-
+    const command = toolCall.arguments.command;
     const writeTarget = mayMutate ? extractWriteTargetPath(toolCall.name, toolCall.arguments) : undefined;
-    const captureFp = writeTarget
-      ? () => targetFileFingerprint(ctx.cwd, writeTarget, signal)
-      : () => workspaceFingerprint(ctx.cwd, signal);
-
-    let beforeFp: string | null = null;
     let fingerprintTotalMs = 0;
-    if (mayMutate) {
-      const fpStart = performance.now();
-      beforeFp = await captureFp();
-      fingerprintTotalMs += performance.now() - fpStart;
-    }
-
-    const toolStart = performance.now();
-    let outcome: ToolOutcome;
-    try {
-      outcome = await ctx.executeTool(toolCall.name, toolCall.arguments, { signal });
-    } catch (err) {
-      if (signal.aborted) throw err;
-      const toolDuration = Math.max(0, Math.round(performance.now() - toolStart));
-      if (!mayMutate) {
-        readTracker.check(toolCall.name, toolCall.arguments, true, null);
+    const captureFp = async () => {
+      const start = performance.now();
+      try {
+        return await (writeTarget ? targetFileFingerprint(ctx.cwd, writeTarget, signal) : workspaceFingerprint(ctx.cwd, signal));
+      } finally {
+        fingerprintTotalMs += performance.now() - start;
       }
-      let workspaceChanged = false;
+    };
+    const beforeFp = mayMutate ? await captureFp() : null;
+    signal.throwIfAborted();
+
+    // Reserve an ID only at dispatch. A still-running write may have changed disk before it returns.
+    const operation = mayMutate ? this.#beginOperation(toolCall.name, nodeIndex, desc) : undefined;
+    const toolStart = performance.now();
+    const host = await dispatch(ctx, toolCall, signal);
+    const durationMs = Math.round(performance.now() - toolStart);
+    let didMutate = false;
+    let workspaceChanged = false;
+    try {
+      signal.throwIfAborted();
       if (mayMutate) {
-        if (beforeFp === null) {
-          workspaceChanged = true;
+        if (WRITE_TOOLS.has(toolCall.name) && !hostError(host)) {
+          didMutate = true; // successful explicit write is conservatively a new revision
+        } else if (beforeFp === null) {
+          didMutate = true;
         } else {
-          const fpAfterStart = performance.now();
           const afterFp = await captureFp();
-          fingerprintTotalMs += performance.now() - fpAfterStart;
-          workspaceChanged = afterFp === null || beforeFp !== afterFp;
+          workspaceChanged = afterFp !== null && beforeFp !== afterFp;
+          didMutate = workspaceChanged || afterFp === null;
         }
       }
-      this.#recordEntry({
-        toolCall,
-        target,
-        detail,
-        output: err instanceof Error ? err.message : String(err),
-        isError: true,
-        didMutate: workspaceChanged,
-        nodeIndex,
-        durationMs: toolDuration,
-        fingerprintMs: mayMutate ? Math.round(fingerprintTotalMs) : undefined,
-      });
+      signal.throwIfAborted();
+    } catch (err) {
+      if (operation !== undefined) {
+        readTracker.clear();
+        this.#settleOperation(operation, {
+          toolCall, durationMs, fingerprintMs: Math.round(fingerprintTotalMs), isError: true, didMutate: true,
+          output: signal.aborted ? "Interrupted after dispatch. Check the target before retrying." : String(err),
+          interrupted: signal.aborted ? true : undefined,
+        });
+      }
       throw err;
     }
-
-    const toolDuration = Math.max(0, Math.round(performance.now() - toolStart));
-    let didMutate = false;
-    if (WRITE_TOOLS.has(toolCall.name) && !outcome.isError) {
-      didMutate = true;
-    } else if (mayMutate) {
-      if (beforeFp === null) {
-        didMutate = true;
-      } else {
-        const fpAfterStart = performance.now();
-        const afterFp = await captureFp();
-        fingerprintTotalMs += performance.now() - fpAfterStart;
-        didMutate = afterFp === null || beforeFp !== afterFp;
-      }
-    }
+    if (didMutate) readTracker.clear();
 
     return this.#finalizeOutcome({
-      toolCall,
-      target,
-      detail,
-      nodeIndex,
-      durationMs: toolDuration,
-      outcome,
-      mayMutate,
-      didMutate,
+      toolCall, operation: operation ?? this.#beginOperation(toolCall.name, nodeIndex, desc),
+      host, mayMutate, didMutate, workspaceChanged, beforeFingerprint: beforeFp, durationMs, command,
       fingerprintMs: mayMutate ? Math.round(fingerprintTotalMs) : undefined,
-      acceptsImages,
-      readTracker,
-      visibleEvidenceIds,
-      dedupMinChars,
+      acceptsImages, readTracker, visibleEvidenceIds, dedupMinChars,
     });
   }
 
@@ -433,18 +478,10 @@ export class EvidenceLedger {
     readTracker: ReadLoopTracker;
     signal: AbortSignal;
     onStart: (label: string, detail?: string) => void;
-    visibleEvidenceIds?: Set<string>;
+    visibleEvidenceIds?: ReadonlySet<string>;
     dedupMinChars?: number;
     concurrency?: number;
-  }): Promise<Array<{
-    toolCall: ToolCall;
-    content: (TextContent | ImageContent)[];
-    isError: boolean;
-    repeated: boolean;
-    folded: boolean;
-    record?: Evidence;
-    error?: Error;
-  }>> {
+  }): Promise<Array<RecordedResult & { toolCall: ToolCall }>> {
     const {
       ctx, toolCalls, nodeIndex, acceptsImages, readTracker, signal, onStart,
       visibleEvidenceIds, dedupMinChars = DEDUP_READ_MIN_CHARS, concurrency = READ_BATCH_CONCURRENCY,
@@ -455,11 +492,7 @@ export class EvidenceLedger {
     const labelBase = [toolCalls[0].name, firstDesc.target].filter(Boolean).join(" ");
     onStart(toolCalls.length > 1 ? `${labelBase} (+${toolCalls.length - 1})` : labelBase, firstDesc.detail);
 
-    type RawOutcome =
-      | { ok: true; outcome: ToolOutcome; durationMs: number; desc: { target?: string; detail?: string } }
-      | { ok: false; error: Error; durationMs: number; desc: { target?: string; detail?: string } };
-
-    const rawResults = new Array<RawOutcome>(toolCalls.length);
+    const rawResults = new Array<{ host: HostResult; durationMs: number }>(toolCalls.length);
     let cursor = 0;
     const workers = Math.min(Math.max(1, concurrency), toolCalls.length);
     await Promise.all(Array.from({ length: workers }, async () => {
@@ -467,64 +500,20 @@ export class EvidenceLedger {
         signal.throwIfAborted();
         const idx = cursor++;
         if (idx >= toolCalls.length) return;
-        const tc = toolCalls[idx];
-        const desc = describeToolCall(tc.name, tc.arguments);
         const start = performance.now();
-        try {
-          const outcome = await ctx.executeTool(tc.name, tc.arguments, { signal });
-          rawResults[idx] = { ok: true, outcome, durationMs: Math.max(0, Math.round(performance.now() - start)), desc };
-        } catch (err) {
-          if (signal.aborted) throw err;
-          rawResults[idx] = {
-            ok: false,
-            error: err instanceof Error ? err : new Error(String(err)),
-            durationMs: Math.max(0, Math.round(performance.now() - start)),
-            desc,
-          };
-        }
+        const host = await dispatch(ctx, toolCalls[idx], signal);
+        rawResults[idx] = { host, durationMs: Math.round(performance.now() - start) };
       }
     }));
     signal.throwIfAborted();
 
     return rawResults.map((raw, idx) => {
       const toolCall = toolCalls[idx];
-      if (!raw.ok) {
-        readTracker.check(toolCall.name, toolCall.arguments, true, null);
-        const record = this.#recordEntry({
-          toolCall,
-          target: raw.desc.target,
-          detail: raw.desc.detail,
-          output: raw.error.message,
-          isError: true,
-          didMutate: false,
-          nodeIndex,
-          durationMs: raw.durationMs,
-        });
-        return {
-          toolCall,
-          content: [{ type: "text" as const, text: raw.error.message }],
-          isError: true,
-          repeated: false,
-          folded: false,
-          record,
-          error: raw.error,
-        };
-      }
-      const res = this.#finalizeOutcome({
-        toolCall,
-        target: raw.desc.target,
-        detail: raw.desc.detail,
-        nodeIndex,
-        durationMs: raw.durationMs,
-        outcome: raw.outcome,
-        mayMutate: false,
-        didMutate: false,
-        acceptsImages,
-        readTracker,
-        visibleEvidenceIds,
-        dedupMinChars,
-      });
-      return { toolCall, ...res };
+      const operation = this.#beginOperation(toolCall.name, nodeIndex, describeToolCall(toolCall.name, toolCall.arguments));
+      return { toolCall, ...this.#finalizeOutcome({
+        toolCall, operation, ...raw, mayMutate: false, didMutate: false, workspaceChanged: false,
+        acceptsImages, readTracker, visibleEvidenceIds, dedupMinChars,
+      }) };
     });
   }
 
@@ -535,11 +524,30 @@ export class EvidenceLedger {
     return { observations: this.#entries.map(formatEvidenceObservation), validIndex: [] };
   }
 
-  formatRecentActions(labels: { actionFailed: string; actionDone: string }): string {
-    return this.#entries
-      .slice(-6)
-      .map(e => [e.id, e.tool, e.target].filter(Boolean).join(" ") + (e.error ? labels.actionFailed : labels.actionDone))
+  get hasInterruptedOperations(): boolean {
+    return this.#entries.some(e => e.interrupted);
+  }
+
+  formatRecentActions(labels: { actionFailed: string; actionDone: string; actionInterrupted: string }): string {
+    const recent = this.#entries.slice(-6);
+    // Put the uncertain dispatch first so it survives the next turn's snapshot clipping.
+    return [...recent.filter(e => e.interrupted), ...recent.filter(e => !e.interrupted)]
+      .map(e => {
+        const target = e.interrupted
+          ? (e.target && !isShellTool(e.tool) ? clipOneLine(e.target, 300) : clipOneLine(clip(e.args, 300), 340))
+          : e.target;
+        const status = e.interrupted ? labels.actionInterrupted : e.error ? labels.actionFailed : labels.actionDone;
+        return [e.id, e.tool, target].filter(Boolean).join(" ") + status;
+      })
       .join("、");
+  }
+
+  requiredCommandEvidence(bindings: readonly CommandRequirement[]): string {
+    return bindings.map((binding, index) => {
+      const hash = commandDigest(binding.command);
+      const receipt = this.#entries.findLast(e => matchesCommand(e, binding.tool, hash, this.#revision));
+      return `${index + 1}. ${binding.criterion}: ${receipt?.id ?? "not observed on the current revision"}`;
+    }).join("\n");
   }
 
   modifiedSummary(): string {
