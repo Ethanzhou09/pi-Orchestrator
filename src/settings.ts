@@ -5,7 +5,7 @@ export type SettingsPatch = Partial<Pick<StoredSettings, "maxRepairRounds" | "de
 export const SETTINGS_BOUNDS = { maxRepairRounds: [0, 5], deadlineSeconds: [0, 3600] } as const;
 /** `deadlineSeconds: 0` means no task-level timeout; any positive value keeps the timer. */
 export const UNLIMITED_DEADLINE = 0;
-export const defaults: StoredSettings = { version: 1 as const, maxRepairRounds: 1, deadlineSeconds: UNLIMITED_DEADLINE, locale: "en" as LocaleSetting };
+export const defaults: StoredSettings = { version: 1 as const, maxRepairRounds: 3, deadlineSeconds: UNLIMITED_DEADLINE, locale: "en" as LocaleSetting };
 
 export function validateSettings(profile: { maxRepairRounds: number; deadlineSeconds: number; locale?: unknown }, lang?: Language) {
   const m = t(lang);

@@ -1,15 +1,38 @@
 import type { KeybindingHints, Theme, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
-import { replaceControlCharacters, stripTerminalSequences, truncateToWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
+import { replaceControlCharacters, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
 import { resolveCriterionDisplay } from "./criteria.ts";
 import { formatCost, formatDuration, formatTokens, shortModelId } from "./format.ts";
 import { resolveLanguage, t } from "./i18n.ts";
 import {
   resolveStageStates, summarizeCallDiagnostics, summarizeInputCacheHit, summarizeTotalsCacheHit,
-  type FinishedDetails, type Operation, type StageChipState, type Totals, type WorkflowDetails,
+  type Activity, type FinishedDetails, type Operation, type StageChipState, type Totals, type WorkflowDetails,
 } from "./workflow-state.ts";
 
 export type { WorkflowDetails };
-export const workingMessage = { plan: "Orchestrator is planning", execute: "Executor is working", review: "Orchestrator is reviewing" };
+function modelPhaseLabel(activity: Activity, m: ReturnType<typeof t>) {
+  if (activity.streamingPreview) return m.workflow.modelReplyReady;
+  if (activity.modelState?.phase === "thinking") return m.workflow.modelThinking;
+  if (activity.modelState?.phase === "generating") return m.workflow.modelGenerating;
+  return m.workflow.modelWaiting;
+}
+
+function elapsedSuffix(startedAt?: number) {
+  const elapsed = startedAt === undefined ? 0 : Date.now() - startedAt;
+  return elapsed >= 3000 ? " · " + formatDuration(elapsed) : "";
+}
+
+function retryWait(activity: Activity, m: ReturnType<typeof t>) {
+  const at = activity.retrying?.retryAt;
+  return at && at > Date.now() ? " · " + m.workflow.retryIn(Math.ceil((at - Date.now()) / 1000)) : "";
+}
+
+export function workingMessage(activity: Activity, m = t()): string {
+  const base = m.workflow.working[activity.stage];
+  if (activity.retrying) return m.ext.retryWorking(base, activity.retrying.attempt, activity.retrying.maxAttempts) + retryWait(activity, m);
+  if (activity.operation) return base + " · " + plain(activity.operation) + elapsedSuffix(activity.operationStartedAt);
+  if (activity.modelState) return base + " · " + modelPhaseLabel(activity, m) + elapsedSuffix(activity.modelState.startedAt);
+  return base;
+}
 const MAX_COLLAPSED_PREVIEW_LINES = 12;
 const MAX_EXPANDED_PREVIEW_LINES = 32;
 
@@ -32,7 +55,7 @@ function renderStreamingPreview(preview: string, expanded: boolean, width: numbe
 }
 
 function plain(value: string) {
-  return replaceControlCharacters(stripTerminalSequences(value)).trim();
+  return replaceControlCharacters(stripTerminalSequences(value)).replace(/\s+/g, " ").trim();
 }
 
 function summarizeTotals(totals?: Totals) {
@@ -120,7 +143,7 @@ function renderOperationLine(op: Operation, expanded: boolean, width: number, th
     : op.state === "running" ? ["accent", "…"] as const : op.error ? ["error", "×"] as const : ["muted", "✓"] as const;
   return truncateToWidth(
     theme.fg(color, `    ${icon} ` + plain(parts)) +
-      (suffix ? theme.fg("dim", plain(suffix)) : ""),
+      (suffix ? theme.fg("dim", " " + plain(suffix)) : ""),
     width,
     "…",
   );
@@ -156,7 +179,10 @@ function renderTimeline(
 ) {
   const running = details.status === "running";
   const timeline = details.timeline ?? [];
-  for (const [index, node] of timeline.entries()) {
+  const first = expanded ? 0 : Math.max(0, timeline.length - 3);
+  if (first) pushWrapped(theme.fg("dim", m.workflow.earlierStages(first)));
+  for (let index = first; index < timeline.length; index++) {
+    const node = timeline[index];
     const current = index === timeline.length - 1;
     const mark = current && running
       ? "● "
@@ -178,7 +204,7 @@ function renderTimeline(
         : "muted";
     pushWrapped(theme.fg(color, mark + node.title) + count + modelLabel);
 
-    const collapsedLimit = (current && running) || node.messages.length <= 3 ? node.messages.length : 2;
+    const collapsedLimit = node.messages.length <= 3 ? node.messages.length : 2;
     const messages = expanded ? node.messages : node.messages.slice(0, collapsedLimit);
     const hasOmitted = !expanded && node.messages.length > messages.length;
     for (const [i, message] of messages.entries()) {
@@ -193,12 +219,11 @@ function renderTimeline(
           lines.push(...wrapTextWithAnsi(contPrefix + extra, width));
         }
       } else {
-        const budget = Math.max(12, width - 4);
-        lines.push(theme.fg("dim", connector) + truncateToWidth(plain(message), budget, "…"));
+        lines.push(truncateToWidth(theme.fg("dim", connector) + plain(message), width, "…"));
       }
     }
     if (hasOmitted) {
-      lines.push(theme.fg("dim", "  └ " + m.workflow.omittedItems(node.messages.length - messages.length)));
+      pushWrapped(theme.fg("dim", "  └ " + m.workflow.omittedItems(node.messages.length - messages.length)));
     }
     if (expanded && operations) lines.push(...operations.map(op => renderOperationLine(op, true, width, theme)));
   }
@@ -208,11 +233,10 @@ function renderCriteriaMatrix(
   details: FinishedDetails,
   theme: Theme,
   m: ReturnType<typeof t>,
-  lines: string[],
   pushWrapped: (text: string) => void,
 ) {
   if (!details.criteria?.length) return;
-  lines.push(theme.fg("muted", theme.bold(m.workflow.criteriaHeader)));
+  pushWrapped(theme.fg("muted", theme.bold(m.workflow.criteriaHeader)));
   for (const [index, text] of details.criteria.entries()) {
     const item = resolveCriterionDisplay(details.checks, details.status, index, text);
     const mark = item.passed ? theme.fg("success", "✓ ") : details.status === "partial" ? theme.fg("warning", "! ") : theme.fg("dim", "○ ");
@@ -225,11 +249,10 @@ function renderUsageBreakdown(
   details: FinishedDetails,
   theme: Theme,
   m: ReturnType<typeof t>,
-  lines: string[],
   pushWrapped: (text: string) => void,
 ) {
   if (!details.totals) return;
-  lines.push(theme.fg("muted", theme.bold(m.workflow.usageHeader)));
+  pushWrapped(theme.fg("muted", theme.bold(m.workflow.usageHeader)));
   for (const [label, role] of [["Planner ", details.totals.planner], ["Executor", details.totals.executor]] as const) {
     const cost = formatCost(role.usage.cost.total);
     const roleCache = summarizeInputCacheHit(role.usage);
@@ -287,6 +310,7 @@ export function workflowView(
   { expanded }: ToolRenderResultOptions,
   theme: Theme,
   context: KeybindingHints & { isError: boolean; durationMs?: number },
+  errorText?: string,
 ): Component {
   return {
     invalidate() {},
@@ -294,8 +318,8 @@ export function workflowView(
       const m = t(resolveLanguage());
       // Pi stores empty details for host-generated errors, including aborted calls.
       if (!details || !Array.isArray(details.operations)) {
-        const msg = context.isError ? theme.fg("error", m.workflow.aborted) : theme.fg("dim", m.workflow.waiting);
-        return [truncateToWidth(msg, width, "…")];
+        const msg = context.isError ? theme.fg("error", plain(errorText ?? "") || m.workflow.aborted) : theme.fg("dim", m.workflow.waiting);
+        return expanded && width > 4 ? wrapTextWithAnsi(msg, width) : [truncateToWidth(msg, width, "…")];
       }
 
       const running = details.status === "running";
@@ -316,19 +340,16 @@ export function workflowView(
       if (running) {
         const last = details.operations.at(-1);
         if (details.retrying) {
-          pushWrapped(theme.fg("warning", "    ↻ " + m.workflow.retrying(details.retrying.attempt, details.retrying.maxAttempts, details.retrying.reason)));
+          pushWrapped(theme.fg("warning", "    ↻ " + m.workflow.retrying(details.retrying.attempt, details.retrying.maxAttempts, plain(details.retrying.reason)) + retryWait(details, m)));
         } else if (details.operation) {
           const detailSuffix = details.operationDetail ? theme.fg("dim", " " + plain(details.operationDetail)) : "";
-          lines.push(truncateToWidth(theme.fg("accent", "    → " + plain(details.operation)) + detailSuffix, width, "…"));
+          const elapsed = elapsedSuffix(details.operationStartedAt);
+          const label = theme.fg("accent", "    → " + plain(details.operation)) + detailSuffix;
+          const suffix = truncateToWidth(elapsed, width);
+          lines.push(truncateToWidth(label, Math.max(0, width - visibleWidth(suffix)), "…") + theme.fg("dim", suffix));
         } else if (details.modelState) {
-          const elapsed = Date.now() - details.modelState.startedAt;
-          const phaseLabel = details.modelState.phase === "thinking"
-            ? m.workflow.modelThinking
-            : details.modelState.phase === "generating"
-              ? (details.streamingPreview ? m.workflow.modelReplyReady : m.workflow.modelGenerating)
-              : m.workflow.modelWaiting;
-          const elapsedSuffix = elapsed >= 3000 ? theme.fg("dim", " · " + formatDuration(elapsed)) : "";
-          lines.push(truncateToWidth(theme.fg("dim", "    ⋯ " + phaseLabel) + elapsedSuffix, width, "…"));
+          const label = modelPhaseLabel(details, m) + elapsedSuffix(details.modelState.startedAt);
+          pushWrapped(theme.fg("dim", "    ⋯ " + label));
           if (details.streamingPreview) renderStreamingPreview(details.streamingPreview, expanded, width, theme, lines);
         } else if (!expanded && last?.node === timeline.length - 1) {
           lines.push(renderOperationLine(last, false, width, theme));
@@ -336,14 +357,14 @@ export function workflowView(
       } else {
         if (expanded && !timeline.length) lines.push(...details.operations.map(op => renderOperationLine(op, true, width, theme)));
         if (expanded) {
-          renderCriteriaMatrix(details, theme, m, lines, pushWrapped);
-          renderUsageBreakdown(details, theme, m, lines, pushWrapped);
+          renderCriteriaMatrix(details, theme, m, pushWrapped);
+          renderUsageBreakdown(details, theme, m, pushWrapped);
         }
         renderFinishedStatus(details, context, theme, m, pushWrapped);
       }
 
       if (!expanded && (timeline.length > 1 || details.operations.length || details.criteria?.length)) {
-        lines.push(context.keyHint("app.tools.expand", m.workflow.expandHint));
+        pushWrapped(context.keyHint("app.tools.expand", m.workflow.expandHint));
       }
       return lines;
     },

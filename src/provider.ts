@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   createAssistantMessageEventStream, createProvider, getCurrentSystemPrompt, getCurrentTools,
-  type Api, type AssistantMessage, type Message, type Model, type ProviderStreams, type Usage,
+  type Api, type AssistantMessage, type Message, type Model, type ProviderStreams,
 } from "@earendil-works/pi-ai";
 import { isShellTool } from "./criteria.ts";
 import { t } from "./i18n.ts";

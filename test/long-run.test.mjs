@@ -841,7 +841,8 @@ test("PlannerThread persists planner prefix across turns, detects stale files, i
             return reply(current, [call("finish_review", { verdict: "accept", message: "Updated to CCC", checks: [{ criterion: "C1", evidence: ["E4"] }] })]);
           }
           if (mode === "turn5") {
-            return reply(current, [call("answer_directly", { answer: "Done updating" })]);
+            if (step === 1) return reply(current, [read("note.txt")]);
+            return reply(current, [call("answer_directly", { answer: "Done updating", evidence: ["E5"] })]);
           }
           if (mode === "turn6-branched") {
             if (step === 1) return reply(current, [call("read", { path: "note.txt" })]);
@@ -907,7 +908,8 @@ test("PlannerThread persists planner prefix across turns, detects stale files, i
   mode = "turn5"; step = 0;
   const history5 = [...history4, assistantMsg("Updated to CCC", 8), { role: "user", content: "What happened last turn?", timestamp: 9 }];
   const r5 = await runTask(ctx, profile, { system: "SYS", history: history5 }, new AbortController().signal, () => {}, () => {}, new Set(), { plannerThread, hostSessionId: "s1" });
-  assert.equal(r5.details.status, "answered");
+  assert.equal(r5.details.status, "answered", r5.content[0].text);
+  assert.deepEqual(r5.details.operations.map(op => op.id), ["E5"], "keep executor and review receipts unique on follow-up");
   const turn5Text = JSON.stringify(plannerRequests.at(-1).messages);
   const submitResult = plannerRequests.at(-1).messages.find(m => m.role === "toolResult" && m.toolName === "submit_plan");
   assert.ok(submitResult);
@@ -941,4 +943,126 @@ test("PlannerThread persists planner prefix across turns, detects stale files, i
   assert.equal(r8.details.status, "answered");
   assert.deepEqual(r8.details.operations.map(o => o.id), ["E1"]);
   void origExec;
+});
+
+test("follow-ups refresh listings and files changed during the original read", async t => {
+  const cwd = tempDir(t);
+  writeFileSync(join(cwd, "note"), "old");
+  const models = { planner: model("planner", 32000), executor: model("executor", 32000) };
+  const profile = { ...models, maxRepairRounds: 0, deadlineSeconds: 0 };
+  const thread = new PlannerThread();
+  const answer = (text, refs) => call("answer_directly", { answer: text, evidence: refs });
+  const script = [
+    [read("@note"), call("ls", { path: "." })], answer("Old view", ["E1", "E2"]),
+    answer("Stale listing", ["E2"]), answer("Stale content", ["E1"]),
+    read("@note"), answer("new", ["E3"]),
+  ];
+  let queries = 0;
+  const ctx = {
+    cwd, tools: ["read", "ls"].map(name => ({ name, description: name, parameters: { type: "object" } })),
+    modelRegistry: {
+      find: (_, id) => models[id],
+      streamSimple: current => ({ result: async () => reply(current, script[queries++]) }),
+    },
+    executeTool: async (name, args) => {
+      if (name === "ls") return toolOutcome(name, args, "note");
+      const path = join(cwd, "note");
+      const text = readFileSync(path, "utf8");
+      if (text === "old") writeFileSync(path, "new");
+      return toolOutcome(name, args, text);
+    },
+  };
+  const run = history => runTask(ctx, profile, { system: "Fixture", history }, new AbortController().signal,
+    () => {}, () => {}, new Set(), { plannerThread: thread });
+  const first = await run(history);
+  assert.equal(first.content[0].text, "Old view");
+  const previous = { ...reply(models.planner, [{ type: "text", text: first.content[0].text }]), stopReason: "stop" };
+  const next = await run([...history, previous, { role: "user", content: "Check again", timestamp: 1 }]);
+  assert.equal(next.content[0].text, "new");
+  assert.equal(queries, 6);
+});
+
+test("provider retry waits honor the server delay, record thrown attempts and have one owner", async t => {
+  const cwd = tempDir(t);
+  const models = { planner: model("planner", 32000), executor: model("executor", 32000) };
+  const profile = { ...models, maxRepairRounds: 0, deadlineSeconds: 0 };
+  const ctx = { cwd, tools: [], modelRegistry: { find: (_, id) => models[id] } };
+  const run = async (delay, limit, maxRetries) => {
+    const updates = [];
+    let calls = 0;
+    ctx.modelRegistry.streamSimple = (current, _context, options) => {
+      assert.equal(options.maxRetries, 0);
+      if (++calls === 1) {
+        options.onResponse({ status: 429, headers: { "retry-after-ms": String(delay) } }, current);
+        throw Error("429 rate limit");
+      }
+      return { result: async () => reply(current, call("answer_directly", { answer: "Done" })) };
+    };
+    const result = await runTask(ctx, profile, { system: "Fixture", history }, new AbortController().signal,
+      () => {}, a => updates.push(a), new Set(), { hostStreamOptions: { maxRetries, maxRetryDelayMs: limit } });
+    assert.equal(result.details.callMetrics.length, calls);
+    assert.equal(result.details.callMetrics[0].stopReason, "error");
+    assert.equal(result.details.callMetrics[0].firstEventMs, undefined);
+    return { result, updates, calls };
+  };
+  const retry = await run(20, 50, 1);
+  assert.equal(retry.result.content[0].text, "Done");
+  assert.equal(retry.calls, 2);
+  assert.ok(retry.updates.some(a => a.retrying?.attempt === 1 && a.retrying.maxAttempts === 1 && a.retrying.retryAt));
+  const capped = await run(80, 50, 1);
+  assert.equal(capped.calls, 1);
+  assert.match(capped.result.content[0].text, /80ms.*50ms/);
+  assert.equal(capped.updates.some(a => a.retrying), false);
+  assert.equal((await run(20, 50, 0)).calls, 1);
+});
+
+test("slow tools publish elapsed-time updates without extra model calls, and clear phase budgets at handoff", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 5000 });
+  const cwd = tempDir(t);
+  const models = { planner: model("planner", 32000), executor: model("executor", 8000) };
+  const script = [call("submit_plan", plan), read("file"), report(),
+    call("finish_review", { verdict: "accept", checks: [{ criterion: "C1", evidence: ["E1"] }], message: "Done" })];
+  const activities = [];
+  const ctx = { cwd, tools: [{ name: "read", description: "read", parameters: { type: "object" } }],
+    modelRegistry: { find: (_, id) => models[id], streamSimple: current => ({ result: async () => reply(current, script.shift()) }) },
+    executeTool: async (name, args) => {
+      t.mock.timers.tick(4000);
+      return toolOutcome(name, args, "ok");
+    },
+  };
+  const result = await runTask(ctx, { ...models, maxRepairRounds: 0, deadlineSeconds: 0 },
+    { system: "Fixture", history }, new AbortController().signal, () => {}, activity => activities.push(activity));
+  assert.equal(result.details.status, "accepted", result.content[0].text);
+  assert.equal(result.details.callMetrics.length, 4);
+  const toolWait = activities.filter(a => a.operation === "read file");
+  assert.ok(toolWait.length >= 2);
+  assert.ok(toolWait.every(a => a.operationStartedAt === 5000));
+  const before = activities.length;
+  t.mock.timers.tick(10000);
+  assert.equal(activities.length, before);
+  for (const stage of ["execute", "review"]) assert.equal(activities.find(a => a.stage === stage).currentBudget, undefined);
+});
+
+test("the default review budget returns the fourth revise verdict after three repairs", async t => {
+  const { defaults } = await import("../src/settings.ts");
+  const models = { planner: model("planner", 32000), executor: model("executor", 32000) };
+  const ctx = {
+    cwd: tempDir(t), tools: [],
+    modelRegistry: {
+      find: (_, id) => models[id],
+      streamSimple: (current, context) => ({
+        result: async () => {
+          if (current === models.executor) return reply(current, report());
+          if (context.tools.some(tool => tool.name === "submit_plan")) return reply(current, call("submit_plan", plan));
+          return reply(current, call("finish_review", { verdict: "revise", message: "Missing verification.", checks: [] }));
+        },
+      }),
+    },
+  };
+  const result = await runTask(ctx, { ...defaults, ...models }, { system: "Fixture", history },
+    new AbortController().signal, () => {}, () => {});
+  assert.equal(result.details.status, "partial");
+  assert.equal(result.details.verdict, "revise");
+  assert.equal(result.details.repairRounds, 3);
+  assert.equal(result.details.callMetrics.filter(c => c.stage === "review").length, 4);
 });

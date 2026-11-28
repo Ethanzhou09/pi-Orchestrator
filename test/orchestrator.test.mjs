@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { resolveStageStates } from "../src/workflow-state.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-for (const scenario of ["direct", "direct-image", "plan-error", "architecture", "read-loop", "grep-loop", "missing-file-clarify", "project-analysis", "long-task", "legacy-call-limit", "many-evidence-review", "inspected", "mixed", "success", "en-success", "auto-locale-en", "historical-image", "repair", "shell-mutation", "required-command", "transient-retry", "long-review", "non-consecutive-corrections", "denied", "en-denied", "print", "windows", "oversize"]) {
+for (const scenario of ["direct", "direct-image", "plan-error", "architecture", "read-loop", "grep-loop", "missing-file-clarify", "project-analysis", "long-task", "legacy-call-limit", "many-evidence-review", "inspected", "mixed", "success", "en-success", "auto-locale-en", "historical-image", "repair", "shell-mutation", "required-command", "transient-retry", "long-review", "profile-changed-before-delivery", "non-consecutive-corrections", "denied", "en-denied", "print", "windows", "oversize"]) {
   test("Pi: " + scenario, t => {
     const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-"));
     t.after(() => rmSync(cwd, {recursive: true, force: true}));
@@ -28,6 +28,7 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
     if (scenario === "project-analysis") cpSync(join(root, "src"), join(cwd, "src"), {recursive: true});
     const longTask = scenario === "long-task" || scenario === "legacy-call-limit";
     if (longTask) writeFileSync(join(cwd, "checklist.txt"), Array.from({length: 18}, (_, i) => "Check " + (i + 1)).join("\n"));
+    if (scenario === "profile-changed-before-delivery") mkdirSync(join(cwd, "config"));
     if (scenario === "many-evidence-review") {
       writeFileSync(join(cwd, "checklist.txt"), Array.from({length: 35}, (_, i) => `Check ${i + 1} ` + "detail-".repeat(36)).join("\n"));
     }
@@ -325,8 +326,6 @@ test("interactive config keeps a stored timeout for blank input and disables it 
   const profilePath = join(configDir, "orchestrator.json");
   writeFileSync(profilePath, JSON.stringify({
     version: 1,
-    planner: {provider: "fixture-p", id: "p", thinkingLevel: "off"},
-    executor: {provider: "fixture-e", id: "e", thinkingLevel: "off"},
     maxRepairRounds: 1,
     deadlineSeconds: 300,
     locale: "en",
@@ -343,6 +342,7 @@ test("interactive config keeps a stored timeout for blank input and disables it 
 
   await command("prompt", {message: "/orchestrator config"});
   assert.equal(inputs.length, 1, JSON.stringify(inputs));
+  assert.equal(inputs[0].value, "300", "show the saved timeout before roles are selected");
   assert.equal(stored(), 300, "blank input must keep the existing 300s deadline");
 
   await command("prompt", {message: "/orchestrator config"});
@@ -369,6 +369,7 @@ test("Pi model picker selects and persists both roles; switch back to a normal m
   for (const options of picks) assert.deepEqual(options, ["fixture-e/e","fixture-p/p"]);
   const saved = JSON.parse(readFileSync(join(configDir, "orchestrator.json"), "utf8"));
   assert.equal(Object.hasOwn(saved, "maxModelCalls"), false);
+  assert.equal(saved.maxRepairRounds, 3);
   assert.equal(saved.planner.provider + "/" + saved.planner.id, "fixture-p/p");
   assert.equal(saved.executor.provider + "/" + saved.executor.id, "fixture-e/e");
   await command("set_model", {provider:"fixture-e", modelId:"e"});
@@ -636,7 +637,9 @@ test("RPC model requests isolate sticky simulated SSE fallback when a role's con
   assert.deepEqual(b.map(c => c.usedTransport), Array(4).fill("websocket"));
   assert.equal(explicitSse[0].sessionId, b[0].sessionId);
   assert.ok(explicitSse.every(c => c.transport === "sse" && !c.attemptedWebSocket && c.usedTransport === "sse"));
-  assert.equal(events.filter(ev => ev.type === "message_end" && ev.message.details?.status === "accepted").length, 4);
+  const accepted = events.filter(ev => ev.type === "message_end" && ev.message.details?.status === "accepted");
+  assert.equal(accepted.length, 4);
+  assert.deepEqual(accepted.map(ev => ev.message.details.operations[0].id), ["E1", "E2", "E1", "E2"]);
 });
 
 test("first prompt after upgrading the legacy virtual model in a running Pi session", async t => {

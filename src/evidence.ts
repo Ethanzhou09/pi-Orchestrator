@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ImageContent, TextContent, ToolCall } from "@earendil-works/pi-ai";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { mapConcurrent } from "./concurrency.ts";
 import type { Plan, Review } from "./contracts.ts";
 import {
   criterionIdMatches, extractCriterionKeywords, findCriterionCheck, isShellTool, requiredCommandsForPlan, type CommandRequirement,
@@ -547,20 +548,11 @@ export class EvidenceLedger {
     const labelBase = [toolCalls[0].name, firstDesc.target].filter(Boolean).join(" ");
     onStart(toolCalls.length > 1 ? `${labelBase} (+${toolCalls.length - 1})` : labelBase, firstDesc.detail);
 
-    const rawResults = new Array<{ host: HostResult; durationMs: number }>(toolCalls.length);
-    let cursor = 0;
-    const workers = Math.min(Math.max(1, concurrency), toolCalls.length);
-    await Promise.all(Array.from({ length: workers }, async () => {
-      while (true) {
-        signal.throwIfAborted();
-        const idx = cursor++;
-        if (idx >= toolCalls.length) return;
-        const start = performance.now();
-        const host = await dispatch(ctx, toolCalls[idx], signal);
-        rawResults[idx] = { host, durationMs: Math.round(performance.now() - start) };
-      }
-    }));
-    signal.throwIfAborted();
+    const rawResults = await mapConcurrent(toolCalls, concurrency, signal, async toolCall => {
+      const start = performance.now();
+      const host = await dispatch(ctx, toolCall, signal);
+      return { host, durationMs: Math.round(performance.now() - start) };
+    });
 
     return rawResults.map((raw, idx) => {
       const toolCall = toolCalls[idx];

@@ -81,6 +81,11 @@ export default function orchestrator(pi: ExtensionAPI) {
     pi.registerVirtualModel({
       provider: ENTRY, id: ENTRY, name: ENTRY, ...limits,
       async route(req, ctx) {
+        // The receipt already contains the verified reply. Deliver it even if role settings changed mid-run.
+        const last = req.messages.at(-1);
+        if (req.reason !== "direct" && last?.role === "toolResult" && last.toolName === RUN_TOOL) {
+          return { model: ctx.modelRegistry.find(ENTRY, DISPATCH)!, thinkingLevel: "off" };
+        }
         const config = await loadAndApplyProfile(ctx);
         lastConfig = config;
         updateLimits(ctx, config);
@@ -226,8 +231,6 @@ export default function orchestrator(pi: ExtensionAPI) {
       const snapshot = pending.get(runId);
       if (!selected(ctx.model) || id !== runId || !snapshot) throw new Error(m.ext.runMismatch);
       pending.delete(runId);
-      const config = await loadAndApplyProfile(ctx);
-      lastConfig = config;
       const branch = ctx.sessionManager.getBranch();
       const userEntry = branch.findLast(e => e.type === "message" && e.message.role === "user");
       if (!userEntry) throw new Error(m.ext.missingUserEntry);
@@ -241,6 +244,8 @@ export default function orchestrator(pi: ExtensionAPI) {
         }
         throw new Error(m.ext.interruptedPrevious);
       }
+      const config = await loadAndApplyProfile(ctx);
+      lastConfig = config;
       pi.appendEntry(startEntry, { userEntryId: userEntry.id, runId });
       const readOnlyTools = new Set(pi.getAllTools().filter(tool => tool.annotations?.readOnlyHint === true).map(tool => tool.name));
       const interrupt = new AbortController();
@@ -257,21 +262,10 @@ export default function orchestrator(pi: ExtensionAPI) {
           signal,
           s => ctx.ui.setStatus(ENTRY, s),
           activity => {
-            const base = workingMessage[activity.stage];
-            const nextWorking = activity.retrying
-              ? t().ext.retryWorking(base, activity.retrying.attempt, activity.retrying.maxAttempts)
-              : activity.operation
-                ? `${base} · ${activity.operation}`
-                : activity.modelState
-                  ? `${base} · ${activity.modelState.phase === "thinking"
-                    ? t().ext.modelThinking
-                    : activity.modelState.phase === "generating"
-                      ? (activity.streamingPreview ? t().ext.modelReplyReady : t().ext.modelGenerating)
-                      : t().ext.modelWaiting}`
-                  : base;
+            const nextWorking = workingMessage(activity, m);
             if (nextWorking !== lastWorking) ctx.ui.setWorkingMessage(nextWorking);
             lastWorking = nextWorking;
-            update?.({ content: [{ type: "text", text: base }], details: activity });
+            update?.({ content: [{ type: "text", text: nextWorking }], details: activity });
           },
           readOnlyTools,
           {
@@ -294,6 +288,9 @@ export default function orchestrator(pi: ExtensionAPI) {
         lastConfig ? { planner: modelName(lastConfig.planner), executor: modelName(lastConfig.executor) } : undefined,
       );
     },
-    renderResult(result, options, theme, context) { return workflowView(result.details, options, theme, context); },
+    renderResult(result, options, theme, context) {
+      const errorText = context.isError ? result.content.filter(b => b.type === "text").map(b => b.text).join(" ") : undefined;
+      return workflowView(result.details, options, theme, context, errorText);
+    },
   });
 }

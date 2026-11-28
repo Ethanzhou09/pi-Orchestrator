@@ -5,7 +5,7 @@ import { formatCost, formatDuration, formatTokens } from "./format.ts";
 import { getLocaleSetting, parseLocaleInput, resolveLanguage, setLocaleSetting, t, type LocaleSetting } from "./i18n.ts";
 import { pickRoleModels } from "./picker.ts";
 import {
-  candidates, choice, defaults, modelName, readStoredLocale, swapRoleChoices,
+  candidates, choice, loadStoredSettings, modelName, readStoredLocale, swapRoleChoices,
   type Profile, type Roles, type SettingsPatch, type StoredSettings,
 } from "./profile.ts";
 import { RUN_TOOL, type ModelLimits } from "./provider.ts";
@@ -190,15 +190,10 @@ async function handleSwap(ctx: ExtensionContext, deps: OrchestratorCommandDeps) 
   ctx.ui.notify(m.ext.swappedNotify(modelName(updated.planner), modelName(updated.executor)), "info");
 }
 
-async function promptInteractiveConfig(ctx: ExtensionContext, deps: OrchestratorCommandDeps): Promise<SettingsPatch | undefined> {
-  let m = t();
+async function promptInteractiveConfig(ctx: ExtensionContext): Promise<SettingsPatch | undefined> {
+  const m = t();
   if (!ctx.hasUI) throw new Error(m.ext.configUsage);
-  const current = await deps.loadAndApplyProfile(ctx).catch(() => ({
-    maxRepairRounds: defaults.maxRepairRounds,
-    deadlineSeconds: defaults.deadlineSeconds,
-    locale: getLocaleSetting(),
-  }));
-  m = t();
+  const current = await loadStoredSettings();
   const langOpt = m.ext.configLangOption(current.locale);
   const repairOpt = m.ext.configRepairOption(current.maxRepairRounds);
   const timeoutOpt = m.ext.configTimeoutOption(current.deadlineSeconds);
@@ -212,26 +207,13 @@ async function promptInteractiveConfig(ctx: ExtensionContext, deps: Orchestrator
     if (!parsed) throw new Error(m.ext.configLangError(selectedLang));
     return { locale: parsed };
   }
-  if (picked === repairOpt) {
-    const raw = await ctx.ui.input(m.ext.configRepairInput, String(current.maxRepairRounds));
-    if (raw === undefined) return undefined;
-    const num = parseInteractiveNumber(raw);
-    // Blank input keeps the stored value instead of coercing "" into 0.
-    if (num === undefined) {
-      if (!raw.trim()) return undefined;
-      throw new Error(m.ext.configRepairIntError);
-    }
-    return { maxRepairRounds: num };
-  }
-  const raw = await ctx.ui.input(m.ext.configTimeoutInput, String(current.deadlineSeconds));
-  if (raw === undefined) return undefined;
+  const repair = picked === repairOpt;
+  const key = repair ? "maxRepairRounds" : "deadlineSeconds";
+  const raw = await ctx.ui.input(repair ? m.ext.configRepairInput : m.ext.configTimeoutInput, String(current[key]));
+  if (!raw?.trim()) return undefined;
   const num = parseInteractiveNumber(raw);
-  if (num === undefined) {
-    // Blank input keeps the stored deadline; only an explicit 0 disables the limit.
-    if (!raw.trim()) return undefined;
-    throw new Error(m.ext.configTimeoutIntError);
-  }
-  return { deadlineSeconds: num };
+  if (num === undefined) throw new Error(repair ? m.ext.configRepairIntError : m.ext.configTimeoutIntError);
+  return { [key]: num };
 }
 
 async function handleConfig(tokens: string[], ctx: ExtensionContext, deps: OrchestratorCommandDeps) {
@@ -239,7 +221,7 @@ async function handleConfig(tokens: string[], ctx: ExtensionContext, deps: Orche
   if (!ctx.isIdle()) throw new Error(m.ext.waitIdleConfig);
   let patch = parseConfigArgs(tokens.slice(1));
   if (!patch) {
-    patch = await promptInteractiveConfig(ctx, deps);
+    patch = await promptInteractiveConfig(ctx);
     if (!patch) return;
   }
   await deps.saveAndApplySettings(patch);

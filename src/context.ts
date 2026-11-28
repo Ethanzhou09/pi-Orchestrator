@@ -56,13 +56,20 @@ function omitToolImages(message: Message): Message {
 }
 
 /** Only complete, successful outputs in the actual outgoing request can count as visible. */
-export function collectIntactEvidenceIds(messages: readonly Message[]): Set<string> {
-  const ids = new Set<string>();
+function exchangeEvidence(messages: readonly Message[]) {
+  const evidenceIds = new Set<string>();
+  const intactEvidenceIds = new Set<string>();
   for (const msg of messages) {
     const record = outputEnvelope(msg);
-    if (record && !record.isError && !record.outputReduced) ids.add(record.evidenceId);
+    if (!record) continue;
+    evidenceIds.add(record.evidenceId);
+    if (!record.isError && !record.outputReduced) intactEvidenceIds.add(record.evidenceId);
   }
-  return ids;
+  return { evidenceIds, intactEvidenceIds };
+}
+
+export function collectIntactEvidenceIds(messages: readonly Message[]): Set<string> {
+  return exchangeEvidence(messages).intactEvidenceIds;
 }
 
 export function collectStateIntactEvidenceIds(state: StageContextState): Set<string> {
@@ -76,10 +83,7 @@ export function collectStateIntactEvidenceIds(state: StageContextState): Set<str
 export function collectStateEvidenceIds(state: StageContextState): Set<string> {
   const ids = new Set<string>();
   for (const group of state.groups) {
-    for (const msg of group.messages) {
-      const record = outputEnvelope(msg);
-      if (record) ids.add(record.evidenceId);
-    }
+    for (const id of group.evidenceIds) ids.add(id);
   }
   return ids;
 }
@@ -87,6 +91,7 @@ export function collectStateEvidenceIds(state: StageContextState): Set<string> {
 type Exchange = {
   messages: Message[];
   cost: number;
+  evidenceIds: Set<string>;
   intactEvidenceIds: Set<string>;
   recheck: string[];
 };
@@ -100,6 +105,7 @@ export type StageContextState = {
   pinned?: PinnedPrefix;
   /** Group index of the current turn's appended user message when continuing a multi-turn thread. */
   turnBoundary?: number;
+  turnNotice?: string;
 };
 
 export function createStageContextState(): StageContextState {
@@ -111,15 +117,16 @@ export function appendStageExchange(state: StageContextState, messages: Message[
   state.groups.push({
     messages,
     cost: messages.reduce((n, m) => n + size(m), 0),
-    intactEvidenceIds: collectIntactEvidenceIds(messages),
+    ...exchangeEvidence(messages),
     recheck: evidence.slice(-8).map(line => clipOneLine(line, 120)),
   });
 }
 
 /** Append a follow-up user turn (and optional workspace-update notes) and mark the roll-over boundary. */
-export function appendStageUserTurn(state: StageContextState, messages: Message[]): void {
+export function appendStageUserTurn(state: StageContextState, current: Message, staleNotice?: string): void {
+  state.turnNotice = staleNotice;
   state.turnBoundary = state.groups.length;
-  appendStageExchange(state, messages);
+  appendStageExchange(state, staleNotice ? [current, { role: "user", content: staleNotice, timestamp: current.timestamp }] : [current]);
 }
 
 function discardEarlier(state: StageContextState, count: number): void {
@@ -215,7 +222,7 @@ function packFreshPrefix(params: {
     state.droppedGroups = 0;
     state.droppedEvidence = [];
   }
-  const packet: Message = { role: "user", content: handoff, timestamp: current.timestamp };
+  const packet: Message = { role: "user", content: state.turnNotice ? handoff + "\n" + state.turnNotice : handoff, timestamp: current.timestamp };
   const notice = "\n[Earlier context was shortened for this model. Re-check any missing evidence.]";
   const noticeTokens = Math.ceil(notice.length / 4);
   const base = noticeTokens + size(system) + size(current) + size(packet);

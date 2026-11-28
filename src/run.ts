@@ -5,22 +5,21 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { answerTool, controlToolNames, planTool, reportTool, reviewTool, type DirectAnswer, type Plan, type Review } from "./contracts.ts";
-import { appendStageExchange, collectIntactEvidenceIds, createStageContextState, prepareRoleRequest, type StageContextState } from "./context.ts";
+import { appendStageExchange, createStageContextState, prepareRoleRequest, type StageContextState } from "./context.ts";
 import { defaultShell, isShellTool, requiredCommandsForPlan, type ShellTool } from "./criteria.ts";
 import { EvidenceLedger, formatEvidenceHeader, READ_TOOLS, ReadLoopTracker, WRITE_TOOLS, type RecordedResult } from "./evidence.ts";
 import { clip, clipOneLine } from "./format.ts";
 import { resolveLanguage, t } from "./i18n.ts";
-import { hashText, hashTools, type PlannerThread, type PlannerThreadSignatureBase, type PlanReadRecord } from "./planner-thread.ts";
+import { capturePlanReadVersions, hashText, hashTools, type PlannerThread, type PlannerThreadSignatureBase, type PlanReadRecord } from "./planner-thread.ts";
 import { modelName, type Profile, type Role } from "./profile.ts";
 import { RUN_TOOL, type Snapshot } from "./provider.ts";
-import { callModelWithRetry, MAX_TRANSIENT_RETRIES } from "./retry.ts";
+import { requestStageModel } from "./model-call.ts";
 import { interruptedCommandPageKey, interruptedCommandReminder, readInterruptedCommand, readInterruptedCommandTool } from "./steering.ts";
 import type { HostStreamOptions, ResolvedSessionId } from "./transport.ts";
 import {
-  capStreamPreview, cloneTotals, emptyUsage, isSteerAbort, SteerAbortError, summarizeDiagnostics, sumUsage,
-  type Activity, type BudgetInfo, type CallMetric, type FinishedDetails, type Milestone, type ModelPhase, type ModelState, type RetryInfo, type Stage, type Totals,
+  capStreamPreview, cloneTotals, emptyUsage, isSteerAbort, SteerAbortError, sumUsage,
+  type Activity, type BudgetInfo, type CallMetric, type FinishedDetails, type LiveActivity, type Milestone, type Stage, type Totals,
 } from "./workflow-state.ts";
-import { targetFileFingerprint } from "./workspace.ts";
 
 export { SteerAbortError, sumUsage };
 export type { Activity, BudgetInfo, CallMetric, FinishedDetails, Milestone, ModelPhase, ModelState, Operation, RetryInfo, Stage, Totals } from "./workflow-state.ts";
@@ -35,7 +34,7 @@ const instructions = {
   plan: [
     "You are the architect. Decide how to fulfill the latest request in light of the conversation.",
     "For greetings, explanations, translations, drafts, or questions you can fully answer from the supplied context, call answer_directly with the final response in the user's language. If essential input is missing and only the user can supply it, ask for it there.",
-    "For questions about the current project, including architecture and code explanations, inspect a few relevant sources using read-only tools. As soon as you can explain what you found, call answer_directly with the answer and supporting evidence IDs. Identify any gaps. Do not rerun checks just to describe a design.",
+    "For questions about the current project, including architecture and code explanations, inspect relevant sources using read-only tools. Earlier directory listings, searches and remote tool results are historical. Refresh them when answering about current state. As soon as you can explain what you found, call answer_directly with the answer and supporting evidence IDs. Identify any gaps. Do not rerun checks just to describe a design.",
     "Delegate if any part of the request requires changes, commands, testing, independent verification, or explicitly involving the executor. Call submit_plan with concrete acceptance criteria, even if you already inspected files to prepare the plan. Call either completion tool on its own.",
   ].join(" "),
   execute: "You implement the approved plan using the available tools. Actually apply the changes and run the checks. Reuse any attached planning evidence before re-reading unchanged files. Tool results carry evidence IDs. Conclude with submit_work ON ITS OWN, including evidence and blockers.",
@@ -60,7 +59,7 @@ type StageRuntime = RunTaskOptions & {
   currentNodeIndex: () => number;
   setBudget: (budget: BudgetInfo) => void;
   progress: (s: string) => void;
-  publish: (operation?: string, operationDetail?: string, retrying?: RetryInfo, modelState?: ModelState, streamingPreview?: string) => void;
+  publish: (activity?: LiveActivity) => void;
 };
 
 function validateCompletionCall(
@@ -130,45 +129,6 @@ type PlanStageResult = ({ plan: Plan } | DirectAnswer) & {
   planReads: PlanReadRecord[];
   degraded: boolean;
 };
-
-function readTargetPath(toolName: string, args: Record<string, unknown>): string | undefined {
-  if (toolName !== "read") return undefined;
-  const p = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : undefined;
-  return p && p.trim() ? p : undefined;
-}
-
-async function collectPlanReads(
-  items: ReadonlyArray<{ toolCall: ToolCall; result: RecordedResult }>,
-  cwd: string,
-  isReadAllowed: (name: string) => boolean,
-  signal: AbortSignal,
-): Promise<PlanReadRecord[]> {
-  const candidates = items.filter(({ toolCall, result }) => !result.isError && isReadAllowed(toolCall.name));
-  if (!candidates.length) return [];
-  const targets = await Promise.all(candidates.map(async ({ toolCall }) => {
-    const targetPath = readTargetPath(toolCall.name, toolCall.arguments);
-    return targetPath
-      ? { targetPath, fingerprint: await targetFileFingerprint(cwd, targetPath, signal) }
-      : { targetPath: undefined, fingerprint: undefined };
-  }));
-  return candidates.map(({ toolCall, result }, idx) => {
-    const intact = collectIntactEvidenceIds([{
-      role: "toolResult",
-      toolCallId: toolCall.id,
-      toolName: toolCall.name,
-      content: result.content,
-      isError: result.isError,
-      timestamp: 0,
-    }]).has(result.record.id);
-    return {
-      tool: toolCall.name,
-      targetPath: targets[idx].targetPath,
-      evidenceId: result.record.id,
-      fingerprint: targets[idx].fingerprint,
-      intact,
-    };
-  });
-}
 
 function buildStageConfig(
   ctx: ExtensionToolContext,
@@ -250,6 +210,8 @@ async function runStage(
 
   const { observations, validIndex: evidenceIndex } = ledger.observationsForStage(name, criteria);
   const phase = m.run.phases[name];
+  const onToolStart = (operation: string, operationDetail?: string) =>
+    runtime.publish({ operation, operationDetail, operationStartedAt: Date.now() });
   const readTracker = new ReadLoopTracker();
   const contextState = (name === "plan" ? planAttachment?.contextState : undefined) ?? createStageContextState();
   const planReads: PlanReadRecord[] = [];
@@ -296,84 +258,26 @@ async function runStage(
       const visibleEvidenceIds = request.intactEvidenceIds;
       // Page text stays usable only while the exact message carrying it survives packing.
       const visibleMessages = interruptedCommand ? new Set<Message>(request.context.messages) : undefined;
+      if (visibleMessages) {
+        for (const [key, page] of lookupPages) if (!visibleMessages.has(page)) lookupPages.delete(key);
+      }
       readTracker.retainVisibleCopies(visibleEvidenceIds);
       const activePriorValidReadIds = name === "plan" && planAttachment?.priorValidReadIds.size
         ? new Set([...planAttachment.priorValidReadIds].filter(id => visibleEvidenceIds.has(id)))
         : undefined;
-      runtime.setBudget({ model: modelName(model), estimatedInput: request.estimatedInput, contextWindow: model.contextWindow });
-      runtime.progress(m.run.budgetProgress(phase, modelName(model), request.estimatedInput, model.contextWindow));
+      runtime.setBudget({ model: modelName(model), estimatedInput: request.estimatedInput, contextWindow: window });
+      runtime.progress(m.run.budgetProgress(phase, modelName(model), request.estimatedInput, window));
 
-      const response = await callModelWithRetry({
-        signal,
-        invoke: async () => {
-          const modelStartedAt = Date.now();
-          const callStart = performance.now();
-          let modelState: ModelState = { phase: "waiting", startedAt: modelStartedAt };
-          const publishPhase = () => runtime.publish(undefined, undefined, undefined, modelState);
-          publishPhase();
-          const heartbeat = setInterval(() => {
-            if (!signal.aborted && Date.now() - modelStartedAt >= 3000) publishPhase();
-          }, 2000);
-          heartbeat.unref?.();
-          try {
-            const stream = ctx.modelRegistry.streamSimple(model, request.context, {
-              ...runtime.hostStreamOptions,
-              signal,
-              reasoning: spec.thinkingLevel === "off" ? undefined : spec.thinkingLevel,
-              maxTokens: request.maxTokens,
-              sessionId: stageSessionId,
-            });
-            let firstEventMs: number | undefined;
-            if (Symbol.asyncIterator in stream) {
-              for await (const event of stream) {
-                if (event.type === "start") continue;
-                if (firstEventMs === undefined) {
-                  firstEventMs = Math.max(0, Math.round(performance.now() - callStart));
-                }
-                const nextPhase: ModelPhase =
-                  event.type === "thinking_start" || event.type === "thinking_delta"
-                    ? "thinking"
-                    : event.type === "thinking_end"
-                      ? (modelState.phase === "waiting" ? "thinking" : modelState.phase)
-                      : "generating";
-                // A complete-looking tool call can still be followed by another call or a stream error.
-                // Until final validation, publish phases only, not any model text or arguments.
-                if (nextPhase !== modelState.phase) {
-                  modelState = { phase: nextPhase, startedAt: modelStartedAt };
-                  publishPhase();
-                }
-              }
-            }
-            const result = await stream.result();
-            const durationMs = Math.max(0, Math.round(performance.now() - callStart));
-            const diagnostics = summarizeDiagnostics(result.diagnostics);
-            runtime.callMetrics.push({
-              stage: name,
-              callIndex: ++stageCallIndex,
-              role,
-              model: modelName(model),
-              input: result.usage.input,
-              output: result.usage.output,
-              cacheRead: result.usage.cacheRead,
-              cacheWrite: result.usage.cacheWrite,
-              firstEventMs: firstEventMs ?? durationMs,
-              durationMs,
-              stopReason: result.stopReason,
-              ...(diagnostics ? { diagnostics } : {}),
-            });
-            return result;
-          } finally {
-            clearInterval(heartbeat);
-          }
+      const response = await requestStageModel({
+        registry: ctx.modelRegistry, model, role, stage: name, thinking: spec.thinkingLevel,
+        context: request.context, maxTokens: request.maxTokens, sessionId: stageSessionId,
+        signal, window, hostOptions: runtime.hostStreamOptions, totals,
+        record: metric => runtime.callMetrics.push({ ...metric, callIndex: ++stageCallIndex }),
+        publish: runtime.publish,
+        onRetry: retrying => {
+          runtime.progress(m.run.retryProgress(phase, modelName(model), retrying.attempt, retrying.maxAttempts));
+          runtime.publish({ retrying });
         },
-        isOverflow: res => isContextOverflow(res, window),
-        onCall: () => { totals[role].calls++; },
-        onUsage: usage => sumUsage(totals[role].usage, usage),
-        onRetry: info => {
-          runtime.progress(m.run.retryProgress(phase, modelName(model), info.attempt, MAX_TRANSIENT_RETRIES));
-          runtime.publish(undefined, undefined, info);
-        },
-        onRetryDone: () => runtime.publish(),
       });
 
       // Providers tokenize differently. Shrink window up to twice on a confirmed overflow before running any tool.
@@ -406,6 +310,8 @@ async function runStage(
       const results: RecordedResult[] = [];
       // One entry per interrupted-command slice in this batch; true means the page was already visible.
       const turnLookups: boolean[] = [];
+      const readVersions = name === "plan" && runtime.plannerThread && !mixed && !closeStage
+        ? await capturePlanReadVersions(batch, ctx.cwd, signal) : undefined;
       const canRunReadBatch =
         batch.length > 1 &&
         !mixed &&
@@ -421,7 +327,7 @@ async function runStage(
           readTracker,
           signal,
           visibleEvidenceIds,
-          onStart: (label, detail) => runtime.publish(label, detail),
+          onStart: onToolStart,
         });
         for (const item of reads) {
           results.push(item);
@@ -434,16 +340,7 @@ async function runStage(
             timestamp: Date.now(),
           });
         }
-        if (name === "plan") {
-          planReads.push(...await collectPlanReads(
-            reads.map(item => ({ toolCall: item.toolCall, result: item })),
-            ctx.cwd,
-            isReadAllowed,
-            signal,
-          ));
-        }
       } else {
-        const singleReadItems: Array<{ toolCall: ToolCall; result: RecordedResult }> = [];
         for (const toolCall of batch) {
           signal.throwIfAborted();
           let isError = false;
@@ -455,9 +352,9 @@ async function runStage(
               const validated = validateCompletionCall(
                 name, toolCall, control, attemptedAction, ledger, isReadAllowed, shell, validate, activePriorValidReadIds,
               );
-              if (name === "plan") {
+              if ("plan" in validated || "answer" in validated) {
                 return {
-                  ...(validated as { plan: Plan } | DirectAnswer),
+                  ...validated,
                   response,
                   completionCall: toolCall,
                   contextState,
@@ -485,11 +382,10 @@ async function runStage(
                 acceptsImages: model.input.includes("image"),
                 readTracker,
                 signal,
-                onStart: (label, detail) => runtime.publish(label, detail),
+                onStart: onToolStart,
                 visibleEvidenceIds,
               });
               results.push(executed);
-              singleReadItems.push({ toolCall, result: executed });
               isError = executed.isError;
               content = executed.content;
             }
@@ -508,8 +404,14 @@ async function runStage(
             lookupPages.set(lookupPageKey, resultMessage);
           }
         }
-        if (name === "plan" && singleReadItems.length) {
-          planReads.push(...await collectPlanReads(singleReadItems, ctx.cwd, isReadAllowed, signal));
+      }
+
+      if (readVersions?.size) {
+        for (const { record, isError } of results) {
+          const version = record.target && readVersions.get(record.target);
+          if (record.tool === "read" && !isError && record.target && version) {
+            planReads.push({ targetPath: record.target, evidenceId: record.id, version });
+          }
         }
       }
 
@@ -578,36 +480,32 @@ export async function runTask(
   const callMetrics: CallMetric[] = [];
   const timeline: Milestone[] = [];
   let currentStage: Stage = "plan";
-  let currentModelState: ModelState | undefined;
+  let liveActivity: LiveActivity = {};
   let committed = false;
   let planSignature: PlannerThreadSignatureBase | undefined;
   let planDecision: PlanStageResult | undefined;
-  let planNextEvidenceId = 1;
   let lastReportSummary = "";
 
-  function publish(operation?: string, operationDetail?: string, retrying?: RetryInfo, modelState?: ModelState, streamingPreview?: string) {
-    currentModelState = modelState;
+  function publish(activity: LiveActivity = {}) {
+    liveActivity = activity;
     onActivity({
       status: "running",
       stage: currentStage,
       timeline: [...timeline],
       operations: ledger.operationsSnapshot(),
       nodeOperationCounts: ledger.nodeOperationCountsSnapshot(),
-      operation,
-      operationDetail,
+      ...activity,
       startedAt,
       totals: cloneTotals(totals),
       criteria: currentCriteria ? [...currentCriteria] : undefined,
       repairRound,
       currentBudget,
-      retrying,
-      modelState,
-      ...(streamingPreview ? { streamingPreview } : {}),
     });
   }
 
   function enter(stage: Stage, title: string, messages: string[] = []) {
     currentStage = stage;
+    currentBudget = undefined;
     timeline.push({ stage, title, model: modelName(stage === "execute" ? profile.executor : profile.planner), messages });
     publish();
   }
@@ -636,9 +534,10 @@ export async function runTask(
     };
     if (status === "answered" || status === "accepted") {
       // Only these validated terminal paths may expose reply text in tool card/RPC updates.
-      publish(undefined, undefined, undefined, {
-        phase: "generating", startedAt: currentModelState?.startedAt ?? Date.now(),
-      }, capStreamPreview(text));
+      publish({
+        modelState: { phase: "generating", startedAt: liveActivity.modelState?.startedAt ?? Date.now() },
+        streamingPreview: capStreamPreview(text),
+      });
     }
     return { content: [{ type: "text" as const, text }], details, usage };
   }
@@ -659,12 +558,11 @@ export async function runTask(
       publicHistory: snapshot.history,
       finalText,
       contextState: planDecision.contextState,
-      planNextEvidenceId,
+      nextEvidenceId: ledger.nextEvidenceId,
       response: planDecision.response,
       completionCall: planDecision.completionCall,
       completionResult,
       planReads: planDecision.planReads,
-      workspaceMutated: ledger.revision > 0,
       cwd: ctx.cwd,
     });
     committed = true;
@@ -689,6 +587,13 @@ export async function runTask(
 
   const PLAN_HANDOFF = "Fulfill the latest user request. Answer questions using the conversation or read-only evidence. Delegate requested actions.";
 
+  const heartbeat = setInterval(() => {
+    const since = liveActivity.modelState?.startedAt ?? liveActivity.operationStartedAt;
+    if (!signal.aborted && (liveActivity.retrying?.retryAt || (since !== undefined && Date.now() - since >= 3000))) {
+      publish(liveActivity);
+    }
+  }, 2000);
+  heartbeat.unref();
   try {
     enter("plan", m.run.titles.plan);
     const planConfig = buildStageConfig(ctx, profile, snapshot, readOnlyTools, "plan");
@@ -726,6 +631,7 @@ export async function runTask(
       snapshot,
       signal,
       readOnlyTools,
+      plannerThread: options.plannerThread,
       hostStreamOptions: options.hostStreamOptions,
       resolveSessionId: options.resolveSessionId,
       totals,
@@ -738,7 +644,6 @@ export async function runTask(
     };
 
     planDecision = await runStage(runtime, "plan", PLAN_HANDOFF, undefined, undefined, planAttachment);
-    planNextEvidenceId = ledger.nextEvidenceId;
     if ("answer" in planDecision) {
       commitIfEligible(planDecision.answer, JSON.stringify({ status: "delivered" }));
       return finish("answered", planDecision.answer);
@@ -807,6 +712,7 @@ export async function runTask(
     }
     return partial((e as Error).message);
   } finally {
+    clearInterval(heartbeat);
     if (!committed) options.plannerThread?.invalidate();
   }
 }

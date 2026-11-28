@@ -17,7 +17,7 @@ export type Operation = {
   interruptedCommand?: string;
 };
 export type BudgetInfo = { model: string; estimatedInput: number; contextWindow: number };
-export type RetryInfo = { attempt: number; maxAttempts: number; reason: string };
+export type RetryInfo = { attempt: number; maxAttempts: number; reason: string; retryAt?: number };
 export type ModelPhase = "waiting" | "thinking" | "generating";
 export type ModelState = { phase: ModelPhase; startedAt: number };
 export const MAX_STREAM_PREVIEW_CHARS = 4000;
@@ -61,6 +61,7 @@ export type Activity = {
   nodeOperationCounts?: readonly number[];
   operation?: string;
   operationDetail?: string;
+  operationStartedAt?: number;
   startedAt: number;
   totals: Totals;
   criteria?: string[];
@@ -71,6 +72,8 @@ export type Activity = {
   /** A bounded preview of a fully completed, validated reply, never of draft stream events. */
   streamingPreview?: string;
 };
+
+export type LiveActivity = Pick<Activity, "operation" | "operationDetail" | "operationStartedAt" | "modelState" | "retrying" | "streamingPreview">;
 
 export type FinishedDetails = {
   status: "answered" | "accepted" | "partial" | "steered";

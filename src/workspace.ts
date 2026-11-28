@@ -1,8 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, readdir, readFile, readlink, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { mapConcurrent } from "./concurrency.ts";
 
 const execFileAsync = promisify(execFile);
 const IGNORED_DIRS = new Set([".git", "node_modules", ".pytest_cache", "__pycache__", ".vitest", ".nyc_output", "dist", "build", ".next", ".cache", "coverage"]);
@@ -52,16 +55,24 @@ export function parsePorcelainV2Paths(statusOut: string): string[] {
   return parsePorcelainV2Entries(statusOut).map(e => e.path);
 }
 
-async function computeFileOrStatToken(fullPath: string, hashSmallContent: boolean): Promise<string> {
+/** Include the link itself, file permissions, and either small contents or a stat token. */
+async function computeFileOrStatToken(fullPath: string, hashSmallContent: boolean, signal?: AbortSignal): Promise<string> {
+  let link = "";
   try {
-    const st = await stat(fullPath);
-    if (st.isFile() && hashSmallContent && st.size <= SMALL_FILE_BYTES) {
-      const data = await readFile(fullPath);
-      return createHash("sha256").update(data).digest("hex");
+    let st = await lstat(fullPath, { bigint: true });
+    if (st.isSymbolicLink()) {
+      link = "link:" + await readlink(fullPath) + "\0";
+      st = await stat(fullPath, { bigint: true });
     }
-    return `${st.ino}:${st.mode}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
-  } catch {
-    return "missing";
+    if (st.isFile() && hashSmallContent && st.size <= BigInt(SMALL_FILE_BYTES)) {
+      const data = await readFile(fullPath, { signal });
+      return link + st.mode + ":" + createHash("sha256").update(data).digest("hex");
+    }
+    return link + [st.dev, st.ino, st.mode, st.size, st.mtimeNs, st.ctimeNs].join(":");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return link + "missing";
+    throw err;
   }
 }
 
@@ -71,53 +82,52 @@ async function hashEntriesConcurrently(
   hash: ReturnType<typeof createHash>,
   signal?: AbortSignal,
 ): Promise<void> {
-  if (!items.length) return;
-  const results = new Array<string>(items.length);
-  let cursor = 0;
-  const workerCount = Math.min(HASH_CONCURRENCY, items.length);
-  await Promise.all(Array.from({ length: workerCount }, async () => {
-    while (true) {
-      signal?.throwIfAborted();
-      const idx = cursor++;
-      if (idx >= items.length) return;
-      results[idx] = await computeFileOrStatToken(items[idx].fullPath, hashSmallContent);
-      signal?.throwIfAborted();
-    }
-  }));
+  const results = await mapConcurrent(items, HASH_CONCURRENCY, signal, item =>
+    computeFileOrStatToken(item.fullPath, hashSmallContent, signal));
   for (let i = 0; i < items.length; i++) {
     hash.update(items[i].key + "\0");
     hash.update(results[i]);
   }
 }
 
-/** Fingerprint a single known target file without spawning any Git subprocesses. */
-export async function targetFileFingerprint(cwd: string, targetPath: string, signal?: AbortSignal): Promise<string> {
-  signal?.throwIfAborted();
-  const fullPath = resolve(cwd, targetPath);
-  const hash = createHash("sha256");
-  hash.update(fullPath + "\0");
-  try {
-    const lst = await lstat(fullPath);
-    signal?.throwIfAborted();
-    if (lst.isSymbolicLink()) {
-      hash.update("link:" + await readlink(fullPath) + "\0");
-    }
-    const st = lst.isSymbolicLink() ? await stat(fullPath).catch(() => null) : lst;
-    signal?.throwIfAborted();
-    if (!st) {
-      hash.update("dangling");
-    } else if (st.isFile() && st.size <= SMALL_FILE_BYTES) {
-      const data = await readFile(fullPath);
-      signal?.throwIfAborted();
-      hash.update(createHash("sha256").update(data).digest("hex"));
-    } else {
-      hash.update(`${st.ino}:${st.mode}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`);
-    }
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    hash.update("missing");
+/** Resolve the path forms accepted by Pi's built-in file tools. */
+export function resolveToolPath(cwd: string, input: string): string {
+  let path = input.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ").replace(/^@/, "");
+  if (process.platform === "win32" && !path.includes("\\")) {
+    path = path.replace(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i,
+      (_, drive: string, rest = "") => drive.toUpperCase() + ":/" + rest);
   }
-  return hash.digest("hex");
+  if (path === "~") return homedir();
+  if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) return join(homedir(), path.slice(2));
+  return path.startsWith("file://") ? fileURLToPath(path) : resolve(cwd, path);
+}
+
+/** A missing or unresolved read target cannot vouch for a previous model response. */
+export async function readFileVersion(fullPath: string): Promise<string | undefined> {
+  try {
+    const st = await stat(fullPath, { bigint: true });
+    if (!st.isFile()) return;
+    // On coarse-timestamp filesystems, equal-length writes may share both timestamps.
+    if (st.mtimeNs % 1_000_000n === 0n && st.ctimeNs % 1_000_000n === 0n) {
+      if (st.size > BigInt(SMALL_FILE_BYTES)) return;
+      return await computeFileOrStatToken(fullPath, true);
+    }
+    return [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join(":");
+  } catch { /* The host may have resolved a different path or used a remote tool. */ }
+}
+
+/** Fingerprint a single known target file without spawning any Git subprocesses. */
+export async function targetFileFingerprint(cwd: string, targetPath: string, signal?: AbortSignal): Promise<string | null> {
+  signal?.throwIfAborted();
+  try {
+    const fullPath = resolveToolPath(cwd, targetPath);
+    const token = await computeFileOrStatToken(fullPath, true, signal);
+    signal?.throwIfAborted();
+    return createHash("sha256").update(fullPath + "\0" + token).digest("hex");
+  } catch {
+    signal?.throwIfAborted();
+    return null;
+  }
 }
 
 async function resolveGitTopLevel(cwd: string, signal?: AbortSignal): Promise<string> {
@@ -148,8 +158,8 @@ export async function workspaceFingerprint(cwd: string, signal?: AbortSignal): P
   signal?.throwIfAborted();
   const hash = createHash("sha256");
   try {
-    const { stdout: statusOut } = await execFileAsync("git", ["status", "--porcelain=v2", "--branch", "-uall", "-z"], {
-      cwd, timeout: 2000, maxBuffer: 4 * 1024 * 1024, signal,
+    const { stdout: statusOut } = await execFileAsync("git", ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-uall", "-z"], {
+      cwd, timeout: 2000, maxBuffer: 4 * 1024 * 1024, signal, env: { ...process.env, LC_ALL: "C" },
     });
     signal?.throwIfAborted();
     const entries = parsePorcelainV2Entries(statusOut);
@@ -165,10 +175,12 @@ export async function workspaceFingerprint(cwd: string, signal?: AbortSignal): P
     return hash.digest("hex");
   } catch (err) {
     if (signal?.aborted) throw err;
-    // Not a git repository or git unavailable; fall back to bounded directory walk.
+    const failure = err as NodeJS.ErrnoException & { stderr?: string };
+    if (failure.code !== "ENOENT" && !failure.stderr?.includes("not a git repository")) return null;
   }
   try {
     const files: string[] = [];
+    const directories: string[] = [];
     async function walk(dir: string, depth: number): Promise<boolean> {
       signal?.throwIfAborted();
       if (depth > 10) return false;
@@ -176,15 +188,17 @@ export async function workspaceFingerprint(cwd: string, signal?: AbortSignal): P
       for (const entry of entries) {
         if (entry.isDirectory()) {
           if (IGNORED_DIRS.has(entry.name)) continue;
-          if (!await walk(join(dir, entry.name), depth + 1)) return false;
+          directories.push(relative(cwd, join(dir, entry.name)));
+          if (files.length + directories.length > MAX_TRACKED_PATHS || !await walk(join(dir, entry.name), depth + 1)) return false;
         } else {
           files.push(join(dir, entry.name));
-          if (files.length > MAX_TRACKED_PATHS) return false;
+          if (files.length + directories.length > MAX_TRACKED_PATHS) return false;
         }
       }
       return true;
     }
     if (!await walk(cwd, 0)) return null;
+    hash.update(JSON.stringify(directories.sort()) + "\0");
     files.sort();
     const items = files.map(fullPath => ({ key: relative(cwd, fullPath), fullPath }));
     await hashEntriesConcurrently(items, files.length <= MAX_HASHED_FILES, hash, signal);

@@ -35,7 +35,7 @@ Throughout the entire flow, internal planning drafts, tool-call chatter, and rew
 - **Dual-Path Intelligence**: Conversational questions and read-only codebase analyses are answered directly via `answer_directly` (zero executor calls), while tasks requiring edits, commands, or verification automatically route through `submit_plan` → Executor → `finish_review`.
 - **Evidence &amp; Revision Ledger**: Host tool executions get evidence IDs (`E1..En`) and workspace revisions (`rev`). The revision advances after observed changes, successful writes, or when a dispatched tool's side effects cannot be determined. Acceptance requires successful evidence from the current revision for each work criterion (`C1..Cn`).
 - **Required Command Evidence**: A plan can bind exact `bash` or `powershell` commands to criteria. Each bound command needs a successful host execution on the current revision, cited under that criterion. Exit codes come from host metadata, not stdout or the worker's report. Quoting a UI label such as `Save changes` does not turn it into a command requirement.
-- **Automated Repair Loop**: When verification reveals missing checks or failed assertions, the Reviewer sends only the unmet criteria back to the Executor (configurable `maxRepairRounds`, `0–5`, default `1`).
+- **Automated Repair Loop**: When verification reveals missing checks or failed assertions, the Reviewer sends only the unmet criteria back to the Executor (configurable `maxRepairRounds`, `0–5`, default `3`).
 - **Per-Role Context Budgeting &amp; Prompt-Cache Preservation**: The shared Pi session uses the smaller context window of the two models, while each Planner, Executor, and Reviewer call independently budgets against its own physical model window and output cap. Each stage uses an isolated `sessionId` and keeps an incremental transcript of paired tool-call exchanges. When the window fills or shrinks, it compacts or releases old text and images while preserving evidence summaries and re-check hints and reusing the prompt prefix where it fits.
 - **Crafted Interactive TUI**:
   - **Bilingual English &amp; Chinese UI**: defaults to English (`locale: "en"`), and supports switching to Chinese or OS-locale auto-detection at any time via `/orchestrator config lang en|zh|auto`, `PI_ORCHESTRATOR_LANG`, or `Ctrl+L` inside the role picker.
@@ -44,7 +44,7 @@ Throughout the entire flow, internal planning drafts, tool-call chatter, and rew
   - **Persistent Footer Status**: displays the active role pairing and thinking levels in the Pi status bar.
 - **Resilient Execution**:
   - **Bounded Concurrent Reads**: independent built-in read-only tool batches (`read`, `grep`, `find`, `ls`) execute concurrently (up to 4) and commit evidence in deterministic call order.
-  - Automatic exponential backoff retries (up to 2 attempts) for transient `429` / `5xx` / network errors.
+  - Transient model errors allow two retries by default. The orchestrator honors Pi’s `retry.provider.maxRetries`, `retry.enabled: false`, and server-provided `Retry-After` within `retry.provider.maxRetryDelayMs`. The workflow shows the wait before each retry.
   - Multi-step dynamic window shrinking on confirmed context-overflow errors.
   - **Graceful Steering**: a dispatched side-effecting operation that is interrupted is recorded once as **outcome unknown**. If the tool passed a path or URL as its target, the next plan gets the exact value, not the shortened display label. The operation is not replayed automatically.
   - **No-Progress Guards**: identical reads count as repeats if any complete matching copy is still in the outgoing context. Identical tool failures across consecutive batches without new evidence or observed workspace changes first prompt a change of approach; continued identical failures close the stage with a report or blocker. These guards add no total call or time limit.
@@ -76,7 +76,7 @@ Run `/orchestrator` (or pick `orchestrator` in `/model` for the first time) to c
 
 ### Live Workflow &amp; Expanded Audit View
 
-During a run, Pi displays live progress (`Orchestrator is planning` / `Executor is working` / `Orchestrator is reviewing` + active tool or live model-phase status such as `waiting for response` → `generating` with elapsed time on long waits). Press your tool-expand shortcut (`Ctrl+O` by default) to inspect the full timeline, nested tool trace, acceptance matrix, and per-role token, cost, and input cache hit rate breakdown:
+The collapsed workflow shows up to three recent stages, the active tool or model phase, and elapsed time during long waits. Press `Ctrl+O` (the default tool-expand shortcut) for the full timeline, tool durations, acceptance criteria and per-role usage.
 
 <div align="center">
 <img src="docs/assets/tui-workflow.svg" alt="Pi Orchestrator Workflow View" width="92%" />
@@ -169,7 +169,7 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
     "id": "deepseek-flash",
     "thinkingLevel": "low"
   },
-  "maxRepairRounds": 1,
+  "maxRepairRounds": 3,
   "deadlineSeconds": 0,
   "locale": "en"
 }
@@ -178,7 +178,7 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
 | Field | Range / Type | Default | Description |
 | --- | --- | --- | --- |
 | `planner` / `executor` | `{ provider, id, thinkingLevel }` | — | Physical model references and reasoning levels (reuses Pi credentials) |
-| `maxRepairRounds` | Integer `0–5` | `1` | Maximum rework rounds after `verdict: "revise"` |
+| `maxRepairRounds` | Integer `0–5` | `3` | Maximum rework rounds after `verdict: "revise"` |
 | `deadlineSeconds` | Integer `0` or `1–3600` | `0` | Total task timeout in seconds. `0` means no time limit, so long exploratory tasks keep running until they finish, are cancelled, or are steered |
 | `locale` | `"en" \| "zh" \| "auto"` | `"en"` | UI display language (`"auto"` detects OS locale; `PI_ORCHESTRATOR_LANG=zh\|en` overrides for a single process) |
 
@@ -257,7 +257,8 @@ sequenceDiagram
 | [`src/extension.ts`](src/extension.ts) | Registers virtual model `orchestrator`, local provider, CLI flags, steering/shutdown hooks, status bar, and `orchestrate_run` tool |
 | [`src/commands.ts`](src/commands.ts) | `/orchestrator` slash-command parsing, subcommand routing (`status`, `swap`, `config`), autocomplete, and role selection |
 | [`src/provider.ts`](src/provider.ts) | Deterministic local stream adapter, conversation `Snapshot` extraction (including interrupted `steered` context), and `runId` / `toolCallId` pairing |
-| [`src/run.ts`](src/run.ts) | Multi-stage orchestration (`plan` / `execute` / `review` / `repair`), live model-phase streaming, completion-tool validation, steering/timeout handling, per-stage `sessionId` cleanup, and call/cache telemetry |
+| [`src/run.ts`](src/run.ts) | Multi-stage orchestration, completion-tool validation, steering and timeouts |
+| [`src/model-call.ts`](src/model-call.ts) | Model requests, stream phase updates, retry waits and per-attempt usage and timing |
 | [`src/workflow-state.ts`](src/workflow-state.ts) | Pure workflow state types, `Usage` &amp; input cache-hit aggregation (`summarizeInputCacheHit` / `summarizeTotalsCacheHit`), `SteerAbortError`, and deterministic stage-chip state resolution |
 | [`src/criteria.ts`](src/criteria.ts) | Lightweight criterion matching (`findCriterionCheck`), keyword extraction, and pass/evidence display resolution |
 | [`src/evidence.ts`](src/evidence.ts) | `EvidenceLedger`, bounded concurrent read batches, large repeated-read folding, `ReadLoopTracker`, workspace-mutation revision tracking, and `checkReview` |

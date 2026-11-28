@@ -65,8 +65,8 @@ export async function readStoredLocale(): Promise<LocaleSetting> {
   return defaults.locale;
 }
 
-/** Load and validate the orchestrator profile without side effects on runtime locale. */
-export async function loadProfile(ctx: ExtensionContext, overrides: Partial<Record<Role, string>> = {}): Promise<Profile> {
+/** Read stored settings even when one or both model roles have yet to be selected. */
+export async function loadStoredSettings(): Promise<StoredSettings & Partial<Roles>> {
   let data: Partial<Profile> = {};
   try {
     const raw = await readStoredProfile(location());
@@ -75,6 +75,12 @@ export async function loadProfile(ctx: ExtensionContext, overrides: Partial<Reco
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(t().profile.readFailed((e as Error).message));
   }
+  return { ...defaults, ...data };
+}
+
+/** Load and validate the orchestrator profile without side effects on runtime locale. */
+export async function loadProfile(ctx: ExtensionContext, overrides: Partial<Record<Role, string>> = {}): Promise<Profile> {
+  const data = await loadStoredSettings();
   const lang = resolveLanguage(isLocaleSetting(data.locale) ? data.locale : defaults.locale);
   function resolve(role: Role) {
     const saved = data[role];
@@ -82,7 +88,7 @@ export async function loadProfile(ctx: ExtensionContext, overrides: Partial<Reco
     if (!name) throw new Error(t(lang).profile.missingProfile);
     return choice(ctx, name, role, overrides[role] ? undefined : saved?.thinkingLevel, lang);
   }
-  const profile: Profile = { ...defaults, ...data, planner: resolve("planner"), executor: resolve("executor") };
+  const profile: Profile = { ...data, planner: resolve("planner"), executor: resolve("executor") };
   validateSettings(profile, lang);
   return profile;
 }

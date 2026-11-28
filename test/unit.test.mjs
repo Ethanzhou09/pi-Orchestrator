@@ -29,7 +29,7 @@ import {
   resolveStoppedStage, summarizeCallDiagnostics, summarizeDiagnostics,
   summarizeInputCacheHit, summarizeTotalsCacheHit,
 } from "../src/workflow-state.ts";
-import { parsePorcelainV2Paths, targetFileFingerprint, workspaceFingerprint } from "../src/workspace.ts";
+import { parsePorcelainV2Paths, readFileVersion, targetFileFingerprint, workspaceFingerprint } from "../src/workspace.ts";
 import { workflowView } from "../src/workflow.ts";
 
 function totals() {
@@ -1214,18 +1214,17 @@ test("PlannerThread matches continuity signatures and auto-invalidates on sessio
     content: [{ type: "toolCall", id: "c2", name: "answer_directly", arguments: { answer: "  Answer 1  ", evidence: ["E1"] } }],
     stopReason: "toolUse", usage: emptyUsage(), timestamp: 4,
   };
-  const fpA = await targetFileFingerprint(cwd, "a.txt");
+  const fpA = await readFileVersion(join(cwd, "a.txt"));
   thread.commitTurn({
     signature: baseSig,
     publicHistory: [u1],
     finalText: "  Answer 1  ",
     contextState: prep1.contextState,
-    planNextEvidenceId: 2,
+    nextEvidenceId: 2,
     response: doneAssistant,
     completionCall: doneAssistant.content[0],
     completionResult: JSON.stringify({ status: "delivered" }),
-    planReads: [{ tool: "read", targetPath: "a.txt", evidenceId: "E1", fingerprint: fpA, intact: true }],
-    workspaceMutated: false,
+    planReads: [{ targetPath: "a.txt", evidenceId: "E1", version: fpA }],
     cwd,
   });
   assert.equal(thread.isActive, true);
@@ -1256,8 +1255,8 @@ test("PlannerThread matches continuity signatures and auto-invalidates on sessio
     appendStageExchange(p1.contextState, [assistantTurn1, readEnv("E1", "AAA")]);
     t2.commitTurn({
       signature: baseSig, publicHistory: [u1], finalText: "Answer 1", contextState: p1.contextState,
-      planNextEvidenceId: 2, response: doneAssistant, completionCall: doneAssistant.content[0],
-      completionResult: "{}", planReads: [], workspaceMutated: false, cwd,
+      nextEvidenceId: 2, response: doneAssistant, completionCall: doneAssistant.content[0],
+      completionResult: "{}", planReads: [], cwd,
     });
     const res = await t2.prepareTurn({ signature: variant.sig, publicHistory: variant.hist, cwd });
     assert.equal(res.continued, false, `expected invalidation on ${variant.name}`);
@@ -1308,8 +1307,7 @@ test("PlannerThread detects equal-length file mutations, evicts stale IDs, and c
     };
     appendStageExchange(p1.contextState, [assistant, tr]);
     exchanges.push(id);
-    const fp = toolName === "read" && path ? await targetFileFingerprint(cwd, path) : undefined;
-    reads.push({ tool: toolName, targetPath: path, evidenceId: id, fingerprint: fp, intact: true });
+    if (toolName === "read") reads.push({ targetPath: path, evidenceId: id, version: await readFileVersion(join(cwd, path)) });
     return id;
   };
 
@@ -1326,8 +1324,8 @@ test("PlannerThread detects equal-length file mutations, evicts stale IDs, and c
   const doneResp = { role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [doneCall], stopReason: "toolUse", usage: emptyUsage(), timestamp: 4 };
   thread.commitTurn({
     signature: sig, publicHistory: [u1], finalText: "OK1", contextState: p1.contextState,
-    planNextEvidenceId: evNum, response: doneResp, completionCall: doneCall, completionResult: "{}",
-    planReads: reads, workspaceMutated: false, cwd,
+    nextEvidenceId: evNum, response: doneResp, completionCall: doneCall, completionResult: "{}",
+    planReads: reads, cwd,
   });
 
   // f-0.txt was evicted by LRU (64 cap) even before a.txt changed!
@@ -1367,7 +1365,7 @@ test("EvidenceLedger(startId) and StageContextState preserve multi-turn prefix a
 
   const a1Done = { role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [{ type: "text", text: "Turn 1 answer" }], stopReason: "stop", usage: emptyUsage(), timestamp: 4 };
   const u2 = { role: "user", content: "Turn 2 unique user message", timestamp: 5 };
-  appendStageUserTurn(state, [u2]);
+  appendStageUserTurn(state, u2, "Freshness notice: verify note.txt");
 
   const r2 = prepareRoleRequest(model, "SYS", [], [u1, a1Done, u2], "H", [], state, 1200);
   // Anchor remains u1 and Turn 1 prefix is byte-for-byte identical
@@ -1381,6 +1379,75 @@ test("EvidenceLedger(startId) and StageContextState preserve multi-turn prefix a
   const r3 = prepareRoleRequest(model, "SYS", [], [u1, a1Done, u2], "H", [], state, 1200);
   const serialized = r3.context.messages.filter(m => m.role === "user").map(m => m.content);
   assert.equal(serialized.filter(c => c === "Turn 2 unique user message").length, 1, "current turn user message must appear exactly once after rollover");
+  assert.match(JSON.stringify(r3.context.messages), /Freshness notice: verify note.txt/);
   assert.equal(r3.intactEvidenceIds.has("E1"), false);
   assert.equal(r3.intactEvidenceIds.has("E2"), true);
+});
+
+test("submit_plan enforces the advertised 24-item limit on both lists", async () => {
+  const { validateToolArguments } = await import("@earendil-works/pi-ai");
+  const { planTool } = await import("../src/contracts.ts");
+  for (const field of ["steps", "criteria"]) {
+    const args = { kind: "work", steps: ["Do work"], criteria: ["Verified"], [field]: Array(24).fill("Item") };
+    const call = { type: "toolCall", id: "plan", name: planTool.name, arguments: args };
+    assert.doesNotThrow(() => validateToolArguments(planTool, call));
+    args[field].push("Extra");
+    assert.throws(() => validateToolArguments(planTool, call), /24/);
+  }
+});
+
+test("collapsed workflow fits narrow terminals and keeps the current slow tool visible", async () => {
+  const { visibleWidth } = await import("@earendil-works/pi-tui");
+  const { workingMessage } = await import("../src/workflow.ts");
+  const steps = Array.from({ length: 24 }, (_, i) => "检查步骤 " + (i + 1) + " 以及调用方");
+  const activity = {
+    status: "running", stage: "execute", operations: [], repairRound: 3, totals: totals(),
+    timeline: Array.from({ length: 8 }, () => ({ stage: "execute", title: "指派任务", model: "fixture/e", messages: steps })),
+    startedAt: 0, operation: "bash npm test", operationStartedAt: Date.now() - 5600,
+  };
+  const theme = { fg: (_color, s) => s, bold: s => s };
+  const ctx = { isError: false, keyHint: () => "Ctrl+O" };
+  for (const width of [12, 40, 80]) {
+    const lines = workflowView(activity, { expanded: false }, theme, ctx).render(width);
+    assert.ok(lines.every(l => visibleWidth(l) <= width), lines.join("\n"));
+    assert.ok(lines.length < 35);
+    assert.match(lines.join("\n"), /5\.\ds/);
+  }
+  const expanded = workflowView(activity, { expanded: true }, theme, ctx).render(80).join("\n");
+  assert.match(expanded, /检查步骤 24/);
+  assert.match(workingMessage(activity, t("zh")), /执行者正在工作 · bash npm test · 5\.\ds/);
+  const error = workflowView({}, { expanded: true }, theme, { ...ctx, isError: true }, "Missing executor model").render(80);
+  assert.deepEqual(error, ["Missing executor model"]);
+});
+
+test("provider backoff respects Retry-After, retry settings and permanent quota errors", async () => {
+  const { retryDelayFromHeaders } = await import("../src/retry.ts");
+  assert.equal(retryDelayFromHeaders({ "Retry-After": "3" }), 3000);
+  assert.equal(retryDelayFromHeaders({ "Retry-After": "3", "retry-after-ms": "25" }), 25);
+  assert.equal(retryDelayFromHeaders({ "Retry-After": "not a date" }), undefined);
+  assert.equal(parseHostStreamSettings({ retry: { provider: { maxRetries: 0 } } }).maxRetries, 0);
+  assert.equal(parseHostStreamSettings({ retry: { enabled: false, provider: { maxRetries: 4 } } }).maxRetries, 0);
+  assert.equal(isTransientStreamError("429 insufficient_quota"), false);
+  assert.equal(isTransientStreamError("Rate limit of 400 requests per minute", 429), true);
+});
+
+test("workspace checks see empty directories, permission changes and retargeted symlinks", async t => {
+  const { chmod, symlink, unlink } = await import("node:fs/promises");
+  const dir = mkdtempSync(join(tmpdir(), "pi-orch-workspace-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const before = await workspaceFingerprint(dir);
+  mkdirSync(join(dir, "created"));
+  assert.notEqual(await workspaceFingerprint(dir), before);
+  if (process.platform === "win32") return;
+  const file = join(dir, "file");
+  writeFileSync(file, "same bytes", { mode: 0o600 });
+  const oldMode = await workspaceFingerprint(dir);
+  await chmod(file, 0o700);
+  assert.notEqual(await workspaceFingerprint(dir), oldMode);
+  const link = join(dir, "link");
+  await symlink("missing-A", link);
+  const oldLink = await workspaceFingerprint(dir);
+  await unlink(link);
+  await symlink("missing-B", link);
+  assert.notEqual(await workspaceFingerprint(dir), oldLink);
 });

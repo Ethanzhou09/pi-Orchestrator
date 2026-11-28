@@ -35,7 +35,7 @@
 - **双路径智能路由**：纯问答与只读代码分析通过 `answer_directly` 当场完成（执行者 0 次调用）；涉及文件修改、命令执行或独立验证的任务自动进入 `submit_plan` → 执行者 → `finish_review` 闭环。
 - **证据链与修订版本校验**：宿主工具调用记录证据 ID（`E1..En`）与工作区修订版本（`rev`）。检测到变更、明确写入成功，或已下发操作的副作用无法判定时，推进修订版本。每个工作验收条件（`C1..Cn`）必须引用当前修订的成功证据。
 - **必跑命令验收**：计划可将精确的 `bash` 或 `powershell` 命令绑定到验收条件。每条绑定都必须在当前修订上成功执行，并在对应条件下引用宿主记录。退出状态来自宿主元数据，不靠 stdout 或执行者报告判断；`Save changes` 一类带反引号的界面标签不会被当成必跑命令。
-- **自动返工闭环**：验收发现缺口时，只把未通过的条件退回执行者返工（支持通过 `maxRepairRounds` 配置 `0–5` 次，默认 `1` 次）。
+- **自动返工闭环**：验收发现缺口时，只把未通过的条件退回执行者返工（支持通过 `maxRepairRounds` 配置 `0–5` 次，默认 `3` 次）。
 - **分角色上下文预算与提示词缓存保留**：共享会话采用两个模型中较小的上下文窗口；每次规划、执行和验收调用则按各自实体模型的 `contextWindow` 与 `maxTokens` 独立计算预算。各阶段使用隔离的 `sessionId`，增量维护完整配对的工具调用和结果。窗口满了或缩小时，压缩或释放旧的文本和图片，保留证据摘要和重查线索，并在空间允许时复用提示词前缀。
 - **精细打磨的终端 TUI 体验**：
   - **中英文双语界面**：默认使用英文（`locale: "en"`），支持随时通过 `/orchestrator config lang en|zh|auto`、环境变量 `PI_ORCHESTRATOR_LANG` 或在双列选择器内按 `Ctrl+L` 实时切换中英文与系统自动检测。
@@ -44,7 +44,7 @@
   - **持久化底栏状态**：启用组合后，在 Pi 状态栏持续展示当前规划与执行模型及思考级别。
 - **高可靠容错机制**：
   - **有界并发只读执行**：同一批互不依赖的内置只读工具调用（`read` / `grep` / `find` / `ls`）自动按上限 4 并发执行，并按原调用顺序提交证据。
-  - 针对 `429` / `5xx` / 网络抖动等临时错误自动进行指数退避重试（最多 2 次，支持被取消信号中断）。
+  - 模型遇到临时错误时，默认最多重试 2 次。次数遵循 Pi 的 `retry.provider.maxRetries`，也可用 `retry.enabled: false` 关闭重试。服务端指定的 `Retry-After` 超过 `retry.provider.maxRetryDelayMs` 时会结束本次请求，等待重试期间显示倒计时。
   - 遇到厂商上下文溢出错误时最多分两级自动缩容重打包。
   - **中断后核对**：已下发的潜在写操作被 `steer` 中断时，只记一条「结果未知」记录。工具有明确路径或 URL 时，下一轮规划收到完整目标，而不是截短的界面标签；不会自动重放操作。
   - **无进展保护**：只要发给模型的上下文中还有任意一份完整副本，相同重读就计为无进展。多个批次在没有新证据或可确认的工作区变化时返回相同工具错误，会先提示更换方法，持续重复则要求提交或报告阻塞。不增加总调用上限或任务时限。
@@ -76,7 +76,7 @@
 
 ### 实时工作流与展开审计视图
 
-任务执行期间，Pi 会实时显示当前阶段、模型响应状态（`等待响应` → `正在生成` 及长等待耗时）、上下文预算与正在运行的工具；按下展开快捷键（默认 `Ctrl+O`）即可查看完整节点、嵌套工具耗时、逐项验收矩阵和分角色 Token、费用与输入缓存命中率统计：
+折叠视图显示最近三个阶段、当前工具或模型状态，以及长时间等待的耗时。按 `Ctrl+O`（默认展开快捷键）可查看完整时间线、工具耗时、逐项验收结果和分角色用量。
 
 <div align="center">
 <img src="docs/assets/tui-workflow.svg" alt="Pi Orchestrator 工作流视图" width="92%" />
@@ -169,7 +169,7 @@ pi --model orchestrator \
     "id": "deepseek-flash",
     "thinkingLevel": "low"
   },
-  "maxRepairRounds": 1,
+  "maxRepairRounds": 3,
   "deadlineSeconds": 0,
   "locale": "en"
 }
@@ -178,7 +178,7 @@ pi --model orchestrator \
 | 字段 | 取值范围 / 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `planner` / `executor` | `{ provider, id, thinkingLevel }` | — | 实体模型引用与推理级别（复用 Pi 已有凭证） |
-| `maxRepairRounds` | 整数 `0–5` | `1` | 验收返回 `revise` 后的最大返工轮次 |
+| `maxRepairRounds` | 整数 `0–5` | `3` | 验收返回 `revise` 后的最大返工轮次 |
 | `deadlineSeconds` | 整数 `0` 或 `1–3600` | `0` | 单次编排任务的超时时间（秒）。`0` 表示不限时，探索性长任务会一直运行到完成、手动取消或转向 |
 | `locale` | `"en" \| "zh" \| "auto"` | `"en"` | 界面显示语言（`"auto"` 跟随系统环境；也可用 `PI_ORCHESTRATOR_LANG=zh\|en` 单次覆盖） |
 
@@ -257,7 +257,8 @@ sequenceDiagram
 | [`src/extension.ts`](src/extension.ts) | 注册虚拟模型 `orchestrator`、本地适配器、CLI 标志、转向/关闭钩子、状态栏及 `orchestrate_run` 工具 |
 | [`src/commands.ts`](src/commands.ts) | `/orchestrator` 斜杠命令解析、子命令路由（`status`、`swap`、`config`）、自动补全及角色选择流程 |
 | [`src/provider.ts`](src/provider.ts) | 确定性本地流适配器、会话快照提取（含 `steered` 中断上下文注入）与 `runId` / `toolCallId` 严格配对 |
-| [`src/run.ts`](src/run.ts) | 三阶段编排主线（`plan` / `execute` / `review` / `repair`）、模型响应阶段实时更新、完成工具校验、转向与超时处理、阶段 `sessionId` 资源清理及用量/缓存统计 |
+| [`src/run.ts`](src/run.ts) | 规划、执行、验收与返工流程，完成条件校验、转向与超时处理 |
+| [`src/model-call.ts`](src/model-call.ts) | 模型请求、流式响应状态、重试等待与每次调用的用量和耗时 |
 | [`src/workflow-state.ts`](src/workflow-state.ts) | 纯净工作流状态类型、`Usage` 与输入缓存命中率汇总（`summarizeInputCacheHit` / `summarizeTotalsCacheHit`）、`SteerAbortError` 与确定性阶段进度条状态解析 |
 | [`src/criteria.ts`](src/criteria.ts) | 轻量级验收条件匹配（`findCriterionCheck`）、关键词提取与“通过态/证据引用”分离解析 |
 | [`src/evidence.ts`](src/evidence.ts) | `EvidenceLedger`、有界并发只读批处理、大段重复读取折叠、`ReadLoopTracker`、工作区变更修订递增与 `checkReview` |

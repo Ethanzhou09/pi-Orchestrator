@@ -5,10 +5,15 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 ## [Unreleased]
 
 ### Changed
+- Increase the default `maxRepairRounds` from 1 to 3. Saved profiles with an explicit value keep that limit.
 - **Task deadline defaults to unlimited (`src/settings.ts`, `src/deadline.ts`, `src/extension.ts`)**: `deadlineSeconds: 0` (the new default) skips the task timer so long exploratory runs are not cut off; positive values `1–3600` still abort with `Task timed out`. `/orchestrator config timeout 0` disables the limit, status/config labels report "unlimited" instead of `0s`, and manual cancel plus steering still interrupt the run. Existing positive settings continue to apply until changed.
 - **Blank interactive input keeps the stored setting (`src/commands.ts`, `src/settings.ts`)**: the interactive `/orchestrator config` prompt now parses numeric answers with `parseInteractiveNumber`, so an empty or whitespace-only timeout answer keeps the current deadline instead of coercing `""` to `0` and silently disabling the limit; only an explicit `0` does. Non-integer input still raises the validation error.
 
 ### Fixed
+- Verify reusable planner file reads against their pre-dispatch revision, refresh search and listing evidence across turns, and keep evidence IDs distinct after delegated work.
+- Honor configured model retry counts and server retry delays. Keep failed attempts in call metrics and deliver completed replies even if the profile changes during review.
+- Show tool elapsed time and retry waits in the selected language. Keep the active stage visible on narrow terminals and preserve the full timeline in the expanded view.
+- Enforce the 24-item limit for plan steps and criteria, show saved settings before model selection, and detect changes to file permissions and symlinks, and detect empty-directory changes in non-Git workspaces.
 - Stop consecutive identical tool failures without adding a total time or tool-call limit. Read-loop checks use any intact copy of the matching result, even when the window has room for only one short copy.
 - Record dispatched side-effecting tools once, with an unknown outcome on interruption; give the next steering turn exact paths and URLs separately from shortened display labels.
 - Keep an incremental stage transcript and release compacted or evicted payloads, including old images, without dropping the latest call/result exchange.

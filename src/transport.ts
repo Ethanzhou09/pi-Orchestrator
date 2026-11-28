@@ -17,6 +17,7 @@ export type HostStreamOptions = {
   timeoutMs: number;
   websocketConnectTimeoutMs?: number;
   maxRetryDelayMs: number;
+  maxRetries?: number;
   identity: ClientIdentity;
 };
 
@@ -56,6 +57,10 @@ export function parseHostStreamSettings(raw: unknown): HostStreamOptions {
   const timeoutMs = rawTimeout === 0 ? DISABLED_TIMEOUT_MS : rawTimeout;
   const websocketConnectTimeoutMs = parseTimeoutSettingMs(obj.websocketConnectTimeoutMs);
   const maxRetryDelayMs = parseTimeoutSettingMs(providerRetry?.maxRetryDelayMs) ?? DEFAULT_MAX_RETRY_DELAY_MS;
+  const configuredRetries = providerRetry?.maxRetries;
+  const maxRetries = retry?.enabled === false ? 0
+    : typeof configuredRetries === "number" && Number.isSafeInteger(configuredRetries) && configuredRetries >= 0
+      ? configuredRetries : undefined;
   const identity: ClientIdentity = {
     userAgent: "detailed",
     version: VERSION,
@@ -66,6 +71,7 @@ export function parseHostStreamSettings(raw: unknown): HostStreamOptions {
     timeoutMs,
     ...(websocketConnectTimeoutMs !== undefined ? { websocketConnectTimeoutMs } : {}),
     maxRetryDelayMs,
+    ...(maxRetries !== undefined ? { maxRetries } : {}),
     identity,
   };
 }
@@ -88,10 +94,12 @@ export async function loadHostStreamOptions(options?: {
   projectTrusted?: boolean;
 }): Promise<HostStreamOptions> {
   const agentDir = options?.agentDir ?? getAgentDir();
-  const globalSettings = await readJsonObject(join(agentDir, "settings.json"));
+  const [globalSettings, projectSettings] = await Promise.all([
+    readJsonObject(join(agentDir, "settings.json")),
+    options?.projectTrusted && options.cwd ? readJsonObject(join(options.cwd, CONFIG_DIR_NAME, "settings.json")) : undefined,
+  ]);
   let merged = globalSettings;
-  if (options?.projectTrusted === true && options.cwd) {
-    const projectSettings = await readJsonObject(join(options.cwd, CONFIG_DIR_NAME, "settings.json"));
+  if (projectSettings) {
     const globalRetry = isPlainObject(globalSettings.retry) ? globalSettings.retry : undefined;
     const projectRetry = isPlainObject(projectSettings.retry) ? projectSettings.retry : undefined;
     const globalProvider = globalRetry && isPlainObject(globalRetry.provider) ? globalRetry.provider : undefined;

@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { resolve } from "node:path";
+import { mapConcurrent } from "./concurrency.ts";
 import type { AssistantMessage, Message, Tool, ToolCall } from "@earendil-works/pi-ai";
 import {
   appendStageExchange, appendStageUserTurn, collectStateEvidenceIds, collectStateIntactEvidenceIds,
   createStageContextState, type StageContextState,
 } from "./context.ts";
-import { targetFileFingerprint } from "./workspace.ts";
+import { readFileVersion, resolveToolPath } from "./workspace.ts";
 
 export const MAX_TRACKED_FILES = 64;
 export const FRESHNESS_CONCURRENCY = 16;
@@ -25,12 +25,26 @@ export type PlannerThreadSignature = PlannerThreadSignatureBase & {
 };
 
 export type PlanReadRecord = {
-  tool: string;
-  targetPath?: string;
+  targetPath: string;
   evidenceId: string;
-  fingerprint?: string;
-  intact: boolean;
+  version: string;
 };
+
+/** Capture the local file revision before dispatch so concurrent edits cannot bless an older read. */
+export async function capturePlanReadVersions(calls: readonly ToolCall[], cwd: string, signal: AbortSignal) {
+  const paths = new Set<string>();
+  for (const call of calls) {
+    const path = call.arguments.path ?? call.arguments.file_path;
+    if (call.name === "read" && !call.argumentsError && typeof path === "string" && path.trim()) paths.add(path);
+  }
+  const entries = await mapConcurrent([...paths], FRESHNESS_CONCURRENCY, signal, async path => {
+    let version: string | undefined;
+    try { version = await readFileVersion(resolveToolPath(cwd, path)); }
+    catch { /* Leave malformed paths to the host tool's own validation. */ }
+    return [path, version] as const;
+  });
+  return new Map(entries);
+}
 
 export type PreparedPlanTurn = {
   continued: boolean;
@@ -45,19 +59,18 @@ export type CommitPlanTurnParams = {
   publicHistory: readonly Message[];
   finalText: string;
   contextState: StageContextState;
-  planNextEvidenceId: number;
+  nextEvidenceId: number;
   response: AssistantMessage;
   completionCall: ToolCall;
   completionResult: string;
   planReads: readonly PlanReadRecord[];
-  workspaceMutated: boolean;
   cwd: string;
 };
 
 type TrackedFileEntry = {
   fullPath: string;
   displayPath: string;
-  fingerprint: string;
+  version: string;
   evidenceIds: Set<string>;
   allEvidenceIds: Set<string>;
 };
@@ -130,7 +143,6 @@ export class PlannerThread {
   #contextState?: StageContextState;
   #nextEvidenceId = 1;
   readonly #trackedFiles = new Map<string, TrackedFileEntry>();
-  readonly #priorGeneralReadIds = new Set<string>();
 
   get isActive(): boolean {
     return Boolean(this.#signature && this.#contextState);
@@ -141,7 +153,6 @@ export class PlannerThread {
     this.#contextState = undefined;
     this.#nextEvidenceId = 1;
     this.#trackedFiles.clear();
-    this.#priorGeneralReadIds.clear();
   }
 
   syncHostSession(hostSessionId?: string): void {
@@ -169,27 +180,14 @@ export class PlannerThread {
     const items = Array.from(this.#trackedFiles.entries());
     const changedDisplayPaths: string[] = [];
     if (items.length > 0) {
-      const fingerprints = new Array<string>(items.length);
-      let cursor = 0;
-      const workers = Math.min(FRESHNESS_CONCURRENCY, items.length);
-      await Promise.all(Array.from({ length: workers }, async () => {
-        while (true) {
-          params.signal?.throwIfAborted();
-          const idx = cursor++;
-          if (idx >= items.length) return;
-          fingerprints[idx] = await targetFileFingerprint(params.cwd, items[idx][1].fullPath, params.signal);
-        }
-      }));
-      params.signal?.throwIfAborted();
+      const versions = await mapConcurrent(items, FRESHNESS_CONCURRENCY, params.signal, ([, entry]) =>
+        readFileVersion(entry.fullPath));
       for (let i = 0; i < items.length; i++) {
         const [key, entry] = items[i];
-        if (fingerprints[i] !== entry.fingerprint) {
+        if (versions[i] !== entry.version) {
           changedDisplayPaths.push(entry.displayPath);
           this.#trackedFiles.delete(key);
         }
-      }
-      if (changedDisplayPaths.length > 0) {
-        this.#priorGeneralReadIds.clear();
       }
     }
 
@@ -201,11 +199,6 @@ export class PlannerThread {
         else entry.evidenceIds.delete(id);
       }
     }
-    for (const id of this.#priorGeneralReadIds) {
-      if (intact.has(id)) priorValidReadIds.add(id);
-      else this.#priorGeneralReadIds.delete(id);
-    }
-
     let staleNotice: string | undefined;
     if (changedDisplayPaths.length > 0) {
       const uniquePaths = [...new Set(changedDisplayPaths)];
@@ -215,10 +208,7 @@ export class PlannerThread {
     }
 
     const currentUser = params.publicHistory.at(-1)!;
-    appendStageUserTurn(
-      this.#contextState,
-      staleNotice ? [currentUser, { role: "user", content: staleNotice, timestamp: currentUser.timestamp }] : [currentUser],
-    );
+    appendStageUserTurn(this.#contextState, currentUser, staleNotice);
 
     return {
       continued: true,
@@ -245,14 +235,6 @@ export class PlannerThread {
     const intact = collectStateIntactEvidenceIds(params.contextState);
     const present = collectStateEvidenceIds(params.contextState);
 
-    if (params.workspaceMutated) {
-      this.#priorGeneralReadIds.clear();
-    } else {
-      for (const id of this.#priorGeneralReadIds) {
-        if (!intact.has(id)) this.#priorGeneralReadIds.delete(id);
-      }
-    }
-
     for (const [key, entry] of this.#trackedFiles) {
       for (const id of entry.evidenceIds) {
         if (!intact.has(id)) entry.evidenceIds.delete(id);
@@ -267,38 +249,34 @@ export class PlannerThread {
 
     for (const read of params.planReads) {
       const isPresent = present.has(read.evidenceId);
-      const isIntact = read.intact && intact.has(read.evidenceId);
+      const isIntact = intact.has(read.evidenceId);
       if (!isPresent) continue;
-      if (read.tool === "read" && read.targetPath && read.fingerprint) {
-        const fullPath = resolve(params.cwd, read.targetPath);
-        const existing = this.#trackedFiles.get(fullPath);
-        this.#trackedFiles.delete(fullPath);
-        if (existing && existing.fingerprint === read.fingerprint) {
-          existing.displayPath = read.targetPath;
-          existing.allEvidenceIds.add(read.evidenceId);
-          if (isIntact) existing.evidenceIds.add(read.evidenceId);
-          this.#trackedFiles.set(fullPath, existing);
-        } else {
-          this.#trackedFiles.set(fullPath, {
-            fullPath,
-            displayPath: read.targetPath,
-            fingerprint: read.fingerprint,
-            evidenceIds: isIntact ? new Set([read.evidenceId]) : new Set(),
-            allEvidenceIds: new Set([read.evidenceId]),
-          });
-        }
-        while (this.#trackedFiles.size > MAX_TRACKED_FILES) {
-          const oldest = this.#trackedFiles.keys().next().value;
-          if (oldest === undefined) break;
-          this.#trackedFiles.delete(oldest);
-        }
-      } else if (!params.workspaceMutated && isIntact) {
-        this.#priorGeneralReadIds.add(read.evidenceId);
+      const fullPath = resolveToolPath(params.cwd, read.targetPath);
+      const existing = this.#trackedFiles.get(fullPath);
+      this.#trackedFiles.delete(fullPath);
+      if (existing && existing.version === read.version) {
+        existing.displayPath = read.targetPath;
+        existing.allEvidenceIds.add(read.evidenceId);
+        if (isIntact) existing.evidenceIds.add(read.evidenceId);
+        this.#trackedFiles.set(fullPath, existing);
+      } else {
+        this.#trackedFiles.set(fullPath, {
+          fullPath,
+          displayPath: read.targetPath,
+          version: read.version,
+          evidenceIds: isIntact ? new Set([read.evidenceId]) : new Set(),
+          allEvidenceIds: new Set([read.evidenceId]),
+        });
+      }
+      while (this.#trackedFiles.size > MAX_TRACKED_FILES) {
+        const oldest = this.#trackedFiles.keys().next().value;
+        if (oldest === undefined) break;
+        this.#trackedFiles.delete(oldest);
       }
     }
 
     this.#contextState = params.contextState;
-    this.#nextEvidenceId = params.planNextEvidenceId;
+    this.#nextEvidenceId = params.nextEvidenceId;
     this.#signature = {
       ...params.signature,
       expectedPublicHistoryHashes: [

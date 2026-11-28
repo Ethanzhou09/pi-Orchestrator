@@ -81,6 +81,9 @@ const zh = {
   workflow: {
     aborted: "× 编排已中止",
     waiting: "等待编排启动…",
+    working: { plan: "正在规划", execute: "执行者正在工作", review: "正在验收" },
+    earlierStages: (n: number) => `… 已折叠前 ${n} 个阶段`,
+    retryIn: (s: number) => `${s} 秒后重试`,
     stagePlan: "规划",
     stageExecute: "执行",
     stageReview: "验收",
@@ -212,10 +215,6 @@ const zh = {
     missingUserEntry: "缺少当前用户消息。",
     interruptedPrevious: "上一次执行中断。请检查已有改动，再发送新要求以继续。",
     retryWorking: (base: string, attempt: number, max: number) => `${base} · 重试 (${attempt}/${max})`,
-    modelWaiting: "等待响应",
-    modelThinking: "正在思考",
-    modelGenerating: "正在生成",
-    modelReplyReady: "回复已就绪",
   },
   profile: {
     unavailableModel: (role: string, id: string) => `${role} 模型不可用或不在当前模型范围内：${id}。请检查 /login 或 /scoped-models。`,
@@ -269,6 +268,9 @@ const en: typeof zh = {
   workflow: {
     aborted: "× Orchestration aborted",
     waiting: "Waiting for orchestrator…",
+    working: { plan: "Orchestrator is planning", execute: "Executor is working", review: "Orchestrator is reviewing" },
+    earlierStages: (n: number) => `… ${n} earlier stages`,
+    retryIn: (s: number) => `retry in ${s}s`,
     stagePlan: "Plan",
     stageExecute: "Execute",
     stageReview: "Review",
@@ -400,10 +402,6 @@ const en: typeof zh = {
     missingUserEntry: "Missing current user message.",
     interruptedPrevious: "Previous execution was interrupted. Inspect existing workspace changes and send a new message to continue.",
     retryWorking: (base: string, attempt: number, max: number) => `${base} · retry (${attempt}/${max})`,
-    modelWaiting: "waiting",
-    modelThinking: "thinking",
-    modelGenerating: "generating",
-    modelReplyReady: "reply ready",
   },
   profile: {
     unavailableModel: (role: string, id: string) => `${role} model unavailable or out of scope: ${id}. Check /login or /scoped-models.`,

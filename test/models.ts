@@ -40,7 +40,10 @@ export default function(pi: ExtensionAPI) {
       if (stage === "plan") return call("submit_plan", {kind: "work", steps: ["Verify note"], criteria: ["Read note.txt"]});
       if (stage === "execute") return context.messages.at(-1)?.role === "toolResult"
         ? report("Verified the note.") : call("read", {path: "note.txt"});
-      return accept("E1", "Transport fixture OK.");
+      const handoff = context.messages.at(-1)?.content;
+      const evidence = typeof handoff === "string" && handoff.match(/\[(E\d+)\] read note\.txt/);
+      if (!evidence) throw Error("Review did not receive the executor's read receipt");
+      return accept(evidence[1], "Transport fixture OK.");
     };
     planner.setResponses(Array.from({length: 16}, () => respond));
     return;
@@ -55,13 +58,14 @@ export default function(pi: ExtensionAPI) {
       call("read", {path: "note.txt"}),
       context => {
         const last = context.messages.at(-1);
+        if (last?.role !== "toolResult" || last.content[0]?.type !== "text") throw Error("missing read receipt");
         const record = JSON.parse(last.content[0].text);
         if (record.evidenceId !== "E1" || record.output !== "v1") throw Error("unexpected turn 1 read: " + JSON.stringify(record));
         return call("answer_directly", {evidence: ["E1"], answer: "note.txt says v1"});
       },
       context => {
         const hasTurn1Read = context.messages.some(
-          m => m.role === "toolResult" && m.toolName === "read" && JSON.parse(m.content[0].text).evidenceId === "E1",
+          m => m.role === "toolResult" && m.toolName === "read" && m.content[0]?.type === "text" && JSON.parse(m.content[0].text).evidenceId === "E1",
         );
         const hasClosingAnswer = context.messages.some(
           m => m.role === "toolResult" && m.toolName === "answer_directly",
@@ -85,6 +89,7 @@ export default function(pi: ExtensionAPI) {
       },
       context => {
         const last = context.messages.at(-1);
+        if (last?.role !== "toolResult" || last.content[0]?.type !== "text") throw Error("missing read receipt");
         const record = JSON.parse(last.content[0].text);
         if (record.evidenceId !== "E2" || record.output !== "v2") throw Error("unexpected turn 3 read: " + JSON.stringify(record));
         return call("answer_directly", {evidence: ["E2"], answer: "Now v2"});
@@ -179,7 +184,7 @@ export default function(pi: ExtensionAPI) {
     const command = "printf '%s\\n' verified";
     const base = {kind: "work", steps: ["Run the configured check"], criteria: ["Check succeeds"]};
     const binding = (criterion: string) => call("submit_plan", { ...base, requiredCommands: [{ criterion, tool: "bash", command }] });
-    const hasBinding = context => context.messages.some(m => m.role === "user" && typeof m.content === "string" &&
+    const hasBinding = (context: TranscriptContext) => context.messages.some(m => m.role === "user" && typeof m.content === "string" &&
       m.content.includes("C1 bash: " + JSON.stringify(command)));
     planner.setResponses([
       binding("C2"),
@@ -233,6 +238,7 @@ export default function(pi: ExtensionAPI) {
       context => {
         const last = context.messages.at(-1);
         if (last?.role !== "toolResult" || last.isError || last.content[0]?.type !== "text") throw Error("missing read of restored file");
+        if (last?.role !== "toolResult" || last.content[0]?.type !== "text") throw Error("missing read receipt");
         const record = JSON.parse(last.content[0].text);
         if (record.output !== "OK") throw Error("reviewer did not observe restored OK");
         return accept(record.evidenceId);
@@ -390,11 +396,15 @@ export default function(pi: ExtensionAPI) {
       call("finish_review", {verdict: "blocked", checks: [], message: "Required write was denied."}),
     ] : [
       call("read", {path: "sample.txt"}),
-      (context: any) => {
+      async (context: TranscriptContext) => {
         if (getCurrentTools(context.messages).some(t => t.name === "answer_directly")) throw Error("direct answer exposed during review");
         const last = context.messages.at(-1);
+        if (last?.role !== "toolResult" || last.content[0]?.type !== "text") throw Error("missing read receipt");
         const record = JSON.parse(last.content[0].text);
-        if (last.role !== "toolResult" || last.isError || record.output !== "OK") throw Error("reviewer did not observe final file");
+        if (last.isError || record.output !== "OK") throw Error("reviewer did not observe final file");
+        if (scenario === "profile-changed-before-delivery") {
+          await writeFile(join(process.cwd(), "config", "orchestrator.json"), JSON.stringify({ version: 99 }));
+        }
         const msg = scenario === "long-review" ? "Reviewed fixture. " + "Long verified detail. ".repeat(500) : "Reviewed fixture.";
         return accept(record.evidenceId, msg);
       },

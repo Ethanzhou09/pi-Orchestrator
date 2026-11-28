@@ -2,7 +2,7 @@ import { Type, type Static } from "typebox";
 
 const text = Type.String({minLength: 1, maxLength: 8000});
 const summaryText = Type.String({minLength: 1, maxLength: 16000});
-const list = (item: typeof text) => Type.Array(item, {minItems: 1, maxLength: 24});
+const list = (item: typeof text) => Type.Array(item, {minItems: 1, maxItems: 24});
 
 export const answerTool = {
   name: "answer_directly",

@@ -8,7 +8,7 @@
 
 1. 在 Pi 终端运行 `/orchestrator`，左列 **Orchestrator Model** 选择规划与验收模型，右列 **Executor Model** 选择执行模型。左右键切换焦点，上下键选择模型，直接输入关键词可在当前列模糊筛选，Tab 调整当前列可选的思考级别，Ctrl+X 一键互换两列。Enter 保存两列，Esc 在存在筛选词时先清空筛选、否则取消。`/orchestrator swap` 与 `/orchestrator config` 支持直接互换角色和调整返工/超时参数。RPC 客户端继续使用 Pi 的标准选择对话框。
 2. 在 Pi 原生 `/model` 中选择 `orchestrator` 即可进入组合，首次选择时也可以直接完成两个角色的配置。进入组合后，Pi 状态栏持续展示当前启用的角色与思考级别，普通输入自动走编排流程，无需为每个任务加命令。
-3. 输入任务后，工作流视图通过阶段进度条实时显示分析请求、指派步骤、提交验收和实际发生的返工。执行时显示 `Executor is working` 和当前工具。展开工具行可以按节点查看完整交接消息、模型、操作耗时、逐项验收矩阵与分角色用量。`/orchestrator status` 可查看两个模型各自的调用次数、Token 与估算费用。
+3. 输入任务后，工作流视图通过阶段进度条实时显示分析请求、指派步骤、提交验收和实际发生的返工。执行时显示当前工具，长时间运行时显示耗时。展开工具行可以按节点查看完整交接消息、模型、操作耗时、逐项验收矩阵与分角色用量。`/orchestrator status` 可查看两个模型各自的调用次数、Token 与估算费用。
 
 角色选择器在已配置模型范围时使用 `ctx.scopedModels`，否则使用 `ctx.modelRegistry.getAvailable()`。候选限当前可用的实体对话模型，排除虚拟模型和扩展自己的本地适配器。保存时检查模型存在、凭证配置和推理档位，首次实际请求再处理登录过期或服务端不支持工具等错误。界面明确展示将接收任务上下文的两个供应商。[Pi 模型选择与注册表](https://docs.pi.dev/latest/extensions#ctxmodelregistry--ctxmodel--ctxthinkinglevel--ctxscopedmodels)
 
@@ -19,7 +19,7 @@
   "version": 1,
   "planner":  { "provider": "<规划供应商>", "id": "<强模型>", "thinkingLevel": "high" },
   "executor": { "provider": "<执行供应商>", "id": "<快模型>", "thinkingLevel": "low" },
-  "maxRepairRounds": 1,
+  "maxRepairRounds": 3,
   "deadlineSeconds": 0
 }
 ```
@@ -112,7 +112,7 @@ sequenceDiagram
 - **工作区与证据。** 各阶段使用主会话的工作目录。对任意非只读工具（含 `write`、`edit`、`bash` 及其他自定义/MCP 工作工具）在执行前后采集工作区指纹（Git 仓结合 `HEAD`、`git status` 与受影响文件摘要，非 Git 仓通过受限目录遍历与文件内容摘要）；检测到变更、写入成功或副作用无法判定时递增 `revision`，使先前证据失效；修改后必须存在新的非变更检查才允许通过验收。
 - **工具权限。** 角色工具集取 `ctx.tools` 与角色允许列表的交集，实际执行前再检查。规划和验收默认使用可用的 `read/grep/find/ls`，执行者可用宿主已开放的编辑和命令工具；读补丁或跑测试需要命令时，走宿主授权路径。可组合调用其他工具的入口也受同一角色限制。嵌套调用沿用 Pi 的校验、`tool_call` 拦截和 `tool_result` 处理，拒绝或 `outcome.isError` 记为证据。[Pi 工具可见性与嵌套调用](https://docs.pi.dev/latest/extensions#calling-other-tools)
 - **模型用量。** 每次实体模型响应记下角色、供应商、模型、输入/输出、缓存读写、耗时及可用的估算费用。将各次 `Usage` 汇总一次，挂在外层编排工具结果的 `usage` 上；本地适配器自身记零。分角色明细由扩展展示。缺计价信息时显示「费用未知」，仍统计可用的 token 数。[Pi 自定义工具用量](https://docs.pi.dev/latest/extensions#custom-tools)
-- **阶段结束条件。** 各阶段按需调用模型，直到模型提交答复、计划、报告或验收结论。连续两批只重复读取仍有任意一份完整副本可见的结果时，要求提交；所有副本均已裁剪的内容可重读。连续两批出现相同错误且无新证据或可确认的工作区变化时提示换方法，第三批仍重复则要求提交或报告阻塞。默认允许 1 次返工；任务超时默认关闭（`deadlineSeconds: 0` 表示不限时），也可设为 1–3600 秒。
+- **阶段结束条件。** 各阶段按需调用模型，直到模型提交答复、计划、报告或验收结论。连续两批只重复读取仍有任意一份完整副本可见的结果时，要求提交；所有副本均已裁剪的内容可重读。连续两批出现相同错误且无新证据或可确认的工作区变化时提示换方法，第三批仍重复则要求提交或报告阻塞。默认允许 3 次返工；任务超时默认关闭（`deadlineSeconds: 0` 表示不限时），也可设为 1–3600 秒。
 
 ## 5. 中断、重试与会话恢复
 
@@ -135,7 +135,7 @@ sequenceDiagram
 | `src/extension.ts`、`src/commands.ts`、`src/profile.ts` | 注册模型、CLI 标志与工具；`/orchestrator` 命令解析、补全与交互选择；纯读写配置校验与原子持久化；处理会话切换、模型切换、转向与状态栏。 |
 | `src/picker.ts`、`src/workflow.ts`、`src/workflow-state.ts`、`src/criteria.ts`、`src/format.ts` | 双列模糊搜索选择器（含思考级别与互换）；纯净阶段状态推导、轻量验收匹配与响应式阶段进度条、嵌套操作日志、验收矩阵与用量/费用渲染。 |
 | `src/provider.ts` | 本地确定性的流适配，提取会话快照（含转向中断上下文），校验任务与工具结果配对，发布唯一最终正文。 |
-| `src/run.ts`、`src/evidence.ts`、`src/retry.ts`、`src/workspace.ts`、`src/contracts.ts` | 阶段转换与编排主线、角色提示、工具权限过滤、证据与修订账本、工作区指纹、只读循环保护、临时错误重试、返工与用量统计。 |
+| `src/run.ts`、`src/model-call.ts`、`src/evidence.ts`、`src/retry.ts`、`src/workspace.ts`、`src/contracts.ts` | 阶段转换与编排主线、角色提示、工具权限过滤、证据与修订账本、工作区指纹、只读循环保护、临时错误重试、返工与用量统计。 |
 | `src/context.ts` | 分角色 Token 估算、溢出缩容重打包、早期工具输出压缩与历史证据索引保留。 |
 
 第一条可用链路是「选两个模型 → 完成一个真实修改 → 强模型依据证据验收 → 原会话交付」。验收场景与成本对照方法见[验证记录与交付计划](verification.md)。

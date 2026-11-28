@@ -40,7 +40,7 @@ after 200
 submit "Update sample.txt to OK and verify it."
 see {Orchestrator.*指派任务}
 see {Check its contents}
-see {Executor is working}
+see {执行者正在工作}
 send -- "\017"
 see {E1 write sample.txt}
 see {提交验收}
