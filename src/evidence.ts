@@ -170,11 +170,15 @@ export function validateDirectAnswerEvidence(
   evidence: readonly Evidence[],
   refs: readonly string[],
   isReadAllowed: (name: string) => boolean,
+  priorValidReadIds?: ReadonlySet<string>,
 ): void {
   const readEvidence = evidence.filter(e => isReadAllowed(e.tool));
   const hasSuccessfulRead = readEvidence.some(e => !e.error);
+  const isValidRef = (ref: string) =>
+    readEvidence.some(e => e.id === ref && (!hasSuccessfulRead || !e.error)) ||
+    Boolean(priorValidReadIds?.has(ref));
   if (
-    refs.some(ref => !readEvidence.some(e => e.id === ref && (!hasSuccessfulRead || !e.error))) ||
+    refs.some(ref => !isValidRef(ref)) ||
     (hasSuccessfulRead && !refs.length)
   ) {
     throw new Error("Cite successful read-only evidence IDs for your analysis, or delegate with submit_plan for further work.");
@@ -288,12 +292,21 @@ function successfulCommand(call: ToolCall, command: unknown, outcome?: ToolOutco
 
 /** Owns the evidence, revision, and operation ledger so mutations and revision bumps stay atomic. */
 export class EvidenceLedger {
+  readonly #startEvidenceId: number;
   #revision = 0;
   readonly #entries: Evidence[] = [];
   readonly #operations: Operation[] = [];
   readonly #nodeOpCounts: number[] = [];
   #opsSnapshot?: readonly Operation[];
   #countsSnapshot?: readonly number[];
+
+  constructor(startEvidenceId = 1) {
+    this.#startEvidenceId = Number.isInteger(startEvidenceId) && startEvidenceId >= 1 ? startEvidenceId : 1;
+  }
+
+  get nextEvidenceId(): number {
+    return this.#startEvidenceId + this.#operations.length;
+  }
 
   get revision(): number {
     return this.#revision;
@@ -321,7 +334,7 @@ export class EvidenceLedger {
 
   #beginOperation(tool: string, node: number, desc: ReturnType<typeof describeToolCall>): number {
     const index = this.#operations.length;
-    this.#operations.push({ id: `E${index + 1}`, tool, ...desc, node, error: false, state: "running" });
+    this.#operations.push({ id: `E${this.#startEvidenceId + index}`, tool, ...desc, node, error: false, state: "running" });
     this.#nodeOpCounts[node] = (this.#nodeOpCounts[node] ?? 0) + 1;
     this.#opsSnapshot = undefined;
     this.#countsSnapshot = undefined;
@@ -337,9 +350,12 @@ export class EvidenceLedger {
     fingerprintMs?: number;
     interrupted?: true;
     interruptedTarget?: string;
+    interruptedCommand?: string;
     commandDigest?: string;
   }): Evidence {
-    const { toolCall, output, isError, didMutate, durationMs, fingerprintMs, interrupted, interruptedTarget, commandDigest } = params;
+    const {
+      toolCall, output, isError, didMutate, durationMs, fingerprintMs, interrupted, interruptedTarget, interruptedCommand, commandDigest,
+    } = params;
     const { state, ...op } = this.#operations[index];
     if (state !== "running") throw new Error(`Operation ${op.id} was already settled.`);
     if (didMutate) this.#revision++;
@@ -364,6 +380,7 @@ export class EvidenceLedger {
       ...(fingerprintMs !== undefined ? { fingerprintMs } : {}),
       ...(interrupted ? { state: "interrupted" } : {}),
       ...(interrupted && interruptedTarget !== undefined ? { interruptedTarget } : {}),
+      ...(interrupted && interruptedCommand !== undefined ? { interruptedCommand } : {}),
     };
     this.#opsSnapshot = undefined;
     return record;
@@ -445,9 +462,10 @@ export class EvidenceLedger {
 
     const mayMutate = !isReadAllowed(toolCall.name);
     const command = toolCall.arguments.command;
+    const shell = isShellTool(toolCall.name);
     const writeTarget = mayMutate ? extractWriteTargetPath(toolCall.name, toolCall.arguments) : undefined;
-    // Capture the exact destination before dispatch. Don't use the display label or store the entire payload.
-    const interruptedTarget = mayMutate && !isShellTool(toolCall.name)
+    // Capture the exact destination or command before dispatch. Don't infer paths from shell syntax.
+    const interruptedTarget = mayMutate && !shell
       ? writeTarget ?? targetArgument(toolCall.arguments, ["path", "file_path", "url", "target", "name"])
       : undefined;
     let fingerprintTotalMs = 0;
@@ -491,6 +509,7 @@ export class EvidenceLedger {
           output: signal.aborted ? "Interrupted after dispatch. Check the target before retrying." : String(err),
           interrupted: signal.aborted ? true : undefined,
           interruptedTarget,
+          interruptedCommand: shell && typeof command === "string" ? command : undefined,
         });
       }
       throw err;
@@ -593,8 +612,12 @@ export class EvidenceLedger {
     return uniqueTargets.slice(0, 20).join(", ") + (uniqueTargets.length > 20 ? ` (+${uniqueTargets.length - 20} more)` : "");
   }
 
-  validateDirectAnswer(refs: readonly string[], isReadAllowed: (name: string) => boolean): void {
-    validateDirectAnswerEvidence(this.#entries, refs, isReadAllowed);
+  validateDirectAnswer(
+    refs: readonly string[],
+    isReadAllowed: (name: string) => boolean,
+    priorValidReadIds?: ReadonlySet<string>,
+  ): void {
+    validateDirectAnswerEvidence(this.#entries, refs, isReadAllowed, priorValidReadIds);
   }
 
   validateReview(review: Review, plan: Plan): void {

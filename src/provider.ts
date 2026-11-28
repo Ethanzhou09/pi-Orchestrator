@@ -3,16 +3,19 @@ import {
   createAssistantMessageEventStream, createProvider, getCurrentSystemPrompt, getCurrentTools,
   type Api, type AssistantMessage, type Message, type Model, type ProviderStreams, type Usage,
 } from "@earendil-works/pi-ai";
-import { DISPATCH, ENTRY, LEGACY_MODEL, LEGACY_PROVIDER } from "./profile.ts";
+import { isShellTool } from "./criteria.ts";
 import { t } from "./i18n.ts";
+import { DISPATCH, ENTRY, LEGACY_MODEL, LEGACY_PROVIDER } from "./profile.ts";
+import type { InterruptedCommand } from "./steering.ts";
 import { emptyUsage, type FinishedDetails } from "./workflow-state.ts";
 
 export const RUN_TOOL = "orchestrate_run";
-export type Snapshot = { system: string; history: Message[] };
+export type Snapshot = { system: string; history: Message[]; interruptedCommand?: InterruptedCommand };
 
 // Preserve the public conversation without replaying provider-specific reasoning or unmatched tool IDs.
 function snapshot(messages: Message[]): Snapshot {
   const history: Message[] = [];
+  let interruptedCommand: InterruptedCommand | undefined;
   for (const m of messages) {
     if (m.role === "user") history.push(m);
     if (m.role === "assistant") {
@@ -30,10 +33,16 @@ function snapshot(messages: Message[]): Snapshot {
             content: "[Previous orchestrated run interrupted by user steering. Check current workspace state before continuing.]\n" + text.slice(0, 2000),
             timestamp: m.timestamp,
           });
-          const targets = Array.isArray(details.operations) ? details.operations.flatMap(op =>
-            op.state === "interrupted" && typeof op.interruptedTarget === "string"
-              ? [JSON.stringify({ evidenceId: op.id, tool: op.tool, target: op.interruptedTarget })] : [],
-          ) : [];
+          const operations = Array.isArray(details.operations) ? details.operations : [];
+          const command = operations.findLast(op => op.state === "interrupted" && isShellTool(op.tool) &&
+            typeof op.interruptedCommand === "string");
+          if (command && isShellTool(command.tool) && typeof command.interruptedCommand === "string") {
+            // Keep the most recent uncertain dispatch across consecutive steers, outside optional history.
+            interruptedCommand = { evidenceId: command.id, tool: command.tool, command: command.interruptedCommand };
+          }
+          const targets = operations.flatMap(op => op.state === "interrupted" && typeof op.interruptedTarget === "string"
+            ? [JSON.stringify({ evidenceId: op.id, tool: op.tool, target: op.interruptedTarget })] : [],
+          );
           if (targets.length) {
             // Keep exact targets outside the clipped display summary and prioritize them as recent context.
             history.push({
@@ -42,6 +51,8 @@ function snapshot(messages: Message[]): Snapshot {
               timestamp: m.timestamp,
             });
           }
+        } else {
+          interruptedCommand = undefined;
         }
       } else {
         const text = m.content.filter(b => b.type === "text").map(b => b.text).join("\n");
@@ -49,7 +60,7 @@ function snapshot(messages: Message[]): Snapshot {
       }
     }
   }
-  return {system: getCurrentSystemPrompt(messages), history};
+  return {system: getCurrentSystemPrompt(messages), history, interruptedCommand};
 }
 
 export type ModelLimits = {contextWindow: number; maxTokens: number};

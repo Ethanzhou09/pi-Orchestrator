@@ -65,13 +65,32 @@ export function collectIntactEvidenceIds(messages: readonly Message[]): Set<stri
   return ids;
 }
 
+export function collectStateIntactEvidenceIds(state: StageContextState): Set<string> {
+  const ids = new Set<string>();
+  for (const group of state.groups) {
+    for (const id of group.intactEvidenceIds) ids.add(id);
+  }
+  return ids;
+}
+
+export function collectStateEvidenceIds(state: StageContextState): Set<string> {
+  const ids = new Set<string>();
+  for (const group of state.groups) {
+    for (const msg of group.messages) {
+      const record = outputEnvelope(msg);
+      if (record) ids.add(record.evidenceId);
+    }
+  }
+  return ids;
+}
+
 type Exchange = {
   messages: Message[];
   cost: number;
   intactEvidenceIds: Set<string>;
   recheck: string[];
 };
-type PinnedPrefix = { key: string; older: Message[]; packet: Message; used: number; minimumUsed: number };
+type PinnedPrefix = { key: string; older: Message[]; anchor: Message; packet: Message; used: number; minimumUsed: number };
 
 export type StageContextState = {
   /** Only retained messages, never a parallel copy of the original transcript. */
@@ -79,6 +98,8 @@ export type StageContextState = {
   droppedGroups: number;
   droppedEvidence: string[];
   pinned?: PinnedPrefix;
+  /** Group index of the current turn's appended user message when continuing a multi-turn thread. */
+  turnBoundary?: number;
 };
 
 export function createStageContextState(): StageContextState {
@@ -93,6 +114,12 @@ export function appendStageExchange(state: StageContextState, messages: Message[
     intactEvidenceIds: collectIntactEvidenceIds(messages),
     recheck: evidence.slice(-8).map(line => clipOneLine(line, 120)),
   });
+}
+
+/** Append a follow-up user turn (and optional workspace-update notes) and mark the roll-over boundary. */
+export function appendStageUserTurn(state: StageContextState, messages: Message[]): void {
+  state.turnBoundary = state.groups.length;
+  appendStageExchange(state, messages);
 }
 
 function discardEarlier(state: StageContextState, count: number): void {
@@ -181,6 +208,13 @@ function packFreshPrefix(params: {
 }): PinnedPrefix {
   const { model, system, history, current, handoff, observations, evidenceIndex, usable, reserve, key, state } = params;
   const { groups } = state;
+  if (state.turnBoundary !== undefined) {
+    // Drop prior turns' raw exchanges and the duplicate current-turn user message; current-turn exchanges stay.
+    groups.splice(0, state.turnBoundary + 1);
+    state.turnBoundary = undefined;
+    state.droppedGroups = 0;
+    state.droppedEvidence = [];
+  }
   const packet: Message = { role: "user", content: handoff, timestamp: current.timestamp };
   const notice = "\n[Earlier context was shortened for this model. Re-check any missing evidence.]";
   const noticeTokens = Math.ceil(notice.length / 4);
@@ -211,7 +245,7 @@ function packFreshPrefix(params: {
   else used -= noticeTokens;
   if (index.validIndexLine) packet.content += "\n" + index.validIndexLine;
   if (obs.evidence.length) packet.content += "\n" + obs.evidence.join("\n");
-  return { key, older: older.older, packet, used: used - trailUsed, minimumUsed: base };
+  return { key, older: older.older, anchor: current, packet, used: used - trailUsed, minimumUsed: base };
 }
 
 function reusePrefix(state: StageContextState, prefix: PinnedPrefix, usable: number, reserve: number): boolean {
@@ -228,6 +262,7 @@ function reusePrefix(state: StageContextState, prefix: PinnedPrefix, usable: num
   groups[last] = latest;
   let used = prefix.used + groups.reduce((n, group) => n + group.cost, 0);
   if (used + reserve <= usable) return true;
+  if (state.turnBoundary !== undefined) return false;
 
   const lowWater = Math.max(minimum, Math.floor((usable - reserve) * 0.8));
   for (let i = 0; i < last && used > lowWater; i++) {
@@ -265,7 +300,7 @@ export function prepareRoleRequest(
   }
 
   let used = prefix.used + state.groups.reduce((n, group) => n + group.cost, 0);
-  const messages = [...prefix.older, current, prefix.packet];
+  const messages = [...prefix.older, prefix.anchor, prefix.packet];
   if (state.droppedGroups) {
     for (let n = state.droppedEvidence.length; n >= 0; n--) {
       const hint = n ? " Re-check if needed: " + state.droppedEvidence.slice(-n).join(" | ") : "";

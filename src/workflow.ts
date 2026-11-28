@@ -4,12 +4,32 @@ import { resolveCriterionDisplay } from "./criteria.ts";
 import { formatCost, formatDuration, formatTokens, shortModelId } from "./format.ts";
 import { resolveLanguage, t } from "./i18n.ts";
 import {
-  resolveStageStates, summarizeInputCacheHit, summarizeTotalsCacheHit,
+  resolveStageStates, summarizeCallDiagnostics, summarizeInputCacheHit, summarizeTotalsCacheHit,
   type FinishedDetails, type Operation, type StageChipState, type Totals, type WorkflowDetails,
 } from "./workflow-state.ts";
 
 export type { WorkflowDetails };
 export const workingMessage = { plan: "Orchestrator is planning", execute: "Executor is working", review: "Orchestrator is reviewing" };
+const MAX_COLLAPSED_PREVIEW_LINES = 12;
+const MAX_EXPANDED_PREVIEW_LINES = 32;
+
+function renderStreamingPreview(preview: string, expanded: boolean, width: number, theme: Theme, lines: string[]) {
+  const innerWidth = Math.max(8, width - 6);
+  const visualLines: string[] = [];
+  for (const rawLine of preview.split(/\r?\n/)) {
+    const cleanLine = replaceControlCharacters(stripTerminalSequences(rawLine));
+    if (!cleanLine) visualLines.push("");
+    else visualLines.push(...wrapTextWithAnsi(cleanLine, innerWidth));
+  }
+  const maxLines = expanded ? MAX_EXPANDED_PREVIEW_LINES : MAX_COLLAPSED_PREVIEW_LINES;
+  const clipped = visualLines.length > maxLines;
+  const visible = clipped ? visualLines.slice(-maxLines) : visualLines;
+  const gutter = theme.fg("borderMuted", "    │ ");
+  if (clipped) lines.push(truncateToWidth(gutter + theme.fg("dim", "…"), width, "…"));
+  for (const line of visible) {
+    lines.push(truncateToWidth(gutter + theme.fg("muted", line), width, "…"));
+  }
+}
 
 function plain(value: string) {
   return replaceControlCharacters(stripTerminalSequences(value)).trim();
@@ -232,6 +252,11 @@ function renderUsageBreakdown(
   if (overall) {
     pushWrapped(theme.fg("muted", "  " + m.workflow.cacheHitRate(overall.percent, formatTokens(overall.cacheRead), formatTokens(overall.totalInput))));
   }
+  const diag = summarizeCallDiagnostics(details.callMetrics);
+  if (diag) {
+    const firstEvent = diag.slowestFirstEventMs !== undefined ? formatDuration(diag.slowestFirstEventMs) : undefined;
+    pushWrapped(theme.fg("warning", "  " + m.workflow.transportDiagnostics(diag.count, diag.fallbacks, diag.fallbackTransport, firstEvent, diag.latestMessage)));
+  }
 }
 
 function renderFinishedStatus(
@@ -267,7 +292,8 @@ export function workflowView(
     invalidate() {},
     render(width) {
       const m = t(resolveLanguage());
-      if (!details) {
+      // Pi stores empty details for host-generated errors, including aborted calls.
+      if (!details || !Array.isArray(details.operations)) {
         const msg = context.isError ? theme.fg("error", m.workflow.aborted) : theme.fg("dim", m.workflow.waiting);
         return [truncateToWidth(msg, width, "…")];
       }
@@ -296,9 +322,14 @@ export function workflowView(
           lines.push(truncateToWidth(theme.fg("accent", "    → " + plain(details.operation)) + detailSuffix, width, "…"));
         } else if (details.modelState) {
           const elapsed = Date.now() - details.modelState.startedAt;
-          const phaseLabel = details.modelState.phase === "generating" ? m.workflow.modelGenerating : m.workflow.modelWaiting;
+          const phaseLabel = details.modelState.phase === "thinking"
+            ? m.workflow.modelThinking
+            : details.modelState.phase === "generating"
+              ? (details.streamingPreview ? m.workflow.modelReplyReady : m.workflow.modelGenerating)
+              : m.workflow.modelWaiting;
           const elapsedSuffix = elapsed >= 3000 ? theme.fg("dim", " · " + formatDuration(elapsed)) : "";
           lines.push(truncateToWidth(theme.fg("dim", "    ⋯ " + phaseLabel) + elapsedSuffix, width, "…"));
+          if (details.streamingPreview) renderStreamingPreview(details.streamingPreview, expanded, width, theme, lines);
         } else if (!expanded && last?.node === timeline.length - 1) {
           lines.push(renderOperationLine(last, false, width, theme));
         }

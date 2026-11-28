@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { EventEmitter, on, once } from "node:events";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -131,6 +132,7 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
     if (direct) {
       assert.ok(updates.every(u => u.stage === "plan"));
       assert.equal(publicText, "Direct fixture.");
+      assert.deepEqual(updates.flatMap(u => u.streamingPreview ? [u.streamingPreview] : []), [publicText]);
       assert.equal(result.details.status, "answered");
       assert.equal(result.details.totals.planner.calls, 1);
       assert.equal(result.details.totals.executor.calls, 0);
@@ -172,13 +174,16 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
       assert.equal(result.details.totals.planner.calls, 3);
       assert.equal(result.details.totals.executor.calls, 20);
       assert.equal(result.details.operations.filter(op => op.target === "checklist.txt" && !op.error).length, 18);
+      const planMetrics = result.details.callMetrics.filter(c => c.stage === "plan");
       const execMetrics = result.details.callMetrics.filter(c => c.stage === "execute");
       const reviewMetrics = result.details.callMetrics.filter(c => c.stage === "review");
+      assert.equal(planMetrics[0].cacheRead, 0);
       assert.equal(execMetrics.length, 20);
       assert.equal(execMetrics[0].callIndex, 1);
       assert.equal(execMetrics[0].cacheRead, 0);
       assert.ok(execMetrics.slice(1).every(c => c.cacheRead > 0));
-      assert.equal(reviewMetrics[0].cacheRead, 0);
+      assert.ok(reviewMetrics[0].cacheRead > 0);
+      assert.ok(reviewMetrics[1].cacheRead > reviewMetrics[0].cacheRead);
       assert.ok(result.details.callMetrics.every(c => typeof c.durationMs === "number" && typeof c.firstEventMs === "number"));
     }
     if (scenario === "many-evidence-review") {
@@ -198,6 +203,7 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
       assert.equal(result.details.status, "accepted");
     } else {
       assert.equal(publicText, "Reviewed fixture.");
+      assert.deepEqual(updates.flatMap(u => u.streamingPreview ? [u.streamingPreview] : []), [publicText]);
       assert.equal(readFileSync(join(cwd, "sample.txt"), "utf8"), "OK");
       assert.equal(result.details.status, "accepted");
       assert.equal(events.filter(e => e.type === "tool_execution_end" && e.toolName === "write" && e.parentToolCallId).length, scenario === "repair" || scenario === "shell-mutation" ? 2 : 1);
@@ -536,6 +542,103 @@ for (const custom of [false, true]) {
   });
 }
 
+test("RPC steering retrieves the middle of a long interrupted Bash script and checks the actual target without replay", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-steer-shell-"));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const path = `shell-mid-${randomUUID()}.txt`;
+  const env = {...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"), PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    PI_ORCHESTRATOR_LANG: "en", ORCHESTRATOR_TEST: "steer-after-long-shell-write", ORCHESTRATOR_STEER_PATH: path};
+  const {command, events, notifications} = startRpc(t, cwd, env, [
+    "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session", "-e", root, "-e", join(root, "test/models.ts"),
+    "--model", "orchestrator", "--orchestrator-planner", "fixture-p/p", "--orchestrator-executor", "fixture-e/e",
+  ]);
+  const [ready] = await Promise.all([
+    waitForRpcEvent(notifications, event => event.type === "tool_execution_update" && event.toolName === "bash" && event.parentToolCallId &&
+      event.partialResult?.content.some(block => block.type === "text" && block.text.includes("SIDE_EFFECT_READY"))),
+    command("prompt", {message: "Run slow check"}),
+  ]);
+  assert.equal(JSON.stringify(ready.partialResult).includes(path), false);
+  assert.equal(readFileSync(join(cwd, path), "utf8"), "written\n");
+  assert.ok(!events.some(event => event.type === "tool_execution_end" && event.toolCallId === ready.toolCallId));
+  await Promise.all([
+    once(notifications, "settled", {signal: AbortSignal.timeout(8000)}),
+    command("steer", {message: "STEER_OVERRIDE"}),
+  ]);
+  const results = events.filter(ev => ev.type === "message_end" && ev.message.role === "toolResult" && ev.message.toolName === "orchestrate_run")
+    .map(ev => ev.message);
+  assert.deepEqual(results.map(result => result.details.status), ["steered", "answered"], results.map(r => r.content[0].text).join("\n"));
+  const dispatched = events.filter(ev => ev.type === "tool_execution_start" && ev.toolName === "bash");
+  assert.equal(dispatched.length, 1);
+  const script = dispatched[0].args.command;
+  assert.ok(script.length > 8_000 * 4 && script.indexOf(path) > 2400 && script.lastIndexOf(path) < script.length - 2400);
+  const [steered, verified] = results;
+  assert.equal(steered.details.operations.length, 1);
+  assert.deepEqual(steered.details.nodeOperationCounts, [0, 1]);
+  const [op] = steered.details.operations;
+  assert.equal(op.id, "E1");
+  assert.equal(op.state, "interrupted");
+  assert.equal(op.error, true);
+  assert.equal(op.interruptedCommand, script);
+  assert.ok(op.target.length <= 60 && !op.target.includes(path));
+  assert.match(steered.content[0].text, /Check their targets[\s\S]*outcome unknown/);
+  assert.equal(steered.content[0].text.includes(path), false);
+  assert.equal(verified.content[0].text, "Verified interrupted shell output.");
+  assert.deepEqual(verified.details.operations.map(op => [op.tool, op.target]), [["read", path]]);
+  assert.ok(events.filter(ev => ev.type === "message_end" && ev.message.role === "user").every(ev => !JSON.stringify(ev.message.content).includes(path)));
+  assert.equal(readFileSync(join(cwd, path), "utf8"), "written\n");
+});
+
+test("RPC model requests isolate sticky simulated SSE fallback when a role's configured model changes", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-transport-"));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const configDir = join(cwd, "config");
+  const profilePath = join(configDir, "orchestrator.json");
+  const log = join(cwd, "transport.jsonl");
+  mkdirSync(configDir);
+  writeFileSync(join(cwd, "note.txt"), "Fixture note");
+  const role = id => ({provider: "fixture-p", id, thinkingLevel: "off"});
+  const writeProfile = id => writeFileSync(profilePath, JSON.stringify({version: 1, planner: role(id), executor: role("p")}));
+  writeProfile("p");
+  const env = {...process.env, PI_CODING_AGENT_DIR: configDir, PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    ORCHESTRATOR_TEST: "transport-model-switch", ORCHESTRATOR_TRANSPORT_LOG: log};
+  const {command, promptAndSettle, events} = startRpc(t, cwd, env, [
+    "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session", "-e", root, "-e", join(root, "test/models.ts"),
+    "--model", "orchestrator",
+  ]);
+  const {sessionId: host} = await command("get_state");
+  assert.ok(host);
+  for (let turn = 0; turn < 4; turn++) {
+    if (turn === 2) writeProfile("p-next");  // Same Pi process; bypass the plugin's own role picker.
+    if (turn === 3) writeFileSync(join(configDir, "settings.json"), JSON.stringify({transport: "sse"}));
+    const assistants = await promptAndSettle(`Verify the note (turn ${turn + 1})`);
+    assert.deepEqual(assistants.map(m => m.stopReason), ["toolUse", "stop"]);
+    assert.equal(assistants.at(-1).content[0].text, "Transport fixture OK.");
+    assert.equal((await command("get_state")).sessionId, host);
+  }
+  const calls = readFileSync(log, "utf8").trim().split("\n").map(JSON.parse);
+  assert.equal(calls.length, 16);
+  const [a, aAgain, b, explicitSse] = [0, 4, 8, 12].map(start => calls.slice(start, start + 4));
+  for (const turn of [a, aAgain, b, explicitSse]) {
+    assert.deepEqual(turn.map(c => c.stage), ["plan", "execute", "execute", "review"]);
+    assert.equal(turn[0].sessionId, turn[3].sessionId);
+    assert.notEqual(turn[0].sessionId, turn[1].sessionId);
+    assert.equal(turn[1].sessionId, a[1].sessionId);
+    assert.equal(turn[2].sessionId, a[1].sessionId);
+    assert.ok(turn.every(c => c.sessionId.length <= 64));
+  }
+  assert.equal(a[0].model, "p");
+  assert.equal(a[1].model, "p", "roles must be isolated even with the same physical model");
+  assert.deepEqual(a.map(c => [c.attemptedWebSocket, c.usedTransport]), [[true, "sse"], [true, "websocket"], [true, "websocket"], [false, "sse"]]);
+  assert.equal(aAgain[0].sessionId, a[0].sessionId);
+  assert.equal(aAgain[0].attemptedWebSocket, false);
+  assert.equal(b[0].model, "p-next");
+  assert.notEqual(b[0].sessionId, a[0].sessionId);
+  assert.deepEqual(b.map(c => c.usedTransport), Array(4).fill("websocket"));
+  assert.equal(explicitSse[0].sessionId, b[0].sessionId);
+  assert.ok(explicitSse.every(c => c.transport === "sse" && !c.attemptedWebSocket && c.usedTransport === "sse"));
+  assert.equal(events.filter(ev => ev.type === "message_end" && ev.message.details?.status === "accepted").length, 4);
+});
+
 test("first prompt after upgrading the legacy virtual model in a running Pi session", async t => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-upgrade-"));
   t.after(() => rmSync(cwd, {recursive: true, force: true}));
@@ -753,6 +856,64 @@ test("workflowView shows input cache hit rate when expanded in zh and en, and om
           const enExpanded = workflowView(details, { expanded: true }, theme, ctx).render(100).join("\\n");
           assert.match(enExpanded, /Input cache hit rate 72% \\(7\\.2K \\/ 10K tok\\)/);
           assert.match(enExpanded, /cache 84% \\(6\\.7K\\/8K\\)/);
+          assert.doesNotMatch(enExpanded, /Transport/);
+
+          const withDiagnostics = {
+            ...details,
+            callMetrics: [
+              {
+                stage: "plan", callIndex: 1, role: "planner", model: "p/p",
+                input: 1500, output: 300, cacheRead: 500, cacheWrite: 0,
+                firstEventMs: 63171, durationMs: 67884, stopReason: "toolUse",
+                diagnostics: [{ type: "provider_transport_failure", fallbackTransport: "sse", message: "WebSocket connect timeout" }],
+              },
+            ],
+          };
+          setLocaleSetting("zh");
+          const zhDiagExpanded = workflowView(withDiagnostics, { expanded: true }, theme, ctx).render(120).join("\\n");
+          assert.match(zhDiagExpanded, /传输回退 ×1 → sse · 最慢首包 1m3s · WebSocket connect timeout/);
+          const zhDiagCollapsed = workflowView(withDiagnostics, { expanded: false }, theme, ctx).render(120).join("\\n");
+          assert.doesNotMatch(zhDiagCollapsed, /传输回退/);
+
+          setLocaleSetting("en");
+          const enDiagExpanded = workflowView(withDiagnostics, { expanded: true }, theme, ctx).render(120).join("\\n");
+          assert.match(enDiagExpanded, /Transport fallback ×1 → sse · slowest first event 1m3s · WebSocket connect timeout/);
+
+          const runningThinking = {
+            status: "running",
+            stage: "plan",
+            timeline: [{ stage: "plan", title: "Plan", model: "p/p", messages: [] }],
+            operations: [],
+            nodeOperationCounts: [0],
+            startedAt: Date.now() - 4000,
+            totals: details.totals,
+            repairRound: 0,
+            modelState: { phase: "thinking", startedAt: Date.now() - 4000 },
+          };
+          setLocaleSetting("zh");
+          assert.match(workflowView(runningThinking, { expanded: false }, theme, ctx).render(100).join("\\n"), /正在思考/);
+          setLocaleSetting("en");
+          assert.match(workflowView(runningThinking, { expanded: false }, theme, ctx).render(100).join("\\n"), /Thinking/);
+
+          const previewLines = Array.from({ length: 15 }, (_, i) => "Line " + (i + 1) + "\\x1b[31m!");
+          const runningPreview = {
+            ...runningThinking,
+            modelState: { phase: "generating", startedAt: Date.now() - 4000 },
+            streamingPreview: previewLines.join("\\n"),
+          };
+          setLocaleSetting("zh");
+          const zhPreview = workflowView(runningPreview, { expanded: false }, theme, ctx).render(100).join("\\n");
+          assert.match(zhPreview, /回复已就绪/);
+          assert.match(zhPreview, /│ …/);
+          assert.match(zhPreview, /│ Line 15!/);
+          assert.doesNotMatch(zhPreview, /Line 1!/);
+          assert.doesNotMatch(zhPreview, /\\x1b/);
+
+          setLocaleSetting("en");
+          const enPreviewExpanded = workflowView(runningPreview, { expanded: true }, theme, ctx).render(100).join("\\n");
+          assert.match(enPreviewExpanded, /Reply ready/);
+          assert.match(enPreviewExpanded, /│ Line 1!/);
+          assert.match(enPreviewExpanded, /│ Line 15!/);
         },
       });
     }`);
@@ -763,4 +924,43 @@ test("workflowView shows input cache hit rate when expanded in zh and en, and om
     "-e", probePath, "-e", join(root, "test/models.ts"), "--model", "fixture-e/e",
   ]);
   await command("prompt", {message: "/probe-cache-ui"});
+});
+
+test("RPC PlannerThread keeps prefix cache hit across turns and detects modified files", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-planner-thread-"));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const configDir = join(cwd, "config");
+  mkdirSync(configDir);
+  writeFileSync(join(configDir, "orchestrator.json"), JSON.stringify({
+    version: 1,
+    planner: {provider: "fixture-p", id: "p", thinkingLevel: "off"},
+    executor: {provider: "fixture-e", id: "e", thinkingLevel: "off"},
+  }));
+  writeFileSync(join(cwd, "note.txt"), "v1");
+
+  const env = {...process.env, PI_CODING_AGENT_DIR: configDir, PI_OFFLINE: "1", PI_TELEMETRY: "0", ORCHESTRATOR_TEST: "planner-thread"};
+  const {promptAndSettle, events} = startRpc(t, cwd, env, [
+    "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session", "-e", root, "-e", join(root, "test/models.ts"),
+    "--model", "orchestrator",
+  ]);
+
+  const a1 = await promptAndSettle("Inspect note.txt");
+  assert.equal(a1.at(-1).content[0].text, "note.txt says v1");
+
+  const a2 = await promptAndSettle("What did note.txt say?");
+  assert.equal(a2.at(-1).content[0].text, "Still v1 (reused E1)");
+
+  writeFileSync(join(cwd, "note.txt"), "v2");
+  const a3 = await promptAndSettle("Re-check note.txt");
+  assert.equal(a3.at(-1).content[0].text, "Now v2");
+
+  const runResults = events
+    .filter(ev => ev.type === "message_end" && ev.message.role === "toolResult" && ev.message.toolName === "orchestrate_run")
+    .map(ev => ev.message.details);
+  assert.equal(runResults.length, 3);
+  assert.equal(runResults[0].operations.map(o => o.id).join(","), "E1");
+  assert.equal(runResults[1].operations.length, 0);
+  assert.equal(runResults[1].callMetrics[0].stage, "plan");
+  assert.ok(runResults[1].callMetrics[0].cacheRead > 0, "Turn 2 plan#1 should hit prompt cache from Turn 1 prefix");
+  assert.equal(runResults[2].operations.map(o => o.id).join(","), "E2");
 });

@@ -10,7 +10,7 @@ import {
 } from "./profile.ts";
 import { RUN_TOOL, type ModelLimits } from "./provider.ts";
 import { parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
-import { summarizeTotalsCacheHit, type FinishedDetails } from "./workflow-state.ts";
+import { summarizeCallDiagnostics, summarizeTotalsCacheHit, type FinishedDetails } from "./workflow-state.ts";
 
 export { parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
 
@@ -167,6 +167,11 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
     const overall = summarizeTotalsCacheHit(details.totals);
     if (overall) {
       lines.push("  " + m.workflow.cacheHitRate(overall.percent, formatTokens(overall.cacheRead), formatTokens(overall.totalInput)));
+    }
+    const diag = summarizeCallDiagnostics(details.callMetrics);
+    if (diag) {
+      const firstEvent = diag.slowestFirstEventMs !== undefined ? formatDuration(diag.slowestFirstEventMs) : undefined;
+      lines.push("  " + m.workflow.transportDiagnostics(diag.count, diag.fallbacks, diag.fallbackTransport, firstEvent, diag.latestMessage));
     }
   }
   ctx.ui.notify(lines.join("\n"), "info");

@@ -6,16 +6,31 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { parseConfigArgs, parseInteractiveNumber } from "../src/settings.ts";
 import { resolveCriterionDisplay } from "../src/criteria.ts";
+import { appendStageExchange, appendStageUserTurn, createStageContextState, prepareRoleRequest } from "../src/context.ts";
 import { deadlineSignal, taskSignal } from "../src/deadline.ts";
 import {
   checkReview, DEDUP_READ_MIN_CHARS, EvidenceLedger, findCriterionCheck, prioritizeReviewEvidence,
   ReadLoopTracker, validateDirectAnswerEvidence,
 } from "../src/evidence.ts";
 import { clip, clipOneLine, formatCost, formatDuration, formatTokens, shortModelId } from "../src/format.ts";
+import { t } from "../src/i18n.ts";
+import {
+  hashPublicAssistantText, hashPublicMessage, hashText, hashTools, MAX_TRACKED_FILES, PlannerThread,
+} from "../src/planner-thread.ts";
 import { callModelWithRetry, isTransientStreamError } from "../src/retry.ts";
 import { defaults, UNLIMITED_DEADLINE, validateSettings } from "../src/settings.ts";
-import { emptyUsage, resolveStageStates, resolveStoppedStage, summarizeInputCacheHit, summarizeTotalsCacheHit } from "../src/workflow-state.ts";
+import {
+  DEFAULT_HTTP_IDLE_TIMEOUT_MS, DEFAULT_MAX_RETRY_DELAY_MS, DISABLED_TIMEOUT_MS,
+  formatRoleSessionId, loadHostStreamOptions, MAX_SESSION_ID_LENGTH,
+  parseHostStreamSettings, parseTimeoutSettingMs, RoleSessionPool,
+} from "../src/transport.ts";
+import {
+  capStreamPreview, emptyUsage, MAX_STREAM_PREVIEW_CHARS, resolveStageStates,
+  resolveStoppedStage, summarizeCallDiagnostics, summarizeDiagnostics,
+  summarizeInputCacheHit, summarizeTotalsCacheHit,
+} from "../src/workflow-state.ts";
 import { parsePorcelainV2Paths, targetFileFingerprint, workspaceFingerprint } from "../src/workspace.ts";
+import { workflowView } from "../src/workflow.ts";
 
 function totals() {
   return {
@@ -23,6 +38,14 @@ function totals() {
     executor: { model: "e/e", calls: 1, usage: emptyUsage() },
   };
 }
+
+test("workflowView renders Pi's empty error details in collapsed and expanded views", () => {
+  const theme = { fg: (_color, text) => text };
+  for (const expanded of [false, true]) {
+    const view = workflowView({}, { expanded, isPartial: false }, theme, { isError: true });
+    assert.deepEqual(view.render(80), [t().workflow.aborted]);
+  }
+});
 
 test("resolveStageStates handles running, terminal, repair, and legacy states", () => {
   const base = { totals: totals(), operations: [], startedAt: 0, durationMs: 10, repairRounds: 0 };
@@ -964,4 +987,400 @@ test("status and config labels report unlimited instead of 0s", async () => {
     assert.match(m.ext.configTimeoutOption(0), lang === "en" ? /unlimited/ : /不限时/);
     assert.match(m.ext.statusShared("32k", 1, 0, lang, lang), lang === "en" ? /timeout unlimited/ : /超时 不限时/);
   }
+});
+
+test("parseTimeoutSettingMs, parseHostStreamSettings, and loadHostStreamOptions honor Pi settings and project trust", async t => {
+  assert.equal(parseTimeoutSettingMs(undefined), undefined);
+  assert.equal(parseTimeoutSettingMs(""), undefined);
+  assert.equal(parseTimeoutSettingMs("disabled"), 0);
+  assert.equal(parseTimeoutSettingMs(" DISABLED "), 0);
+  assert.equal(parseTimeoutSettingMs("12000.9"), 12000);
+  assert.equal(parseTimeoutSettingMs(-1), undefined);
+  assert.equal(parseTimeoutSettingMs(Number.NaN), undefined);
+
+  const fallback = parseHostStreamSettings({});
+  assert.equal(fallback.transport, "auto");
+  assert.equal(fallback.timeoutMs, DEFAULT_HTTP_IDLE_TIMEOUT_MS);
+  assert.equal(fallback.websocketConnectTimeoutMs, undefined);
+  assert.equal(fallback.maxRetryDelayMs, DEFAULT_MAX_RETRY_DELAY_MS);
+  assert.equal(fallback.identity.userAgent, "detailed");
+  assert.ok(fallback.identity.attribution?.name);
+
+  const disabled = parseHostStreamSettings({
+    transport: "sse",
+    httpIdleTimeoutMs: "disabled",
+    websocketConnectTimeoutMs: 0,
+    retry: { provider: { maxRetryDelayMs: 9000 } },
+  });
+  assert.equal(disabled.transport, "sse");
+  assert.equal(disabled.timeoutMs, DISABLED_TIMEOUT_MS);
+  assert.equal(disabled.websocketConnectTimeoutMs, 0);
+  assert.equal(disabled.maxRetryDelayMs, 9000);
+
+  const invalid = parseHostStreamSettings({
+    transport: "unknown",
+    httpIdleTimeoutMs: -50,
+    retry: { provider: { timeoutMs: "bad", maxRetryDelayMs: -1 } },
+  });
+  assert.equal(invalid.transport, "auto");
+  assert.equal(invalid.timeoutMs, DEFAULT_HTTP_IDLE_TIMEOUT_MS);
+  assert.equal(invalid.maxRetryDelayMs, DEFAULT_MAX_RETRY_DELAY_MS);
+
+  const rootDir = mkdtempSync(join(tmpdir(), "pi-orch-transport-"));
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  const agentDir = join(rootDir, "agent");
+  const cwd = join(rootDir, "repo");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(join(cwd, ".pi"), { recursive: true });
+
+  writeFileSync(
+    join(agentDir, "settings.json"),
+    "\uFEFF" + JSON.stringify({
+      transport: "websocket-cached",
+      httpIdleTimeoutMs: 45_000,
+      websocketConnectTimeoutMs: 5_000,
+      retry: { provider: { timeoutMs: 25_000, maxRetryDelayMs: 12_000 } },
+    }),
+  );
+  writeFileSync(
+    join(cwd, ".pi", "settings.json"),
+    JSON.stringify({
+      transport: "sse",
+      retry: { provider: { timeoutMs: 15_000 } },
+    }),
+  );
+
+  const untrusted = await loadHostStreamOptions({ cwd, agentDir, projectTrusted: false });
+  assert.equal(untrusted.transport, "websocket-cached");
+  assert.equal(untrusted.timeoutMs, 25_000);
+  assert.equal(untrusted.websocketConnectTimeoutMs, 5_000);
+  assert.equal(untrusted.maxRetryDelayMs, 12_000);
+
+  const trusted = await loadHostStreamOptions({ cwd, agentDir, projectTrusted: true });
+  assert.equal(trusted.transport, "sse");
+  assert.equal(trusted.timeoutMs, 15_000);
+  assert.equal(trusted.websocketConnectTimeoutMs, 5_000);
+  assert.equal(trusted.maxRetryDelayMs, 12_000);
+
+  writeFileSync(join(agentDir, "settings.json"), "{not-valid-json");
+  const broken = await loadHostStreamOptions({ cwd, agentDir, projectTrusted: false });
+  assert.equal(broken.transport, "auto");
+  assert.equal(broken.timeoutMs, DEFAULT_HTTP_IDLE_TIMEOUT_MS);
+});
+
+test("role sessions are scoped to a host and physical model, bounded, and cleaned up independently", () => {
+  const a = {provider: "p", id: "model"};
+  const b = {...a, id: "next"};
+  const longHostId = "session-" + "x".repeat(120);
+  const plannerLong = formatRoleSessionId(longHostId, "planner", a);
+  const executorLong = formatRoleSessionId(longHostId, "executor", a);
+  assert.ok(plannerLong.length <= MAX_SESSION_ID_LENGTH);
+  assert.ok(executorLong.length <= MAX_SESSION_ID_LENGTH);
+  assert.notEqual(plannerLong, executorLong);
+  assert.equal(plannerLong, formatRoleSessionId(` ${longHostId} `, "planner", {...a}));
+  assert.notEqual(plannerLong, formatRoleSessionId(longHostId, "planner", b));
+  assert.notEqual(plannerLong, formatRoleSessionId(longHostId, "planner", {...a, provider: "other"}));
+
+  const cleaned = [];
+  const cleanupFn = id => {
+    cleaned.push(id);
+    if (id.includes(":p:")) throw new Error("ignore cleanup failure");
+  };
+
+  const pool = new RoleSessionPool();
+  const p1 = pool.sessionIdFor("planner", a, "sess-1", cleanupFn);
+  const e1 = pool.sessionIdFor("executor", a, "sess-1", cleanupFn);
+  assert.deepEqual(p1, { sessionId: formatRoleSessionId("sess-1", "planner", a), ephemeral: false });
+  assert.deepEqual(pool.sessionIdFor("planner", {...a}, "sess-1", cleanupFn), p1);
+  assert.deepEqual(e1, { sessionId: formatRoleSessionId("sess-1", "executor", a), ephemeral: false });
+  assert.deepEqual(new Set(pool.activeSessionIds()), new Set([p1.sessionId, e1.sessionId]));
+  assert.deepEqual(cleaned, []);
+
+  // A model change releases only the switched role, even when cleanup throws.
+  const p2 = pool.sessionIdFor("planner", b, "sess-1", cleanupFn);
+  assert.notEqual(p2.sessionId, p1.sessionId);
+  assert.deepEqual(cleaned, [p1.sessionId]);
+  assert.deepEqual(pool.sessionIdFor("executor", a, "sess-1", cleanupFn), e1);
+  assert.deepEqual(new Set(pool.activeSessionIds()), new Set([p2.sessionId, e1.sessionId]));
+
+  // Switching host sessions releases both remaining pooled roles.
+  const pNext = pool.sessionIdFor("planner", b, "sess-2", cleanupFn);
+  assert.notEqual(pNext.sessionId, p2.sessionId);
+  assert.deepEqual(new Set(cleaned), new Set([p1.sessionId, p2.sessionId, e1.sessionId]));
+  assert.deepEqual(pool.activeSessionIds(), [pNext.sessionId]);
+
+  pool.cleanup(cleanupFn);
+  assert.deepEqual(pool.activeSessionIds(), []);
+  assert.equal(cleaned.at(-1), pNext.sessionId);
+  const eph1 = pool.sessionIdFor("planner", a, "   ", cleanupFn);
+  const eph2 = pool.sessionIdFor("planner", a, undefined, cleanupFn);
+  assert.equal(eph1.ephemeral, true);
+  assert.equal(eph2.ephemeral, true);
+  assert.ok(eph1.sessionId.length <= MAX_SESSION_ID_LENGTH);
+  assert.notEqual(eph1.sessionId, eph2.sessionId);
+  assert.deepEqual(pool.activeSessionIds(), []);
+});
+
+test("summarizeDiagnostics and summarizeCallDiagnostics compact transport diagnostics without stacks", () => {
+  assert.equal(summarizeDiagnostics(undefined), undefined);
+  assert.equal(summarizeDiagnostics([]), undefined);
+
+  const many = Array.from({ length: 6 }, (_, i) => ({
+    type: i === 0 ? "provider_transport_failure" : `diag_${i}`,
+    timestamp: i,
+    error: { message: `err-${i}: ` + "z".repeat(220), stack: "SECRET_STACK", code: i === 0 ? "ECONNRESET" : undefined },
+    details: i === 0 ? { configuredTransport: "auto", fallbackTransport: "sse", phase: "before_message_stream_start" } : undefined,
+  }));
+  const compact = summarizeDiagnostics(many);
+  assert.equal(compact.length, 4);
+  assert.equal("stack" in compact[0], false);
+  assert.equal(compact[0].type, "provider_transport_failure");
+  assert.equal(compact[0].code, "ECONNRESET");
+  assert.equal(compact[0].fallbackTransport, "sse");
+  assert.ok(compact[0].message.length <= 160);
+
+  assert.equal(summarizeCallDiagnostics([]), undefined);
+  assert.equal(summarizeCallDiagnostics([{ stage: "plan", callIndex: 1, role: "planner", model: "m", input: 1, output: 1, cacheRead: 0, cacheWrite: 0, durationMs: 100, stopReason: "stop" }]), undefined);
+
+  const summary = summarizeCallDiagnostics([
+    {
+      stage: "plan", callIndex: 1, role: "planner", model: "p/p",
+      input: 10, output: 10, cacheRead: 0, cacheWrite: 0,
+      firstEventMs: 63171, durationMs: 67884, stopReason: "toolUse",
+      diagnostics: [compact[0]],
+    },
+    {
+      stage: "review", callIndex: 1, role: "planner", model: "p/p",
+      input: 10, output: 10, cacheRead: 10, cacheWrite: 0,
+      firstEventMs: 1500, durationMs: 2500, stopReason: "toolUse",
+    },
+  ]);
+  assert.deepEqual(summary, {
+    count: 1,
+    fallbacks: 1,
+    fallbackTransport: "sse",
+    latestMessage: compact[0].message,
+    slowestFirstEventMs: 63171,
+  });
+});
+
+test("validated reply previews keep short replies and cap long replies at the tail", () => {
+  assert.equal(capStreamPreview("Complete reply."), "Complete reply.");
+  const longText = "OLD_HEAD\n" + "line-body\n".repeat(500) + "LATEST_TAIL";
+  assert.ok(longText.length > MAX_STREAM_PREVIEW_CHARS);
+  const capped = capStreamPreview(longText);
+  assert.ok(capped.length <= MAX_STREAM_PREVIEW_CHARS + "…\n".length);
+  assert.ok(capped.startsWith("…\n"));
+  assert.ok(capped.endsWith("LATEST_TAIL"));
+  assert.doesNotMatch(capped, /OLD_HEAD/);
+});
+
+test("PlannerThread matches continuity signatures and auto-invalidates on session, model, tool, or history divergence", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orch-planner-sig-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "a.txt"), "AAA");
+
+  const model = { id: "p", api: "fixture", provider: "fixture", input: ["text"], contextWindow: 32000, maxTokens: 4000 };
+  const tools = [{ name: "read", description: "read", parameters: { type: "object" } }];
+  const baseSig = {
+    hostSessionId: "host-1",
+    cwd,
+    plannerModel: "fixture/p",
+    thinkingLevel: "off",
+    systemHash: hashText("SYS"),
+    toolsKey: hashTools(tools),
+  };
+  const u1 = { role: "user", content: "Read a.txt", timestamp: 1 };
+  const assistantTurn1 = {
+    role: "assistant", api: model.api, provider: model.provider, model: model.id,
+    content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.txt" } }],
+    stopReason: "toolUse", usage: emptyUsage(), timestamp: 2,
+  };
+  const readEnv = (id, text) => ({
+    role: "toolResult", toolCallId: "c1", toolName: "read",
+    content: [{ type: "text", text: JSON.stringify({ evidenceId: id, isError: false, output: text }) }],
+    isError: false, timestamp: 3,
+  });
+
+  const thread = new PlannerThread();
+  const prep1 = await thread.prepareTurn({ signature: baseSig, publicHistory: [u1], cwd });
+  assert.equal(prep1.continued, false);
+  assert.equal(prep1.startEvidenceId, 1);
+
+  prepareRoleRequest(model, "SYS", tools, [u1], "HANDOFF", [], prep1.contextState);
+  appendStageExchange(prep1.contextState, [assistantTurn1, readEnv("E1", "AAA")]);
+  const doneAssistant = {
+    role: "assistant", api: model.api, provider: model.provider, model: model.id,
+    content: [{ type: "toolCall", id: "c2", name: "answer_directly", arguments: { answer: "  Answer 1  ", evidence: ["E1"] } }],
+    stopReason: "toolUse", usage: emptyUsage(), timestamp: 4,
+  };
+  const fpA = await targetFileFingerprint(cwd, "a.txt");
+  thread.commitTurn({
+    signature: baseSig,
+    publicHistory: [u1],
+    finalText: "  Answer 1  ",
+    contextState: prep1.contextState,
+    planNextEvidenceId: 2,
+    response: doneAssistant,
+    completionCall: doneAssistant.content[0],
+    completionResult: JSON.stringify({ status: "delivered" }),
+    planReads: [{ tool: "read", targetPath: "a.txt", evidenceId: "E1", fingerprint: fpA, intact: true }],
+    workspaceMutated: false,
+    cwd,
+  });
+  assert.equal(thread.isActive, true);
+
+  // Hash parity on whitespace-trimmed assistant messages
+  const pubAssistant = {
+    role: "assistant", api: model.api, provider: model.provider, model: model.id,
+    content: [{ type: "text", text: "Answer 1" }], stopReason: "stop", usage: emptyUsage(), timestamp: 5,
+  };
+  assert.equal(hashPublicMessage(pubAssistant), hashPublicAssistantText("  Answer 1  "));
+
+  // Every mismatch dimension invalidates continuity cleanly
+  const u2 = { role: "user", content: "Follow up", timestamp: 6 };
+  const mismatchVariants = [
+    { name: "hostSessionId", sig: { ...baseSig, hostSessionId: "host-2" }, hist: [u1, pubAssistant, u2] },
+    { name: "plannerModel", sig: { ...baseSig, plannerModel: "fixture/p2" }, hist: [u1, pubAssistant, u2] },
+    { name: "thinkingLevel", sig: { ...baseSig, thinkingLevel: "high" }, hist: [u1, pubAssistant, u2] },
+    { name: "systemHash", sig: { ...baseSig, systemHash: hashText("SYS2") }, hist: [u1, pubAssistant, u2] },
+    { name: "toolsKey", sig: { ...baseSig, toolsKey: hashText("OTHER_TOOLS") }, hist: [u1, pubAssistant, u2] },
+    { name: "publicHistory (/tree)", sig: baseSig, hist: [u1, { ...pubAssistant, content: [{ type: "text", text: "Branched reply" }] }, u2] },
+    { name: "publicHistory (/compact / length)", sig: baseSig, hist: [u2] },
+  ];
+  for (const variant of mismatchVariants) {
+    // Re-seed using prepCheck -> commit wasn't needed when testing fresh invalidation, so seed via fresh thread
+    const t2 = new PlannerThread();
+    const p1 = await t2.prepareTurn({ signature: baseSig, publicHistory: [u1], cwd });
+    prepareRoleRequest(model, "SYS", tools, [u1], "HANDOFF", [], p1.contextState);
+    appendStageExchange(p1.contextState, [assistantTurn1, readEnv("E1", "AAA")]);
+    t2.commitTurn({
+      signature: baseSig, publicHistory: [u1], finalText: "Answer 1", contextState: p1.contextState,
+      planNextEvidenceId: 2, response: doneAssistant, completionCall: doneAssistant.content[0],
+      completionResult: "{}", planReads: [], workspaceMutated: false, cwd,
+    });
+    const res = await t2.prepareTurn({ signature: variant.sig, publicHistory: variant.hist, cwd });
+    assert.equal(res.continued, false, `expected invalidation on ${variant.name}`);
+    assert.equal(res.startEvidenceId, 1);
+    assert.equal(t2.isActive, false);
+  }
+
+  // Matching continuation succeeds and retains E1
+  const prep2 = await thread.prepareTurn({ signature: baseSig, publicHistory: [u1, pubAssistant, u2], cwd });
+  assert.equal(prep2.continued, true);
+  assert.equal(prep2.startEvidenceId, 2);
+  assert.equal(prep2.staleNotice, undefined);
+  assert.equal(prep2.priorValidReadIds.has("E1"), true);
+});
+
+test("PlannerThread detects equal-length file mutations, evicts stale IDs, and caps tracked files at LRU 64", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orch-planner-stale-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "a.txt"), "AAA");
+  for (let i = 0; i < MAX_TRACKED_FILES + 5; i++) {
+    writeFileSync(join(cwd, `f-${i}.txt`), `v-${i}`);
+  }
+
+  const model = { id: "p", api: "fixture", provider: "fixture", input: ["text"], contextWindow: 32000, maxTokens: 4000 };
+  const sig = {
+    hostSessionId: "s1", cwd, plannerModel: "fixture/p", thinkingLevel: "off",
+    systemHash: hashText("SYS"), toolsKey: hashTools([]),
+  };
+  const thread = new PlannerThread();
+  const u1 = { role: "user", content: "Turn 1", timestamp: 1 };
+  const p1 = await thread.prepareTurn({ signature: sig, publicHistory: [u1], cwd });
+  prepareRoleRequest(model, "SYS", [], [u1], "H", [], p1.contextState);
+
+  const reads = [];
+  const exchanges = [];
+  let evNum = 1;
+  const addRead = async (path, toolName = "read") => {
+    const id = `E${evNum++}`;
+    const call = { type: "toolCall", id: `c-${id}`, name: toolName, arguments: path ? { path } : {} };
+    const assistant = {
+      role: "assistant", api: model.api, provider: model.provider, model: model.id,
+      content: [call], stopReason: "toolUse", usage: emptyUsage(), timestamp: 2,
+    };
+    const tr = {
+      role: "toolResult", toolCallId: call.id, toolName,
+      content: [{ type: "text", text: JSON.stringify({ evidenceId: id, isError: false, output: "ok" }) }],
+      isError: false, timestamp: 3,
+    };
+    appendStageExchange(p1.contextState, [assistant, tr]);
+    exchanges.push(id);
+    const fp = toolName === "read" && path ? await targetFileFingerprint(cwd, path) : undefined;
+    reads.push({ tool: toolName, targetPath: path, evidenceId: id, fingerprint: fp, intact: true });
+    return id;
+  };
+
+  // Seed f-0..f-68 (> 64 files), then read a.txt and grep so f-0..f-5 get LRU-evicted while f-68 and a.txt remain tracked
+  const firstFileId = await addRead("f-0.txt");
+  let recentFileId = "";
+  for (let i = 1; i < MAX_TRACKED_FILES + 5; i++) {
+    recentFileId = await addRead(`f-${i}.txt`);
+  }
+  const aId = await addRead("a.txt");
+  const grepId = await addRead(undefined, "grep");
+
+  const doneCall = { type: "toolCall", id: "done1", name: "answer_directly", arguments: { answer: "OK1" } };
+  const doneResp = { role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [doneCall], stopReason: "toolUse", usage: emptyUsage(), timestamp: 4 };
+  thread.commitTurn({
+    signature: sig, publicHistory: [u1], finalText: "OK1", contextState: p1.contextState,
+    planNextEvidenceId: evNum, response: doneResp, completionCall: doneCall, completionResult: "{}",
+    planReads: reads, workspaceMutated: false, cwd,
+  });
+
+  // f-0.txt was evicted by LRU (64 cap) even before a.txt changed!
+  const a1 = { role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [{ type: "text", text: "OK1" }], stopReason: "stop", usage: emptyUsage(), timestamp: 5 };
+  const u2 = { role: "user", content: "Turn 2", timestamp: 6 };
+  // Overwrite a.txt with same byte length ("AAA" -> "BBB")
+  writeFileSync(join(cwd, "a.txt"), "BBB");
+
+  const p2 = await thread.prepareTurn({ signature: sig, publicHistory: [u1, a1, u2], cwd });
+  assert.equal(p2.continued, true);
+  assert.match(p2.staleNotice ?? "", /Workspace update:.*a\.txt/);
+  assert.equal(p2.priorValidReadIds.has(aId), false, "modified file evidence must be evicted");
+  assert.equal(p2.priorValidReadIds.has(grepId), false, "general read evidence must be cleared on workspace file change");
+  assert.equal(p2.priorValidReadIds.has(firstFileId), false, "oldest file above LRU 64 must be evicted");
+  assert.equal(p2.priorValidReadIds.has(recentFileId), true, "recent unmodified file remains valid");
+});
+
+test("EvidenceLedger(startId) and StageContextState preserve multi-turn prefix and clean overflow roll-over", () => {
+  const ledger = new EvidenceLedger(5);
+  assert.equal(ledger.nextEvidenceId, 5);
+  const isRead = name => name === "read";
+  const prior = new Set(["E2"]);
+  assert.doesNotThrow(() => validateDirectAnswerEvidence([], [], isRead, prior));
+  assert.doesNotThrow(() => validateDirectAnswerEvidence([], ["E2"], isRead, prior));
+  assert.throws(() => validateDirectAnswerEvidence([], ["E99"], isRead, prior), /Cite successful read-only/);
+
+  // Multi-turn pinned anchor & overflow rollover without duplicating current user message
+  const model = { id: "p", api: "fixture", provider: "fixture", input: ["text"], contextWindow: 1200, maxTokens: 200 };
+  const state = createStageContextState();
+  const u1 = { role: "user", content: "Turn 1 user prompt", timestamp: 1 };
+  const r1 = prepareRoleRequest(model, "SYS", [], [u1], "H", [], state, 1200);
+  const t1Prefix = structuredClone(r1.context.messages);
+
+  const a1 = { role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "x" } }], stopReason: "toolUse", usage: emptyUsage(), timestamp: 2 };
+  const tr1 = { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: JSON.stringify({ evidenceId: "E1", isError: false, output: "X".repeat(200) }) }], isError: false, timestamp: 3 };
+  appendStageExchange(state, [a1, tr1]);
+
+  const a1Done = { role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [{ type: "text", text: "Turn 1 answer" }], stopReason: "stop", usage: emptyUsage(), timestamp: 4 };
+  const u2 = { role: "user", content: "Turn 2 unique user message", timestamp: 5 };
+  appendStageUserTurn(state, [u2]);
+
+  const r2 = prepareRoleRequest(model, "SYS", [], [u1, a1Done, u2], "H", [], state, 1200);
+  // Anchor remains u1 and Turn 1 prefix is byte-for-byte identical
+  assert.deepEqual(r2.context.messages.slice(0, t1Prefix.length), t1Prefix);
+
+  // Add a huge Turn 2 exchange to force multi-turn rollover via packFreshPrefix
+  const a2 = { role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [{ type: "toolCall", id: "c2", name: "read", arguments: { path: "y" } }], stopReason: "toolUse", usage: emptyUsage(), timestamp: 6 };
+  const tr2 = { role: "toolResult", toolCallId: "c2", toolName: "read", content: [{ type: "text", text: JSON.stringify({ evidenceId: "E2", isError: false, output: "Y".repeat(3600) }) }], isError: false, timestamp: 7 };
+  appendStageExchange(state, [a2, tr2]);
+
+  const r3 = prepareRoleRequest(model, "SYS", [], [u1, a1Done, u2], "H", [], state, 1200);
+  const serialized = r3.context.messages.filter(m => m.role === "user").map(m => m.content);
+  assert.equal(serialized.filter(c => c === "Turn 2 unique user message").length, 1, "current turn user message must appear exactly once after rollover");
+  assert.equal(r3.intactEvidenceIds.has("E1"), false);
+  assert.equal(r3.intactEvidenceIds.has("E2"), true);
 });

@@ -92,13 +92,24 @@ const zh = {
     retrying: (attempt: number, max: number, reason: string) =>
       `临时错误，正在第 ${attempt}/${max} 次重试 (${reason})`,
     modelWaiting: "等待模型响应",
+    modelThinking: "正在思考",
     modelGenerating: "正在生成",
+    modelReplyReady: "回复已就绪",
     criteriaHeader: "验收条件",
     usageHeader: "角色用量",
     usageRow: (label: string, model: string, calls: number, inp: string, out: string, cache: string, cost: string) =>
       `${label}  ${model} · ${calls} 次 · ${inp}/${out} tok${cache ? ` · 缓存 ${cache}` : ""}${cost ? ` · ${cost}` : ""}`,
     cacheHitRate: (percent: number, hit: string, total: string) =>
       `输入缓存命中率 ${percent}%（${hit} / ${total} tok）`,
+    transportDiagnostics: (count: number, fallbacks: number, fallbackTransport?: string, firstEvent?: string, reason?: string) => {
+      const head = fallbacks > 0
+        ? `传输回退 ×${fallbacks}${fallbackTransport ? ` → ${fallbackTransport}` : ""}`
+        : `传输诊断 ×${count}`;
+      const parts = [head];
+      if (firstEvent) parts.push(`最慢首包 ${firstEvent}`);
+      if (reason) parts.push(reason);
+      return parts.join(" · ");
+    },
     statusLabels: {
       answered: "✓ 规划者已回复",
       accepted: "✓ 已验收",
@@ -121,6 +132,7 @@ const zh = {
     actionInterrupted: "（已中断，结果未知）",
     verifyInterrupted: "中断的操作可能已经产生副作用。请先核对目标和工作区，再决定是否重试。",
     repeatedFailure: (target: string, reason: string) => `${target} 在没有观察到进展时反复失败：${reason}`,
+    commandPageRepeat: "该命令片段已完整保存在当前上下文中。请换一个偏移量继续，或先核对已恢复的目标；不要重复读取同一片段。",
     notAcceptedPrefix: "未通过验收。",
     recentActionsLabel: "最近的工具记录：",
     steeredActionsLabel: "中断前已记录的操作：",
@@ -201,7 +213,9 @@ const zh = {
     interruptedPrevious: "上一次执行中断。请检查已有改动，再发送新要求以继续。",
     retryWorking: (base: string, attempt: number, max: number) => `${base} · 重试 (${attempt}/${max})`,
     modelWaiting: "等待响应",
+    modelThinking: "正在思考",
     modelGenerating: "正在生成",
+    modelReplyReady: "回复已就绪",
   },
   profile: {
     unavailableModel: (role: string, id: string) => `${role} 模型不可用或不在当前模型范围内：${id}。请检查 /login 或 /scoped-models。`,
@@ -266,13 +280,24 @@ const en: typeof zh = {
     retrying: (attempt: number, max: number, reason: string) =>
       `Transient error, retry ${attempt}/${max} (${reason})`,
     modelWaiting: "Waiting for model response",
+    modelThinking: "Thinking",
     modelGenerating: "Generating",
+    modelReplyReady: "Reply ready",
     criteriaHeader: "Acceptance Criteria",
     usageHeader: "Role Usage",
     usageRow: (label: string, model: string, calls: number, inp: string, out: string, cache: string, cost: string) =>
       `${label}  ${model} · ${calls} calls · ${inp}/${out} tok${cache ? ` · cache ${cache}` : ""}${cost ? ` · ${cost}` : ""}`,
     cacheHitRate: (percent: number, hit: string, total: string) =>
       `Input cache hit rate ${percent}% (${hit} / ${total} tok)`,
+    transportDiagnostics: (count: number, fallbacks: number, fallbackTransport?: string, firstEvent?: string, reason?: string) => {
+      const head = fallbacks > 0
+        ? `Transport fallback ×${fallbacks}${fallbackTransport ? ` → ${fallbackTransport}` : ""}`
+        : `Transport diagnostics ×${count}`;
+      const parts = [head];
+      if (firstEvent) parts.push(`slowest first event ${firstEvent}`);
+      if (reason) parts.push(reason);
+      return parts.join(" · ");
+    },
     statusLabels: {
       answered: "✓ Answered by planner",
       accepted: "✓ Accepted",
@@ -295,6 +320,7 @@ const en: typeof zh = {
     actionInterrupted: " (interrupted; outcome unknown)",
     verifyInterrupted: "Interrupted operations may have taken effect. Check their targets and the workspace before retrying.",
     repeatedFailure: (target: string, reason: string) => `${target} failed repeatedly without observed progress: ${reason}`,
+    commandPageRepeat: "That interrupted-command slice is already fully present in this context. Read a different offset, or check the recovered target; do not fetch the same slice again.",
     notAcceptedPrefix: "Not accepted. ",
     recentActionsLabel: "Recent tool records: ",
     steeredActionsLabel: "Operations recorded before interruption: ",
@@ -375,7 +401,9 @@ const en: typeof zh = {
     interruptedPrevious: "Previous execution was interrupted. Inspect existing workspace changes and send a new message to continue.",
     retryWorking: (base: string, attempt: number, max: number) => `${base} · retry (${attempt}/${max})`,
     modelWaiting: "waiting",
+    modelThinking: "thinking",
     modelGenerating: "generating",
+    modelReplyReady: "reply ready",
   },
   profile: {
     unavailableModel: (role: string, id: string) => `${role} model unavailable or out of scope: ${id}. Check /login or /scoped-models.`,

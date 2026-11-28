@@ -1,5 +1,6 @@
-import type { Usage } from "@earendil-works/pi-ai";
+import type { AssistantMessageDiagnostic, Usage } from "@earendil-works/pi-ai";
 import type { Review } from "./contracts.ts";
+import { clipOneLine } from "./format.ts";
 import { t } from "./i18n.ts";
 import type { Role } from "./profile.ts";
 
@@ -12,13 +13,31 @@ export type Operation = {
   state?: "running" | "interrupted";
   /** Exact destination of an interrupted dispatch, separate from the display target. */
   interruptedTarget?: string;
+  /** Original shell command of an interrupted dispatch. Read-only handoff data, not a receipt or display label. */
+  interruptedCommand?: string;
 };
 export type BudgetInfo = { model: string; estimatedInput: number; contextWindow: number };
 export type RetryInfo = { attempt: number; maxAttempts: number; reason: string };
-export type ModelPhase = "waiting" | "generating";
+export type ModelPhase = "waiting" | "thinking" | "generating";
 export type ModelState = { phase: ModelPhase; startedAt: number };
+export const MAX_STREAM_PREVIEW_CHARS = 4000;
 export type Totals = Record<Role, { model: string; calls: number; usage: Usage }>;
 export type CacheHitSummary = { cacheRead: number; totalInput: number; ratio: number; percent: number };
+export type CallDiagnostic = {
+  type: string;
+  message?: string;
+  code?: string | number;
+  configuredTransport?: string;
+  fallbackTransport?: string;
+  phase?: string;
+};
+export type CallDiagnosticsSummary = {
+  count: number;
+  fallbacks: number;
+  fallbackTransport?: string;
+  latestMessage?: string;
+  slowestFirstEventMs?: number;
+};
 export type CallMetric = {
   stage: Stage;
   callIndex: number;
@@ -31,6 +50,7 @@ export type CallMetric = {
   firstEventMs?: number;
   durationMs: number;
   stopReason: string;
+  diagnostics?: CallDiagnostic[];
 };
 
 export type Activity = {
@@ -48,6 +68,8 @@ export type Activity = {
   currentBudget?: BudgetInfo;
   retrying?: RetryInfo;
   modelState?: ModelState;
+  /** A bounded preview of a fully completed, validated reply, never of draft stream events. */
+  streamingPreview?: string;
 };
 
 export type FinishedDetails = {
@@ -123,6 +145,71 @@ export function summarizeTotalsCacheHit(totals?: Totals): CacheHitSummary | unde
   });
 }
 
+/** Compact provider stream/transport diagnostics for persistence without retaining large stacks. */
+export function summarizeDiagnostics(
+  diagnostics?: readonly AssistantMessageDiagnostic[],
+): CallDiagnostic[] | undefined {
+  if (!diagnostics?.length) return undefined;
+  const out: CallDiagnostic[] = [];
+  for (const item of diagnostics.slice(0, 4)) {
+    const details = item.details && typeof item.details === "object" && !Array.isArray(item.details)
+      ? item.details as Record<string, unknown>
+      : undefined;
+    const entry: CallDiagnostic = {
+      type: clipOneLine(String(item.type || "diagnostic"), 64),
+    };
+    if (item.error?.message) entry.message = clipOneLine(item.error.message, 160);
+    if (typeof item.error?.code === "string" || typeof item.error?.code === "number") entry.code = item.error.code;
+    if (typeof details?.configuredTransport === "string") {
+      entry.configuredTransport = clipOneLine(details.configuredTransport, 32);
+    }
+    if (typeof details?.fallbackTransport === "string") {
+      entry.fallbackTransport = clipOneLine(details.fallbackTransport, 32);
+    }
+    if (typeof details?.phase === "string") {
+      entry.phase = clipOneLine(details.phase, 64);
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+export function summarizeCallDiagnostics(
+  callMetrics?: readonly CallMetric[],
+): CallDiagnosticsSummary | undefined {
+  if (!callMetrics?.length) return undefined;
+  let count = 0;
+  let fallbacks = 0;
+  let fallbackTransport: string | undefined;
+  let latestMessage: string | undefined;
+  let slowestFirstEventMs: number | undefined;
+  for (const metric of callMetrics) {
+    const items = metric.diagnostics;
+    if (!items?.length) continue;
+    count += items.length;
+    if (typeof metric.firstEventMs === "number" && Number.isFinite(metric.firstEventMs)) {
+      slowestFirstEventMs = slowestFirstEventMs === undefined
+        ? metric.firstEventMs
+        : Math.max(slowestFirstEventMs, metric.firstEventMs);
+    }
+    for (const diag of items) {
+      if (diag.fallbackTransport) {
+        fallbacks++;
+        fallbackTransport = diag.fallbackTransport;
+      }
+      if (diag.message) latestMessage = diag.message;
+    }
+  }
+  if (!count) return undefined;
+  return {
+    count,
+    fallbacks,
+    ...(fallbackTransport ? { fallbackTransport } : {}),
+    ...(latestMessage ? { latestMessage } : {}),
+    ...(slowestFirstEventMs !== undefined ? { slowestFirstEventMs } : {}),
+  };
+}
+
 /** Resolve the stage where an orchestration stopped, supporting legacy persisted records without `stage`. */
 export function resolveStoppedStage(details: WorkflowDetails): Stage {
   if ("stage" in details && details.stage) return details.stage;
@@ -150,4 +237,12 @@ export function resolveStageStates(details: WorkflowDetails): StageStates {
   if (stopped === "plan") return { plan: terminal, execute: "pending", review: "pending" };
   if (stopped === "execute") return { plan: "done", execute: terminal, review: "pending" };
   return { plan: "done", execute: "done", review: terminal };
+}
+
+export function capStreamPreview(raw: string): string {
+  if (raw.length <= MAX_STREAM_PREVIEW_CHARS) return raw;
+  let tail = raw.slice(-MAX_STREAM_PREVIEW_CHARS);
+  const nl = tail.indexOf("\n");
+  if (nl > 0 && nl < 160) tail = tail.slice(nl + 1);
+  return "…\n" + tail;
 }

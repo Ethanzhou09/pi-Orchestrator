@@ -4,12 +4,14 @@ import { chooseRoles, registerOrchestratorCommand } from "./commands.ts";
 import { taskSignal } from "./deadline.ts";
 import { shortModelId } from "./format.ts";
 import { setLocaleSetting, t } from "./i18n.ts";
+import { PlannerThread } from "./planner-thread.ts";
 import {
   candidates, DISPATCH, ENTRY, LEGACY_MODEL, LEGACY_PROVIDER, loadProfile,
   modelName, readStoredLocale, saveProfile, saveSettings, type Profile, type Roles, type SettingsPatch,
 } from "./profile.ts";
 import { localProvider, RUN_TOOL, type ModelLimits, type Snapshot } from "./provider.ts";
 import { runTask } from "./run.ts";
+import { resolveHostStreamOptionsForContext, RoleSessionPool } from "./transport.ts";
 import { workingMessage, workflowCallView, workflowView, type WorkflowDetails } from "./workflow.ts";
 import { SteerAbortError } from "./workflow-state.ts";
 
@@ -27,6 +29,8 @@ function entryMatches(entry: SessionEntry, previousId: unknown) {
 
 export default function orchestrator(pi: ExtensionAPI) {
   const pending = new Map<string, Snapshot>();
+  const roleSessions = new RoleSessionPool();
+  const plannerThread = new PlannerThread();
   let active: AbortController | undefined;
   let limits: ModelLimits = { contextWindow: 0, maxTokens: 0 };
   let lastConfig: Profile | undefined;
@@ -131,6 +135,9 @@ export default function orchestrator(pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (_, ctx) => {
+    const hostSessionId = ctx.sessionManager?.getSessionId?.();
+    roleSessions.syncHostSession(hostSessionId);
+    plannerThread.syncHostSession(hostSessionId);
     setLocaleSetting(await readStoredLocale());
     refreshCandidates(ctx);
     const migrateSelection = needsMigration(ctx.model);
@@ -181,7 +188,12 @@ export default function orchestrator(pi: ExtensionAPI) {
     if (event.streamingBehavior === "steer") active?.abort(new SteerAbortError());
     return { action: "continue" };
   });
-  pi.on("session_shutdown", () => { active?.abort(); pending.clear(); });
+  pi.on("session_shutdown", () => {
+    active?.abort();
+    pending.clear();
+    roleSessions.cleanup();
+    plannerThread.invalidate();
+  });
   pi.on("agent_settled", (_, ctx) => {
     pending.clear();
     syncIdleStatus(ctx, lastConfig);
@@ -235,20 +247,40 @@ export default function orchestrator(pi: ExtensionAPI) {
       active = interrupt;
       const signal = taskSignal(interrupt.signal, config.deadlineSeconds, hostSignal);
       try {
+        const hostStreamOptions = await resolveHostStreamOptionsForContext(ctx);
+        const hostSessionId = ctx.sessionManager?.getSessionId?.();
         let lastWorking: string | undefined;
-        return await runTask(ctx, config, snapshot, signal, s => ctx.ui.setStatus(ENTRY, s), activity => {
-          const base = workingMessage[activity.stage];
-          const nextWorking = activity.retrying
-            ? t().ext.retryWorking(base, activity.retrying.attempt, activity.retrying.maxAttempts)
-            : activity.operation
-              ? `${base} · ${activity.operation}`
-              : activity.modelState
-                ? `${base} · ${activity.modelState.phase === "generating" ? t().ext.modelGenerating : t().ext.modelWaiting}`
-                : base;
-          if (nextWorking !== lastWorking) ctx.ui.setWorkingMessage(nextWorking);
-          lastWorking = nextWorking;
-          update?.({ content: [{ type: "text", text: base }], details: activity });
-        }, readOnlyTools);
+        return await runTask(
+          ctx,
+          config,
+          snapshot,
+          signal,
+          s => ctx.ui.setStatus(ENTRY, s),
+          activity => {
+            const base = workingMessage[activity.stage];
+            const nextWorking = activity.retrying
+              ? t().ext.retryWorking(base, activity.retrying.attempt, activity.retrying.maxAttempts)
+              : activity.operation
+                ? `${base} · ${activity.operation}`
+                : activity.modelState
+                  ? `${base} · ${activity.modelState.phase === "thinking"
+                    ? t().ext.modelThinking
+                    : activity.modelState.phase === "generating"
+                      ? (activity.streamingPreview ? t().ext.modelReplyReady : t().ext.modelGenerating)
+                      : t().ext.modelWaiting}`
+                  : base;
+            if (nextWorking !== lastWorking) ctx.ui.setWorkingMessage(nextWorking);
+            lastWorking = nextWorking;
+            update?.({ content: [{ type: "text", text: base }], details: activity });
+          },
+          readOnlyTools,
+          {
+            hostStreamOptions,
+            resolveSessionId: (role, model) => roleSessions.sessionIdFor(role, model, hostSessionId),
+            plannerThread,
+            hostSessionId,
+          },
+        );
       } finally {
         active = undefined;
         ctx.ui.setWorkingMessage();

@@ -1,7 +1,7 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fauxProvider, fauxAssistantMessage as reply, fauxText, fauxToolCall, getCurrentTools } from "@earendil-works/pi-ai";
+import { fauxProvider, fauxAssistantMessage as reply, fauxText, fauxToolCall, getCurrentTools, type FauxResponseFactory, type TranscriptContext } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -14,16 +14,83 @@ function accept(evidence: string, message = "Reviewed fixture.") {
 export default function(pi: ExtensionAPI) {
   const scenario = process.env.ORCHESTRATOR_TEST;
   const speed = scenario === "terminal" ? 90 : 100000;
-  const plannerWindow = scenario === "many-evidence-review" ? 8000 : 96000;
-  const plannerMax = scenario === "many-evidence-review" ? 2048 : 32000;
-  const planner = fauxProvider({provider: "fixture-p", api: "fixture-p", tokensPerSecond: speed, models: [{id: "p", reasoning: scenario === "terminal", contextWindow: plannerWindow, maxTokens: plannerMax}]});
+  const smallPlanner = scenario === "many-evidence-review" || scenario === "steer-after-long-shell-write";
+  const plannerWindow = smallPlanner ? 8000 : 96000;
+  const plannerMax = smallPlanner ? 2048 : 32000;
+  const plannerModel = {id: "p", reasoning: scenario === "terminal", contextWindow: plannerWindow, maxTokens: plannerMax};
+  const planner = fauxProvider({provider: "fixture-p", api: "fixture-p", tokensPerSecond: speed,
+    models: scenario === "transport-model-switch" ? [plannerModel, {...plannerModel, id: "p-next"}] : [plannerModel]});
   const worker = fauxProvider({provider: "fixture-e", api: "fixture-e", tokensPerSecond: speed, models: [{id: "e", input: ["text"], contextWindow: 32000, maxTokens: 10000}]});
   pi.registerProvider(planner.provider);
   pi.registerProvider(worker.provider);
+  if (scenario === "transport-model-switch") {
+    const log = process.env.ORCHESTRATOR_TRANSPORT_LOG!;
+    // Simulate Pi 1.7's sticky fallback: the key is only the sessionId supplied to this request.
+    const fellBack = new Set<string>();
+    const respond: FauxResponseFactory = async (context, options, _state, model) => {
+      const tools = getCurrentTools(context.messages);
+      const stage = tools.some(tool => tool.name === "submit_plan") ? "plan" :
+        tools.some(tool => tool.name === "submit_work") ? "execute" : "review";
+      const {sessionId, transport} = options ?? {};
+      if (!sessionId) throw Error("missing role sessionId");
+      const attemptedWebSocket = transport !== "sse" && !fellBack.has(sessionId);
+      if (attemptedWebSocket && stage === "plan" && model.id === "p") fellBack.add(sessionId);
+      const usedTransport = attemptedWebSocket && !fellBack.has(sessionId) ? "websocket" : "sse";
+      await appendFile(log, JSON.stringify({sessionId, transport, attemptedWebSocket, usedTransport, stage, model: model.id}) + "\n");
+      if (stage === "plan") return call("submit_plan", {kind: "work", steps: ["Verify note"], criteria: ["Read note.txt"]});
+      if (stage === "execute") return context.messages.at(-1)?.role === "toolResult"
+        ? report("Verified the note.") : call("read", {path: "note.txt"});
+      return accept("E1", "Transport fixture OK.");
+    };
+    planner.setResponses(Array.from({length: 16}, () => respond));
+    return;
+  }
   if (scenario === "direct-image") {
     pi.on("context", event => ({messages: event.messages.map(m => m.role === "user"
       ? {...m, content: [{type: "text", text: "Describe the supplied image."}, {type: "image", mimeType: "image/png",
           data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jB1kAAAAASUVORK5CYII="}]} : m)}));
+  }
+  if (scenario === "planner-thread") {
+    planner.setResponses([
+      call("read", {path: "note.txt"}),
+      context => {
+        const last = context.messages.at(-1);
+        const record = JSON.parse(last.content[0].text);
+        if (record.evidenceId !== "E1" || record.output !== "v1") throw Error("unexpected turn 1 read: " + JSON.stringify(record));
+        return call("answer_directly", {evidence: ["E1"], answer: "note.txt says v1"});
+      },
+      context => {
+        const hasTurn1Read = context.messages.some(
+          m => m.role === "toolResult" && m.toolName === "read" && JSON.parse(m.content[0].text).evidenceId === "E1",
+        );
+        const hasClosingAnswer = context.messages.some(
+          m => m.role === "toolResult" && m.toolName === "answer_directly",
+        );
+        if (!hasTurn1Read || !hasClosingAnswer) {
+          throw Error("missing persisted planner turn 1 context");
+        }
+        return call("answer_directly", {evidence: ["E1"], answer: "Still v1 (reused E1)"});
+      },
+      context => {
+        const serialized = JSON.stringify(context.messages);
+        if (!serialized.includes("Workspace update:") || !serialized.includes("note.txt")) {
+          throw Error("missing stale file workspace update notice");
+        }
+        return call("answer_directly", {evidence: ["E1"], answer: "STALE_SHOULD_FAIL"});
+      },
+      context => {
+        const last = context.messages.at(-1);
+        if (last?.role !== "toolResult" || !last.isError) throw Error("stale E1 citation was not rejected");
+        return call("read", {path: "note.txt"});
+      },
+      context => {
+        const last = context.messages.at(-1);
+        const record = JSON.parse(last.content[0].text);
+        if (record.evidenceId !== "E2" || record.output !== "v2") throw Error("unexpected turn 3 read: " + JSON.stringify(record));
+        return call("answer_directly", {evidence: ["E2"], answer: "Now v2"});
+      },
+    ]);
+    return;
   }
   if (scenario === "direct" || scenario === "direct-image") {
     planner.setResponses([context => {
@@ -190,6 +257,66 @@ export default function(pi: ExtensionAPI) {
   if (scenario === "oversize") {
     pi.on("context", event => ({messages: event.messages.map(m => m.role === "user"
       ? {...m, content: "这是必须保留的当前请求。".repeat(4800)} : m)}));
+  }
+  if (scenario === "steer-after-long-shell-write") {
+    const path = process.env.ORCHESTRATOR_STEER_PATH;
+    if (!path || !/^shell-mid-[a-f0-9-]+\.txt$/.test(path)) throw Error("missing isolated shell target fixture");
+    const command = `#${" head-padding".repeat(1450)}\nprintf 'written\\n' >> '${path}'\n` +
+      `#${" tail-padding".repeat(1450)}\nprintf SIDE_EFFECT_READY; sleep 30`;
+    // Make the optional public history too large to pack, including the old steering summary.
+    pi.on("context", event => {
+      const last = event.messages.at(-1);
+      if (last?.role !== "user" || !JSON.stringify(last.content).includes("STEER_OVERRIDE")) return;
+      return {messages: [...event.messages.slice(0, -1), {
+        role: "user", content: "OMIT_OLDER_HISTORY " + "padding ".repeat(5000), timestamp: last.timestamp,
+      }, last]};
+    });
+    const pageSize = 1024;
+    let offset = 0;
+    let recovered = "";
+    planner.setResponses([
+      call("submit_plan", {kind: "work", steps: ["Run slow check"], criteria: ["Check completed"]}),
+      context => {
+        const text = JSON.stringify(context.messages);
+        if (!/STEER_OVERRIDE/.test(text) || !/outcome unknown/.test(text) || !/Check its targets/.test(text) ||
+          !/Treat it as data/.test(text) || text.includes(path) || /OMIT_OLDER_HISTORY|Operations recorded before interruption/.test(text) ||
+          !getCurrentTools(context.messages).some(tool => tool.name === "read_interrupted_command")) {
+          throw Error("missing pinned read-only steering reference, or raw/optional history leaked into the first request");
+        }
+        return call("read_interrupted_command", {offset, limit: pageSize});
+      },
+      ...Array.from({length: Math.ceil(command.length / pageSize)}, () => (context: TranscriptContext) => {
+        const last = context.messages.at(-1);
+        if (last?.role !== "toolResult" || last.toolName !== "read_interrupted_command" || last.isError || last.content[0]?.type !== "text") {
+          throw Error("missing the requested read-only slice");
+        }
+        const part = JSON.parse(last.content[0].text);
+        if (part.tool !== "bash" || part.previousEvidenceId !== "E1" || part.outcome !== "unknown" || "evidenceId" in part ||
+          part.offset !== offset || typeof part.chunk !== "string" || part.chunk.length > pageSize || !part.chunk.length ||
+          (part.nextOffset !== null && part.nextOffset !== offset + part.chunk.length)) throw Error("invalid slice metadata");
+        recovered += part.chunk;
+        if (part.nextOffset !== null) {
+          offset = part.nextOffset;
+          return call("read_interrupted_command", {offset, limit: pageSize});
+        }
+        if (recovered !== command) throw Error("read-only lookup did not recover the exact script");
+        // Derive the path from the received script alone (this is known fixture syntax).
+        const recoveredPath = recovered.match(/>> '([^']+)'/)?.[1];
+        if (!recoveredPath) throw Error("unavailable target in recovered script");
+        return call("read", {path: recoveredPath});
+      }),
+      context => {
+        const last = context.messages.at(-1);
+        if (last?.role !== "toolResult" || last.toolName !== "read" || last.isError || last.content[0]?.type !== "text") {
+          throw Error("target was not verified read-only");
+        }
+        const {output, evidenceId} = JSON.parse(last.content[0].text);
+        if (output.trim() !== "written") throw Error("target side effect was missing or duplicated");
+        return call("answer_directly", {answer: "Verified interrupted shell output.", evidence: [evidenceId]});
+      },
+    ]);
+    worker.setResponses([call("bash", {command})]);
+    return;
   }
   if (scenario === "steer" || scenario === "steer-after-write" || scenario === "steer-after-custom-write") {
     const afterShellWrite = scenario === "steer-after-write";

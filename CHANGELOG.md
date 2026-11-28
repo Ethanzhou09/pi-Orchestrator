@@ -13,6 +13,8 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - Record dispatched side-effecting tools once, with an unknown outcome on interruption; give the next steering turn exact paths and URLs separately from shortened display labels.
 - Keep an incremental stage transcript and release compacted or evicted payloads, including old images, without dropping the latest call/result exchange.
 - Require exact, current-revision successful shell receipts for bound commands without treating quoted UI labels as commands.
+- Stop repeated reads of the same already-visible interrupted-command slice from looping the plan stage forever under an unlimited deadline: a first idle repeat warns, a sustained one collapses the stage to completion tools. Distinct pages and slices that packing already dropped stay allowed, so recovering a long interrupted shell script still works. Lookup slices never become workspace evidence.
+- Keep rejected reply drafts out of every TUI/Activity update when a valid-looking answer gains another tool call or the stream fails, while still reporting the model phase and the validated final reply.
 
 ## [0.1.1] - 2026-11-28
 
