@@ -252,16 +252,22 @@ sequenceDiagram
 
 | 模块 | 职责 |
 | --- | --- |
-| [`src/extension.ts`](src/extension.ts) | 注册虚拟模型 `orchestrator`、本地适配器、`/orchestrator` 命令与自动补全、CLI 标志、转向/关闭钩子、状态栏及 `orchestrate_run` 工具 |
+| [`src/extension.ts`](src/extension.ts) | 注册虚拟模型 `orchestrator`、本地适配器、CLI 标志、转向/关闭钩子、状态栏及 `orchestrate_run` 工具 |
+| [`src/commands.ts`](src/commands.ts) | `/orchestrator` 斜杠命令解析、子命令路由（`status`、`swap`、`config`）、自动补全及角色选择流程 |
 | [`src/provider.ts`](src/provider.ts) | 确定性本地流适配器、会话快照提取（含 `steered` 中断上下文注入）与 `runId` / `toolCallId` 严格配对 |
-| [`src/run.ts`](src/run.ts) | 三阶段状态机（`plan` / `execute` / `review`）、证据与修订账本、只读循环保护、`429`/`5xx` 退避重试、转向中止与用量统计 |
+| [`src/run.ts`](src/run.ts) | 三阶段编排主线（`plan` / `execute` / `review` / `repair`）、完成工具校验、转向与超时处理及用量统计 |
+| [`src/workflow-state.ts`](src/workflow-state.ts) | 纯净工作流状态类型、`Usage` 汇总、`SteerAbortError` 与确定性阶段进度条状态解析 |
+| [`src/criteria.ts`](src/criteria.ts) | 轻量级验收条件匹配（`findCriterionCheck`）、关键词提取与“通过态/证据引用”分离解析 |
+| [`src/evidence.ts`](src/evidence.ts) | `EvidenceLedger`、`ReadLoopTracker`、工作区变更修订递增与 `checkReview` |
+| [`src/retry.ts`](src/retry.ts) | 临时流错误/异常判定与有界退避重试器（`callModelWithRetry`） |
+| [`src/workspace.ts`](src/workspace.ts) | 支持 Git 与受限目录遍历的 `workspaceFingerprint`，用于检测任意工具对工作区的变更 |
 | [`src/context.ts`](src/context.ts) | 分角色 Token 估算、溢出缩容重打包、早期工具结果压缩及历史证据索引保留 |
 | [`src/contracts.ts`](src/contracts.ts) | `answer_directly`、`submit_plan`、`submit_work`、`finish_review` 的 TypeBox 参数契约 |
-| [`src/profile.ts`](src/profile.ts) | 候选模型解析、角色与思考级别校验、原子化写入 `orchestrator.json` 及运行参数更新 |
+| [`src/profile.ts`](src/profile.ts) | 纯函数式候选模型解析、角色互换与校验、原子化写入 `orchestrator.json` 及运行参数更新 |
 | [`src/picker.ts`](src/picker.ts) | 交互式双列 TUI 选择器（支持独立模糊搜索、思考级别切换、能力价格展示、`Ctrl+X` 互换及鼠标操作） |
 | [`src/workflow.ts`](src/workflow.ts) | 响应式 TUI 渲染器（`workflowCallView` 与 `workflowView`），展示阶段进度条、嵌套工具日志、验收矩阵与分角色费用 |
 | [`src/i18n.ts`](src/i18n.ts) | 系统语言自动识别与中英文双语界面文案目录 |
-| [`src/format.ts`](src/format.ts) | Token 数量、美元费用、耗时与短模型名的统一格式化工具 |
+| [`src/format.ts`](src/format.ts) | Token 数量、美元费用、耗时、短模型名与文本截断的统一工具 |
 
 ---
 

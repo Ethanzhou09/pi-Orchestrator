@@ -7,9 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { resolveStageStates } from "../src/workflow-state.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-for (const scenario of ["direct", "direct-image", "architecture", "read-loop", "grep-loop", "missing-file-clarify", "project-analysis", "long-task", "legacy-call-limit", "many-evidence-review", "inspected", "mixed", "success", "en-success", "auto-locale-en", "historical-image", "repair", "shell-mutation", "transient-retry", "long-review", "non-consecutive-corrections", "denied", "en-denied", "print", "windows", "oversize"]) {
+for (const scenario of ["direct", "direct-image", "plan-error", "architecture", "read-loop", "grep-loop", "missing-file-clarify", "project-analysis", "long-task", "legacy-call-limit", "many-evidence-review", "inspected", "mixed", "success", "en-success", "auto-locale-en", "historical-image", "repair", "shell-mutation", "transient-retry", "long-review", "non-consecutive-corrections", "denied", "en-denied", "print", "windows", "oversize"]) {
   test("Pi: " + scenario, t => {
     const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-"));
     t.after(() => rmSync(cwd, {recursive: true, force: true}));
@@ -69,7 +70,17 @@ for (const scenario of ["direct", "direct-image", "architecture", "read-loop", "
           ["Orchestrator · Analyze request", "Orchestrator → Executor · Assign task", "Executor → Orchestrator · Submit for review"],
         );
       }
-      if (scenario === "repair") assert.match(transitions[3].timeline.at(-1).messages[0], /WRONG/);
+      if (scenario === "repair") {
+        assert.match(transitions[3].timeline.at(-1).messages[0], /WRONG/);
+        assert.equal(transitions[3].repairRound, 1);
+        assert.deepEqual(result.details.timeline.map(n => n.stage), ["plan", "execute", "review", "execute", "review"]);
+        assert.equal(result.details.stage, "review");
+        assert.equal(result.details.repairRounds, 1);
+      }
+      if (scenario === "success") {
+        assert.ok(updates.some(u => u.modelState?.phase === "waiting"));
+        assert.ok(updates.some(u => u.modelState?.phase === "generating"));
+      }
       assert.ok(updates.some(u => u.operation === "write sample.txt" && u.stage === "execute"));
       assert.deepEqual(result.details.timeline, transitions.at(-1).timeline);
     }
@@ -100,6 +111,7 @@ for (const scenario of ["direct", "direct-image", "architecture", "read-loop", "
       assert.equal(result.details.totals.planner.calls, 3);
       assert.equal(result.details.totals.executor.calls, 0);
       assert.deepEqual(result.details.operations.map(op => op.target), ["src/extension.ts", "src/run.ts"]);
+      assert.deepEqual(result.details.nodeOperationCounts, [2]);
       return;
     }
     if (analysis) {
@@ -124,6 +136,18 @@ for (const scenario of ["direct", "direct-image", "architecture", "read-loop", "
       assert.deepEqual(result.details.operations, []);
       return;
     }
+    if (scenario === "plan-error") {
+      assert.equal(result.details.status, "partial");
+      assert.equal(result.details.stage, "plan");
+      assert.equal(result.details.timeline.length, 1);
+      assert.equal(result.details.timeline[0].stage, "plan");
+      assert.equal(result.details.totals.planner.calls, 1);
+      assert.equal(result.details.totals.executor.calls, 0);
+      assert.deepEqual(resolveStageStates(result.details), {plan: "warn", execute: "pending", review: "pending"});
+      assert.match(publicText, /401 Unauthorized/);
+      assert.equal(existsSync(join(cwd, "sample.txt")), false);
+      return;
+    }
     if (scenario === "oversize") {
       assert.equal(result.details.status, "partial");
       assert.equal(result.details.totals.planner.calls, 1);
@@ -138,6 +162,14 @@ for (const scenario of ["direct", "direct-image", "architecture", "read-loop", "
       assert.equal(result.details.totals.planner.calls, 3);
       assert.equal(result.details.totals.executor.calls, 20);
       assert.equal(result.details.operations.filter(op => op.target === "checklist.txt" && !op.error).length, 18);
+      const execMetrics = result.details.callMetrics.filter(c => c.stage === "execute");
+      const reviewMetrics = result.details.callMetrics.filter(c => c.stage === "review");
+      assert.equal(execMetrics.length, 20);
+      assert.equal(execMetrics[0].callIndex, 1);
+      assert.equal(execMetrics[0].cacheRead, 0);
+      assert.ok(execMetrics.slice(1).every(c => c.cacheRead > 0));
+      assert.equal(reviewMetrics[0].cacheRead, 0);
+      assert.ok(result.details.callMetrics.every(c => typeof c.durationMs === "number" && typeof c.firstEventMs === "number"));
     }
     if (scenario === "many-evidence-review") {
       assert.equal(result.details.status, "accepted", publicText);
@@ -159,6 +191,12 @@ for (const scenario of ["direct", "direct-image", "architecture", "read-loop", "
       assert.equal(readFileSync(join(cwd, "sample.txt"), "utf8"), "OK");
       assert.equal(result.details.status, "accepted");
       assert.equal(events.filter(e => e.type === "tool_execution_end" && e.toolName === "write" && e.parentToolCallId).length, scenario === "repair" || scenario === "shell-mutation" ? 2 : 1);
+      if (scenario === "success") {
+        const writeOp = result.details.operations.find(op => op.tool === "write");
+        const readOp = result.details.operations.find(op => op.tool === "read");
+        assert.equal(typeof writeOp?.fingerprintMs, "number");
+        assert.equal(readOp?.fingerprintMs, undefined);
+      }
       if (scenario === "transient-retry") assert.equal(result.details.totals.executor.calls, 3);
     }
   });
@@ -286,6 +324,19 @@ test("Pi terminal picker: fuzzy filter, Esc clears filter, Ctrl+X swaps roles", 
   assert.equal(roles.executor.provider + "/" + roles.executor.id, "fixture-e/e");
 });
 
+test("Pi terminal picker: zero-match filter blocks Enter save until cleared", t => {
+  if (spawnSync("expect", ["-v"]).error?.code === "ENOENT") return t.skip("requires Expect for a pseudo-terminal");
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-picker-empty-"));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const config = join(cwd, "config");
+  const run = spawnSync("expect", [join(root, "test/interactive-picker-empty.exp"), root], {cwd, encoding: "utf8", timeout: 30000,
+    env: {...process.env, PI_CODING_AGENT_DIR: config, PI_OFFLINE: "1", PI_TELEMETRY: "0", PI_ORCHESTRATOR_LANG: "zh", TERM: "xterm-256color", ORCHESTRATOR_TEST: "terminal"}});
+  assert.equal(run.status, 0, run.stderr || run.error?.message);
+  const roles = JSON.parse(readFileSync(join(config, "orchestrator.json"), "utf8"));
+  assert.equal(roles.planner.provider + "/" + roles.planner.id, "fixture-p/p");
+  assert.equal(roles.executor.provider + "/" + roles.executor.id, "fixture-e/e");
+});
+
 test("Pi terminal picker: English UI and Ctrl+L live language toggle", t => {
   if (spawnSync("expect", ["-v"]).error?.code === "ENOENT") return t.skip("requires Expect for a pseudo-terminal");
   const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-picker-en-"));
@@ -385,4 +436,134 @@ test("first prompt after upgrading the legacy virtual model in a running Pi sess
   assert.equal(readFileSync(join(cwd, "sample.txt"), "utf8"), "OK");
   const catalog = await command("get_available_models");
   assert.deepEqual(catalog.models.filter(m => m.provider.includes("orchestrator")).map(m => m.id), ["orchestrator"]);
+});
+
+test("profile read, load, and save operations never mutate runtime locale", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-profile-purity-"));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const probePath = join(cwd, "probe-extension.ts");
+  writeFileSync(probePath, `import assert from "node:assert/strict";
+    import { writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    import { getLocaleSetting, setLocaleSetting } from ${JSON.stringify(join(root, "src/i18n.ts"))};
+    import { loadProfile, readStoredLocale, saveProfile, saveSettings } from ${JSON.stringify(join(root, "src/profile.ts"))};
+    export default function(pi) {
+      pi.registerCommand("probe-purity", {
+        async handler(arg, ctx) {
+          setLocaleSetting("en");
+          if (arg === "fail-write") {
+            await assert.rejects(saveSettings({locale: "zh"}));
+            assert.equal(getLocaleSetting(), "en");
+            await assert.rejects(saveProfile(
+              {planner: {provider: "fixture-p", id: "p", thinkingLevel: "high"}, executor: {provider: "fixture-e", id: "e", thinkingLevel: "low"}},
+              {locale: "zh"},
+            ));
+            assert.equal(getLocaleSetting(), "en");
+            ctx.ui.notify("PURITY_FAIL_WRITE_OK", "info");
+            return;
+          }
+          const configDir = process.env.PI_CODING_AGENT_DIR;
+          writeFileSync(join(configDir, "orchestrator.json"), JSON.stringify({
+            version: 1,
+            planner: {provider: "fixture-p", id: "p", thinkingLevel: "high"},
+            executor: {provider: "fixture-e", id: "e", thinkingLevel: "low"},
+            locale: "zh",
+          }));
+          assert.equal(await readStoredLocale(), "zh");
+          assert.equal(getLocaleSetting(), "en");
+          const loaded = await loadProfile(ctx);
+          assert.equal(loaded.locale, "zh");
+          assert.equal(getLocaleSetting(), "en");
+          const savedSettings = await saveSettings({locale: "zh"});
+          assert.equal(savedSettings.locale, "zh");
+          assert.equal(getLocaleSetting(), "en");
+          const savedProfile = await saveProfile(loaded, {locale: "auto"});
+          assert.equal(savedProfile.locale, "auto");
+          assert.equal(getLocaleSetting(), "en");
+          writeFileSync(join(configDir, "orchestrator.json"), JSON.stringify({version: 99, locale: "zh"}));
+          await assert.rejects(loadProfile(ctx));
+          assert.equal(getLocaleSetting(), "en");
+          const v2Raw = JSON.stringify({
+            version: 2,
+            planner: {provider: "fixture-p", id: "p", thinkingLevel: "high"},
+            executor: {provider: "fixture-e", id: "e", thinkingLevel: "low"},
+            futureField: "keep-me",
+          }, null, 2);
+          const { readFileSync } = await import("node:fs");
+          writeFileSync(join(configDir, "orchestrator.json"), v2Raw);
+          await assert.rejects(saveSettings({deadlineSeconds: 120}));
+          assert.equal(readFileSync(join(configDir, "orchestrator.json"), "utf8"), v2Raw);
+          await assert.rejects(saveProfile(loaded, {locale: "en"}));
+          assert.equal(readFileSync(join(configDir, "orchestrator.json"), "utf8"), v2Raw);
+          assert.equal(getLocaleSetting(), "en");
+          ctx.ui.notify("PURITY_OK", "info");
+        },
+      });
+    }`);
+
+  const configDir = join(cwd, "config");
+  mkdirSync(configDir, {recursive: true});
+  const baseArgs = ["-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session",
+    "-e", probePath, "-e", join(root, "test/models.ts"), "--model", "fixture-p/p"];
+  const {command} = startRpc(t, cwd, {...process.env, PI_CODING_AGENT_DIR: configDir, PI_OFFLINE: "1", PI_TELEMETRY: "0"}, baseArgs);
+  await command("prompt", {message: "/probe-purity ok"});
+
+  const notADir = join(cwd, "not-a-dir");
+  writeFileSync(notADir, "block-mkdir");
+  const {command: failCmd} = startRpc(t, cwd, {...process.env, PI_CODING_AGENT_DIR: notADir, PI_OFFLINE: "1", PI_TELEMETRY: "0"}, baseArgs);
+  await failCmd("prompt", {message: "/probe-purity fail-write"});
+});
+
+test("StageContextState keeps prefix immutable across turns and tracks intactEvidenceIds", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-ctx-prefix-"));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const probePath = join(cwd, "ctx-probe.ts");
+  writeFileSync(probePath, `import assert from "node:assert/strict";
+    import { createStageContextState, prepareRoleRequest } from ${JSON.stringify(join(root, "src/context.ts"))};
+    export default function(pi) {
+      pi.registerCommand("probe-context", {
+        async handler(_, ctx) {
+          const model = ctx.modelRegistry.find("fixture-e", "e");
+          assert.ok(model);
+          const state = createStageContextState();
+          const history = [
+            {role: "user", timestamp: 1, content: "Earlier turn"},
+            {role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [{type: "text", text: "Earlier reply"}], stopReason: "stop", usage: {input:1,output:1,cacheRead:0,cacheWrite:0,totalTokens:2,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}, timestamp: 2},
+            {role: "user", timestamp: 3, content: "Current request"},
+          ];
+          const trail = [];
+          const req1 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], trail, 2200, [], state);
+          const prefix0 = structuredClone(req1.context.messages);
+
+          const makeTurn = (id, text) => ([
+            {role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [{type: "toolCall", id, name: "read", arguments: {path: id}}], stopReason: "toolUse", usage: {input:1,output:1,cacheRead:0,cacheWrite:0,totalTokens:2,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}, timestamp: 10},
+            {role: "toolResult", toolCallId: id, toolName: "read", content: [{type: "text", text: JSON.stringify({evidenceId: id, isError: false, output: text})}], isError: false, timestamp: 11},
+          ]);
+
+          trail.push(...makeTurn("E1", "A".repeat(1200)));
+          const req2 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], trail, 2200, [], state);
+          assert.deepEqual(req2.context.messages.slice(0, prefix0.length), prefix0);
+          assert.equal(req2.intactEvidenceIds.has("E1"), true);
+
+          trail.push(...makeTurn("E2", "B".repeat(1200)));
+          const req3 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], trail, 2200, [], state);
+          assert.deepEqual(req3.context.messages.slice(0, prefix0.length), prefix0);
+          assert.equal(req3.intactEvidenceIds.has("E1"), true);
+          assert.equal(req3.intactEvidenceIds.has("E2"), true);
+
+          // Push past usable budget (2200 window) to trigger high-water compaction while preserving prefix0
+          trail.push(...makeTurn("E3", "C".repeat(2800)));
+          const req4 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], trail, 2200, [], state);
+          assert.deepEqual(req4.context.messages.slice(0, prefix0.length), prefix0);
+          assert.equal(req4.intactEvidenceIds.has("E3"), true);
+          assert.equal(req4.intactEvidenceIds.has("E1"), false);
+          ctx.ui.notify("CTX_PREFIX_OK", "info");
+        },
+      });
+    }`);
+  const {command} = startRpc(t, cwd, {...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"), PI_OFFLINE: "1", PI_TELEMETRY: "0"}, [
+    "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session",
+    "-e", probePath, "-e", join(root, "test/models.ts"), "--model", "fixture-e/e",
+  ]);
+  await command("prompt", {message: "/probe-context"});
 });

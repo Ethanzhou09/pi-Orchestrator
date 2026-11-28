@@ -1,0 +1,721 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { resolveCriterionDisplay } from "../src/criteria.ts";
+import {
+  checkReview, DEDUP_READ_MIN_CHARS, EvidenceLedger, findCriterionCheck, prioritizeReviewEvidence,
+  ReadLoopTracker, validateDirectAnswerEvidence,
+} from "../src/evidence.ts";
+import { clip, clipOneLine, formatCost, formatDuration, formatTokens, shortModelId } from "../src/format.ts";
+import { callModelWithRetry, isTransientStreamError } from "../src/retry.ts";
+import { emptyUsage, resolveStageStates, resolveStoppedStage } from "../src/workflow-state.ts";
+import { parsePorcelainV2Paths, targetFileFingerprint, workspaceFingerprint } from "../src/workspace.ts";
+
+function totals() {
+  return {
+    planner: { model: "p/p", calls: 1, usage: emptyUsage() },
+    executor: { model: "e/e", calls: 1, usage: emptyUsage() },
+  };
+}
+
+test("resolveStageStates handles running, terminal, repair, and legacy states", () => {
+  const base = { totals: totals(), operations: [], startedAt: 0, durationMs: 10, repairRounds: 0 };
+
+  assert.deepEqual(
+    resolveStageStates({ status: "running", stage: "plan", timeline: [{ stage: "plan", title: "P", model: "p/p", messages: [] }], operations: [], startedAt: 0, totals: totals(), repairRound: 0 }),
+    { plan: "active", execute: "pending", review: "pending" },
+  );
+  assert.deepEqual(
+    resolveStageStates({ status: "running", stage: "execute", timeline: [], operations: [], startedAt: 0, totals: totals(), repairRound: 0 }),
+    { plan: "done", execute: "active", review: "pending" },
+  );
+  assert.deepEqual(
+    resolveStageStates({ status: "running", stage: "review", timeline: [], operations: [], startedAt: 0, totals: totals(), repairRound: 0 }),
+    { plan: "done", execute: "done", review: "active" },
+  );
+  // Active repair round has 4 timeline nodes (plan, execute, review, execute) and stage === "execute"
+  assert.deepEqual(
+    resolveStageStates({
+      status: "running",
+      stage: "execute",
+      timeline: [
+        { stage: "plan", title: "P", model: "p/p", messages: [] },
+        { stage: "execute", title: "E1", model: "e/e", messages: [] },
+        { stage: "review", title: "R1", model: "p/p", messages: [] },
+        { stage: "execute", title: "Repair", model: "e/e", messages: [] },
+      ],
+      operations: [],
+      startedAt: 0,
+      totals: totals(),
+      repairRound: 1,
+    }),
+    { plan: "done", execute: "active", review: "pending" },
+  );
+
+  assert.deepEqual(resolveStageStates({ ...base, status: "answered", stage: "plan", timeline: [] }), { plan: "done", execute: "pending", review: "pending" });
+  assert.deepEqual(resolveStageStates({ ...base, status: "accepted", stage: "review", timeline: [] }), { plan: "done", execute: "done", review: "done" });
+  assert.deepEqual(resolveStageStates({ ...base, status: "partial", stage: "plan", timeline: [{ stage: "plan", title: "P", model: "p/p", messages: [] }] }), { plan: "warn", execute: "pending", review: "pending" });
+  assert.deepEqual(resolveStageStates({ ...base, status: "steered", stage: "plan", timeline: [{ stage: "plan", title: "P", model: "p/p", messages: [] }] }), { plan: "steer", execute: "pending", review: "pending" });
+  assert.deepEqual(resolveStageStates({ ...base, status: "partial", stage: "execute", timeline: [] }), { plan: "done", execute: "warn", review: "pending" });
+  assert.deepEqual(resolveStageStates({
+    ...base,
+    status: "partial",
+    stage: "execute",
+    repairRounds: 1,
+    timeline: [
+      { stage: "plan", title: "P", model: "p/p", messages: [] },
+      { stage: "execute", title: "E1", model: "e/e", messages: [] },
+      { stage: "review", title: "R1", model: "p/p", messages: [] },
+      { stage: "execute", title: "Repair", model: "e/e", messages: [] },
+    ],
+  }), { plan: "done", execute: "warn", review: "pending" });
+  assert.deepEqual(resolveStageStates({ ...base, status: "steered", stage: "execute", timeline: [] }), { plan: "done", execute: "steer", review: "pending" });
+  assert.deepEqual(resolveStageStates({ ...base, status: "partial", stage: "review", timeline: [] }), { plan: "done", execute: "done", review: "warn" });
+  assert.deepEqual(resolveStageStates({ ...base, status: "steered", stage: "review", timeline: [] }), { plan: "done", execute: "done", review: "steer" });
+
+  // Legacy persisted records without `stage` fall back to timeline length / status
+  const legacyPartial = { ...base, status: "partial", timeline: [{ title: "P", model: "p/p", messages: [] }, { title: "E", model: "e/e", messages: [] }] };
+  assert.equal(resolveStoppedStage(legacyPartial), "execute");
+  assert.deepEqual(resolveStageStates(legacyPartial), { plan: "done", execute: "warn", review: "pending" });
+});
+
+test("findCriterionCheck and checkReview share matching rules and enforce revision evidence", () => {
+  const checks = [
+    { criterion: " c 1: details ", evidence: ["E2"] },
+    { criterion: "  Second criterion text  ", evidence: ["E3"] },
+  ];
+  assert.equal(findCriterionCheck(checks, 0, "First criterion")?.evidence[0], "E2");
+  assert.equal(findCriterionCheck(checks, 1, "Second criterion text")?.evidence[0], "E3");
+  assert.equal(findCriterionCheck(checks, 2, "Missing"), undefined);
+
+  const plan = { kind: "work", steps: ["Edit", "Test"], criteria: ["First criterion", "Second criterion text"] };
+  const evidence = [
+    { id: "E1", tool: "write", target: "a.ts", args: "{}", result: "ok", error: false, revision: 1, mutated: true },
+    { id: "E2", tool: "read", target: "a.ts", args: "{}", result: "ok", error: false, revision: 1, mutated: false },
+    { id: "E3", tool: "bash", target: "npm test", args: "{}", result: "pass", error: false, revision: 1, mutated: false },
+  ];
+
+  // Valid acceptance
+  assert.doesNotThrow(() => checkReview({ verdict: "accept", checks, message: "Done" }, plan, evidence, 1));
+  // Missing verification after mutation (rev 1 only has mutated evidence)
+  assert.throws(() => checkReview({ verdict: "accept", checks, message: "Done" }, plan, [evidence[0]], 1), /Re-read or test/);
+  // Stale revision check rejected when rev 2 has fresh verification E4, while C1 still cites rev-1 E2
+  const withRev2 = [...evidence, { id: "E4", tool: "read", target: "b.ts", args: "{}", result: "ok", error: false, revision: 2, mutated: false }];
+  assert.throws(() => checkReview({ verdict: "accept", checks, message: "Done" }, plan, withRev2, 2), /Missing valid evidence for C1/);
+  // Non-accept verdicts do not require checks
+  assert.doesNotThrow(() => checkReview({ verdict: "revise", checks: [], message: "Fix C1" }, plan, evidence, 1));
+  assert.doesNotThrow(() => checkReview({ verdict: "blocked", checks: [], message: "Blocked" }, plan, evidence, 1));
+
+  // Direct answer evidence validation
+  assert.doesNotThrow(() => validateDirectAnswerEvidence(evidence, ["E2"], t => t === "read"));
+  assert.throws(() => validateDirectAnswerEvidence(evidence, [], t => t === "read"), /Cite successful read-only/);
+
+  // Prioritization places current-revision evidence last and exposes validIndex
+  const prioritized = prioritizeReviewEvidence(
+    [
+      { id: "E1", tool: "read", target: "old.ts", args: "{}", result: "old", error: false, revision: 0, mutated: false },
+      { id: "E2", tool: "read", target: "first.ts", args: "{}", result: "criterion", error: false, revision: 1, mutated: false },
+    ],
+    ["criterion in first.ts"],
+    1,
+  );
+  assert.match(prioritized.observations.at(-1), /^\[E2\]/);
+  assert.deepEqual(prioritized.validIndex, ["E2 (read first.ts)"]);
+});
+
+test("resolveCriterionDisplay separates accepted pass state from optional evidence display", () => {
+  const answerPlan = { kind: "answer", steps: ["Draft reply"], criteria: ["Reply is concise"] };
+  const answerChecks = [{ criterion: "C1", evidence: [] }];
+  assert.doesNotThrow(() => checkReview({ verdict: "accept", checks: answerChecks, message: "Here is the reply." }, answerPlan, [], 0));
+  assert.deepEqual(
+    resolveCriterionDisplay(answerChecks, "accepted", 0, "Reply is concise"),
+    { id: "C1", passed: true, evidence: [] },
+  );
+  assert.deepEqual(
+    resolveCriterionDisplay([{ criterion: "C1", evidence: ["E2"] }], "accepted", 0, "Edit file"),
+    { id: "C1", passed: true, evidence: ["E2"] },
+  );
+  assert.deepEqual(
+    resolveCriterionDisplay(answerChecks, "partial", 0, "Reply is concise"),
+    { id: "C1", passed: false, evidence: [] },
+  );
+  assert.deepEqual(
+    resolveCriterionDisplay(answerChecks, "steered", 0, "Reply is concise"),
+    { id: "C1", passed: false, evidence: [] },
+  );
+});
+
+test("EvidenceLedger records failed operations and bumps revision when throwing tools mutate workspace", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orch-throw-ledger-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "a.txt"), "initial");
+
+  const ledger = new EvidenceLedger();
+  const tracker = new ReadLoopTracker();
+  const isRead = name => name === "read";
+
+  // 1. Seed a valid read at rev 0
+  await ledger.executeAndRecordTool({
+    ctx: {
+      cwd,
+      executeTool: async () => ({ isError: false, result: { content: [{ type: "text", text: "initial" }], details: {} } }),
+    },
+    toolCall: { type: "toolCall", id: "r1", name: "read", arguments: { path: "a.txt" } },
+    nodeIndex: 0,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal: new AbortController().signal,
+    onStart: () => {},
+  });
+  assert.equal(ledger.revision, 0);
+
+  // 2. Read throws -> clears read tracker, records failed entry & operation, keeps revision 0
+  await assert.rejects(
+    ledger.executeAndRecordTool({
+      ctx: {
+        cwd,
+        executeTool: async () => { throw new Error("READ_BOOM"); },
+      },
+      toolCall: { type: "toolCall", id: "r2", name: "read", arguments: { path: "a.txt" } },
+      nodeIndex: 0,
+      isReadAllowed: isRead,
+      acceptsImages: false,
+      readTracker: tracker,
+      signal: new AbortController().signal,
+      onStart: () => {},
+    }),
+    /READ_BOOM/,
+  );
+  assert.equal(ledger.revision, 0);
+  assert.equal(ledger.entries.at(-1)?.error, true);
+  assert.equal(ledger.operations.at(-1)?.error, true);
+
+  // Next successful read is not flagged as repeated because the thrown read cleared the tracker
+  const r3 = await ledger.executeAndRecordTool({
+    ctx: {
+      cwd,
+      executeTool: async () => ({ isError: false, result: { content: [{ type: "text", text: "initial" }], details: {} } }),
+    },
+    toolCall: { type: "toolCall", id: "r3", name: "read", arguments: { path: "a.txt" } },
+    nodeIndex: 0,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal: new AbortController().signal,
+    onStart: () => {},
+  });
+  assert.equal(r3.repeated, false);
+
+  // 3. Mutating tool throws WITHOUT modifying disk -> records error, revision stays 0
+  await assert.rejects(
+    ledger.executeAndRecordTool({
+      ctx: {
+        cwd,
+        executeTool: async () => { throw new Error("NOOP_BOOM"); },
+      },
+      toolCall: { type: "toolCall", id: "b1", name: "bash", arguments: { command: "false" } },
+      nodeIndex: 1,
+      isReadAllowed: isRead,
+      acceptsImages: false,
+      readTracker: tracker,
+      signal: new AbortController().signal,
+      onStart: () => {},
+    }),
+    /NOOP_BOOM/,
+  );
+  assert.equal(ledger.revision, 0);
+  assert.equal(ledger.entries.at(-1)?.mutated, false);
+  assert.equal(ledger.operations.at(-1)?.error, true);
+
+  // 4. Mutating tool modifies disk AND THEN throws -> bumps revision to 1 and invalidates E1/E3
+  await assert.rejects(
+    ledger.executeAndRecordTool({
+      ctx: {
+        cwd,
+        executeTool: async () => {
+          writeFileSync(join(cwd, "a.txt"), "corrupted-halfway");
+          throw new Error("PARTIAL_WRITE_BOOM");
+        },
+      },
+      toolCall: { type: "toolCall", id: "b2", name: "bash", arguments: { command: "write && fail" } },
+      nodeIndex: 1,
+      isReadAllowed: isRead,
+      acceptsImages: false,
+      readTracker: tracker,
+      signal: new AbortController().signal,
+      onStart: () => {},
+    }),
+    /PARTIAL_WRITE_BOOM/,
+  );
+  assert.equal(ledger.revision, 1);
+  assert.equal(ledger.entries.at(-1)?.error, true);
+  assert.equal(ledger.entries.at(-1)?.mutated, true);
+  assert.equal(ledger.entries.at(-1)?.revision, 1);
+  assert.equal(ledger.operations.at(-1)?.error, true);
+  assert.throws(
+    () => ledger.validateReview(
+      { verdict: "accept", checks: [{ criterion: "C1", evidence: ["E1"] }], message: "Accept stale" },
+      { kind: "work", steps: ["Do"], criteria: ["Done"] },
+    ),
+    /Re-read or test/,
+  );
+});
+
+test("EvidenceLedger atomically tracks mutations, revisions, and ReadLoopTracker", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orch-ledger-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "a.txt"), "one");
+
+  const ledger = new EvidenceLedger();
+  const tracker = new ReadLoopTracker();
+  const isRead = name => name === "read";
+  const makeCtx = () => ({
+    cwd,
+    executeTool: async (name, args) => {
+      if (name === "write") writeFileSync(join(cwd, args.path), args.content);
+      if (name === "bash") writeFileSync(join(cwd, "a.txt"), "three");
+      const text = name === "read" ? "content-a" : "ok";
+      return { isError: false, result: { content: [{ type: "text", text }], details: {} } };
+    },
+  });
+
+  const ctx = makeCtx();
+  const r1 = await ledger.executeAndRecordTool({
+    ctx,
+    toolCall: { type: "toolCall", id: "1", name: "read", arguments: { path: "a.txt" } },
+    nodeIndex: 0,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal: new AbortController().signal,
+    onStart: () => {},
+  });
+  assert.equal(r1.repeated, false);
+  assert.equal(ledger.revision, 0);
+
+  const r2 = await ledger.executeAndRecordTool({
+    ctx,
+    toolCall: { type: "toolCall", id: "2", name: "read", arguments: { path: "a.txt" } },
+    nodeIndex: 0,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal: new AbortController().signal,
+    onStart: () => {},
+  });
+  assert.equal(r2.repeated, true);
+
+  const w1 = await ledger.executeAndRecordTool({
+    ctx,
+    toolCall: { type: "toolCall", id: "3", name: "write", arguments: { path: "a.txt", content: "two" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal: new AbortController().signal,
+    onStart: () => {},
+  });
+  assert.equal(w1.record.mutated, true);
+  assert.equal(ledger.revision, 1);
+
+  // Mutation via bash also bumps revision via workspaceFingerprint and clears read tracker
+  const b1 = await ledger.executeAndRecordTool({
+    ctx,
+    toolCall: { type: "toolCall", id: "4", name: "bash", arguments: { command: "echo three > a.txt" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal: new AbortController().signal,
+    onStart: () => {},
+  });
+  assert.equal(b1.record.mutated, true);
+  assert.equal(ledger.revision, 2);
+
+  const r3 = await ledger.executeAndRecordTool({
+    ctx,
+    toolCall: { type: "toolCall", id: "5", name: "read", arguments: { path: "a.txt" } },
+    nodeIndex: 2,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal: new AbortController().signal,
+    onStart: () => {},
+  });
+  assert.equal(r3.repeated, false);
+  assert.equal(ledger.operations.length, 5);
+  assert.match(ledger.modifiedSummary(), /write a\.txt.*bash echo three/);
+});
+
+test("callModelWithRetry retries transient stream errors and exceptions, skips non-transient errors, and honors abort", async () => {
+  assert.equal(isTransientStreamError("429 Rate limit exceeded"), true);
+  assert.equal(isTransientStreamError("ECONNRESET"), true);
+  assert.equal(isTransientStreamError("401 Unauthorized"), false);
+  assert.equal(isTransientStreamError("context length exceeded"), false);
+
+  // Retries both stopReason: "error" and thrown transient error
+  let step = 0;
+  let calls = 0;
+  const retries = [];
+  let retryDoneCount = 0;
+  const ok = await callModelWithRetry({
+    signal: new AbortController().signal,
+    delayMs: () => 1,
+    invoke: async () => {
+      step++;
+      if (step === 1) return { stopReason: "error", errorMessage: "429 Rate limit", usage: emptyUsage() };
+      if (step === 2) throw new Error("503 Service unavailable");
+      return { stopReason: "stop", usage: emptyUsage() };
+    },
+    isOverflow: () => false,
+    onCall: () => { calls++; },
+    onUsage: () => {},
+    onRetry: info => retries.push(info),
+    onRetryDone: () => { retryDoneCount++; },
+  });
+  assert.equal(ok.stopReason, "stop");
+  assert.equal(calls, 3);
+  assert.equal(retries.length, 2);
+  assert.equal(retryDoneCount, 2);
+
+  // Does not retry non-transient 401
+  let nonTransientCalls = 0;
+  const errResp = await callModelWithRetry({
+    signal: new AbortController().signal,
+    delayMs: () => 1,
+    invoke: async () => ({ stopReason: "error", errorMessage: "401 Unauthorized", usage: emptyUsage() }),
+    isOverflow: () => false,
+    onCall: () => { nonTransientCalls++; },
+    onUsage: () => {},
+    onRetry: () => { throw new Error("should not retry 401"); },
+    onRetryDone: () => {},
+  });
+  assert.equal(nonTransientCalls, 1);
+  assert.equal(errResp.stopReason, "error");
+
+  // Aborts cleanly during retry sleep without calling onRetryDone
+  const ac = new AbortController();
+  let abortedRetryDone = 0;
+  await assert.rejects(
+    callModelWithRetry({
+      signal: ac.signal,
+      delayMs: () => 50,
+      invoke: async () => { throw new Error("502 Bad gateway"); },
+      isOverflow: () => false,
+      onCall: () => {},
+      onUsage: () => {},
+      onRetry: () => setTimeout(() => ac.abort(new Error("USER_ABORT")), 5),
+      onRetryDone: () => { abortedRetryDone++; },
+    }),
+    /USER_ABORT/,
+  );
+  assert.equal(abortedRetryDone, 0);
+});
+
+test("workspaceFingerprint detects changes in non-git and git directories", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-orch-fp-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "file.txt"), "v1");
+  const fp1 = await workspaceFingerprint(dir);
+  writeFileSync(join(dir, "file.txt"), "v2");
+  const fp2 = await workspaceFingerprint(dir);
+  assert.ok(fp1 && fp2 && fp1 !== fp2);
+
+  const gitInit = spawnSync("git", ["init"], { cwd: dir, encoding: "utf8" });
+  if (gitInit.status === 0) {
+    const fpGit1 = await workspaceFingerprint(dir);
+    writeFileSync(join(dir, "file.txt"), "v3");
+    const fpGit2 = await workspaceFingerprint(dir);
+    assert.ok(fpGit1 && fpGit2 && fpGit1 !== fpGit2);
+  }
+});
+
+test("parsePorcelainV2Paths and targetFileFingerprint handle paths, spaces, renames, and mutations without Git", async t => {
+  const sample = [
+    "# branch.oid abc123",
+    "# branch.head main",
+    "1 .M N... 100644 100644 100644 h1 h2 src/file with spaces.ts",
+    "2 R. N... 100644 100644 100644 h1 h2 R100 src/new name.ts",
+    "src/old name.ts",
+    "? untracked file.txt",
+    "u UU N... 100644 100644 100644 100644 h1 h2 h3 conflict.ts",
+    "",
+  ].join("\0");
+  assert.deepEqual(
+    parsePorcelainV2Paths(sample),
+    ["src/file with spaces.ts", "src/new name.ts", "untracked file.txt", "conflict.ts"],
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "pi-orch-target-fp-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fpMissing = await targetFileFingerprint(dir, "target.txt");
+  writeFileSync(join(dir, "target.txt"), "hello");
+  const fpOne = await targetFileFingerprint(dir, "target.txt");
+  writeFileSync(join(dir, "target.txt"), "world");
+  const fpTwo = await targetFileFingerprint(dir, "target.txt");
+  assert.notEqual(fpMissing, fpOne);
+  assert.notEqual(fpOne, fpTwo);
+});
+
+test("EvidenceLedger records fingerprintMs and folds large repeated reads only when previous evidence is visible", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orch-dedup-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const largeText = "LINE_DATA_".repeat(150);
+  assert.ok(largeText.length >= DEDUP_READ_MIN_CHARS);
+  writeFileSync(join(cwd, "big.txt"), largeText);
+  writeFileSync(join(cwd, "tiny.txt"), "short");
+
+  const ledger = new EvidenceLedger();
+  const tracker = new ReadLoopTracker();
+  const isRead = name => name === "read";
+  const signal = new AbortController().signal;
+
+  // 1. Write succeeds -> revision bumps and fingerprintMs is recorded
+  const wOk = await ledger.executeAndRecordTool({
+    ctx: {
+      cwd,
+      executeTool: async () => {
+        writeFileSync(join(cwd, "out.txt"), "v1");
+        return { isError: false, result: { content: [{ type: "text", text: "ok" }], details: {} } };
+      },
+    },
+    toolCall: { type: "toolCall", id: "w1", name: "write", arguments: { path: "out.txt", content: "v1" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal,
+    onStart: () => {},
+  });
+  assert.equal(ledger.revision, 1);
+  assert.equal(typeof ledger.operations.at(-1)?.fingerprintMs, "number");
+  assert.equal(wOk.record.mutated, true);
+
+  // 2. Write throws after mutating target file -> targetFileFingerprint catches it and bumps revision to 2
+  await assert.rejects(
+    ledger.executeAndRecordTool({
+      ctx: {
+        cwd,
+        executeTool: async () => {
+          writeFileSync(join(cwd, "out.txt"), "v2-corrupt");
+          throw new Error("WRITE_HALF_FAILED");
+        },
+      },
+      toolCall: { type: "toolCall", id: "w2", name: "edit", arguments: { path: "out.txt" } },
+      nodeIndex: 1,
+      isReadAllowed: isRead,
+      acceptsImages: false,
+      readTracker: tracker,
+      signal,
+      onStart: () => {},
+    }),
+    /WRITE_HALF_FAILED/,
+  );
+  assert.equal(ledger.revision, 2);
+
+  // 3. Large read first time (E3) -> full text
+  const visible = new Set();
+  const r1 = await ledger.executeAndRecordTool({
+    ctx: { cwd, executeTool: async () => ({ isError: false, result: { content: [{ type: "text", text: largeText }], details: {} } }) },
+    toolCall: { type: "toolCall", id: "r1", name: "read", arguments: { path: "big.txt" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal,
+    onStart: () => {},
+    visibleEvidenceIds: visible,
+  });
+  assert.equal(r1.folded, false);
+  assert.equal(ledger.operations.at(-1)?.fingerprintMs, undefined);
+  visible.add(r1.record.id);
+
+  // 4. Large read repeated while E3 is visible -> folded placeholder
+  const r2 = await ledger.executeAndRecordTool({
+    ctx: { cwd, executeTool: async () => ({ isError: false, result: { content: [{ type: "text", text: largeText }], details: {} } }) },
+    toolCall: { type: "toolCall", id: "r2", name: "read", arguments: { path: "big.txt" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal,
+    onStart: () => {},
+    visibleEvidenceIds: visible,
+  });
+  assert.equal(r2.repeated, true);
+  assert.equal(r2.folded, true);
+  assert.equal(JSON.parse(r2.content[0].text).output, `[Unchanged content already shown in ${r1.record.id}]`);
+
+  // 5. E3 evicted from visible set -> next repeat sends full content again under new ID (E5)
+  visible.clear();
+  const r3 = await ledger.executeAndRecordTool({
+    ctx: { cwd, executeTool: async () => ({ isError: false, result: { content: [{ type: "text", text: largeText }], details: {} } }) },
+    toolCall: { type: "toolCall", id: "r3", name: "read", arguments: { path: "big.txt" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal,
+    onStart: () => {},
+    visibleEvidenceIds: visible,
+  });
+  assert.equal(r3.repeated, true);
+  assert.equal(r3.folded, false);
+  assert.equal(JSON.parse(r3.content[0].text).output, largeText);
+  visible.add(r3.record.id);
+
+  // 6. Subsequent repeat folds to the newly visible E5
+  const r4 = await ledger.executeAndRecordTool({
+    ctx: { cwd, executeTool: async () => ({ isError: false, result: { content: [{ type: "text", text: largeText }], details: {} } }) },
+    toolCall: { type: "toolCall", id: "r4", name: "read", arguments: { path: "big.txt" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal,
+    onStart: () => {},
+    visibleEvidenceIds: visible,
+  });
+  assert.equal(r4.folded, true);
+  assert.equal(JSON.parse(r4.content[0].text).output, `[Unchanged content already shown in ${r3.record.id}]`);
+
+  // 7. Short read never folds
+  const s1 = await ledger.executeAndRecordTool({
+    ctx: { cwd, executeTool: async () => ({ isError: false, result: { content: [{ type: "text", text: "short" }], details: {} } }) },
+    toolCall: { type: "toolCall", id: "s1", name: "read", arguments: { path: "tiny.txt" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal,
+    onStart: () => {},
+    visibleEvidenceIds: visible,
+  });
+  visible.add(s1.record.id);
+  const s2 = await ledger.executeAndRecordTool({
+    ctx: { cwd, executeTool: async () => ({ isError: false, result: { content: [{ type: "text", text: "short" }], details: {} } }) },
+    toolCall: { type: "toolCall", id: "s2", name: "read", arguments: { path: "tiny.txt" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal,
+    onStart: () => {},
+    visibleEvidenceIds: visible,
+  });
+  assert.equal(s2.repeated, true);
+  assert.equal(s2.folded, false);
+  assert.equal(JSON.parse(s2.content[0].text).output, "short");
+});
+
+test("workspaceFingerprint honors AbortSignal without fallback and caps git content hashing at 500 files", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-orch-fp-abort-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "a.txt"), "one");
+
+  const aborted = new AbortController();
+  aborted.abort(new Error("STOP_SCAN"));
+  await assert.rejects(workspaceFingerprint(dir, aborted.signal), /STOP_SCAN/);
+  await assert.rejects(targetFileFingerprint(dir, "a.txt", aborted.signal), /STOP_SCAN/);
+
+  const gitInit = spawnSync("git", ["init"], { cwd: dir, encoding: "utf8" });
+  if (gitInit.status === 0) {
+    for (let i = 0; i < 510; i++) {
+      writeFileSync(join(dir, `f-${String(i).padStart(3, "0")}.txt`), `v1-${i}`);
+    }
+    const fp1 = await workspaceFingerprint(dir);
+    writeFileSync(join(dir, "f-509.txt"), "v2-modified-longer");
+    const fp2 = await workspaceFingerprint(dir);
+    assert.ok(fp1 && fp2 && fp1 !== fp2);
+  }
+});
+
+test("EvidenceLedger.executeReadBatch runs with bounded concurrency, commits in order, and caches snapshots", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orch-read-batch-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+
+  const ledger = new EvidenceLedger();
+  const tracker = new ReadLoopTracker();
+  const signal = new AbortController().signal;
+  const visible = new Set();
+  const large = "BATCH_LINE_".repeat(120);
+
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const ctx = {
+    cwd,
+    executeTool: async (_name, args) => {
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      try {
+        // Reverse sleep delays so faster calls finish out of order
+        const delay = args.path === "a.txt" ? 30 : args.path === "b.txt" ? 5 : 15;
+        await new Promise(r => setTimeout(r, delay));
+        if (args.path === "err.txt") throw new Error("READ_ERR");
+        const text = args.path === "dup.txt" ? large : `content:${args.path}`;
+        return { isError: false, result: { content: [{ type: "text", text }], details: {} } };
+      } finally {
+        inFlight--;
+      }
+    },
+  };
+
+  const snap0 = ledger.operationsSnapshot();
+  assert.equal(snap0, ledger.operationsSnapshot());
+
+  const results = await ledger.executeReadBatch({
+    ctx,
+    toolCalls: [
+      { type: "toolCall", id: "1", name: "read", arguments: { path: "dup.txt" } },
+      { type: "toolCall", id: "2", name: "read", arguments: { path: "dup.txt" } },
+      { type: "toolCall", id: "3", name: "read", arguments: { path: "err.txt" } },
+      { type: "toolCall", id: "4", name: "read", arguments: { path: "a.txt" } },
+    ],
+    nodeIndex: 0,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal,
+    visibleEvidenceIds: visible,
+    concurrency: 2,
+    onStart: () => {},
+  });
+
+  assert.equal(peakInFlight, 2);
+  assert.deepEqual(results.map(r => r.record?.id), ["E1", "E2", "E3", "E4"]);
+  assert.equal(results[0].folded, false);
+  assert.equal(results[1].repeated, true);
+  assert.equal(results[1].folded, true);
+  assert.equal(JSON.parse(results[1].content[0].text).output, "[Unchanged content already shown in E1]");
+  assert.equal(results[2].isError, true);
+  assert.ok(results[2].error);
+  assert.equal(results[3].isError, false);
+  assert.deepEqual(ledger.operations.map(o => o.target), ["dup.txt", "dup.txt", "err.txt", "a.txt"]);
+
+  const snap1 = ledger.operationsSnapshot();
+  assert.notEqual(snap1, snap0);
+  assert.equal(snap1, ledger.operationsSnapshot());
+  assert.deepEqual(ledger.nodeOperationCountsSnapshot(), [4]);
+});
+
+test("format helpers format numbers, costs, durations, and clipped strings", () => {
+  assert.equal(formatTokens(999), "999");
+  assert.equal(formatTokens(1500), "1.5K");
+  assert.equal(formatTokens(12500), "13K");
+  assert.equal(formatTokens(2_500_000), "2.5M");
+  assert.equal(formatCost(0), "");
+  assert.equal(formatCost(0.00005), "<$0.0001");
+  assert.equal(formatCost(0.0025), "$0.0025");
+  assert.equal(formatCost(0.5), "$0.500");
+  assert.equal(formatCost(1.25), "$1.25");
+  assert.equal(formatDuration(500), "500ms");
+  assert.equal(formatDuration(2500), "2.5s");
+  assert.equal(formatDuration(125000), "2m 5s");
+  assert.equal(shortModelId("anthropic/claude-sonnet"), "claude-sonnet");
+  assert.equal(clip("abcdefghij", 6), "abc\n[… truncated …]\nhij");
+  assert.equal(clipOneLine("  hello\n   world  ", 20), "hello world");
+  assert.equal(clipOneLine("abcdefghij", 5), "abcd…");
+});

@@ -252,16 +252,22 @@ sequenceDiagram
 
 | Module | Responsibility |
 | --- | --- |
-| [`src/extension.ts`](src/extension.ts) | Registers virtual model `orchestrator`, local provider, `/orchestrator` command &amp; completions, CLI flags, steering/shutdown hooks, status bar, and `orchestrate_run` tool |
+| [`src/extension.ts`](src/extension.ts) | Registers virtual model `orchestrator`, local provider, CLI flags, steering/shutdown hooks, status bar, and `orchestrate_run` tool |
+| [`src/commands.ts`](src/commands.ts) | `/orchestrator` slash-command parsing, subcommand routing (`status`, `swap`, `config`), autocomplete, and role selection |
 | [`src/provider.ts`](src/provider.ts) | Deterministic local stream adapter, conversation `Snapshot` extraction (including interrupted `steered` context), and `runId` / `toolCallId` pairing |
-| [`src/run.ts`](src/run.ts) | Multi-stage state machine (`plan` / `execute` / `review`), evidence &amp; revision ledger, read-loop guard, transient `429`/`5xx` retry, steering abort, and telemetry |
+| [`src/run.ts`](src/run.ts) | Multi-stage orchestration (`plan` / `execute` / `review` / `repair`), completion-tool validation, steering/timeout handling, and telemetry |
+| [`src/workflow-state.ts`](src/workflow-state.ts) | Pure workflow state types, `Usage` aggregation, `SteerAbortError`, and deterministic stage-chip state resolution |
+| [`src/criteria.ts`](src/criteria.ts) | Lightweight criterion matching (`findCriterionCheck`), keyword extraction, and pass/evidence display resolution |
+| [`src/evidence.ts`](src/evidence.ts) | `EvidenceLedger`, `ReadLoopTracker`, workspace-mutation revision tracking, and `checkReview` |
+| [`src/retry.ts`](src/retry.ts) | Transient stream/exception classification and bounded backoff retry helper (`callModelWithRetry`) |
+| [`src/workspace.ts`](src/workspace.ts) | Git-aware and bounded fallback `workspaceFingerprint` for detecting side effects from arbitrary tools |
 | [`src/context.ts`](src/context.ts) | Per-role token estimation, overflow shrinking, earlier-turn tool compaction, and evidence-index retention |
 | [`src/contracts.ts`](src/contracts.ts) | TypeBox schemas for `answer_directly`, `submit_plan`, `submit_work`, and `finish_review` |
-| [`src/profile.ts`](src/profile.ts) | Candidate model resolution, role/thinking-level validation, atomic `orchestrator.json` persistence, and settings updates |
+| [`src/profile.ts`](src/profile.ts) | Pure candidate model resolution, role swapping/validation, atomic `orchestrator.json` persistence, and settings updates |
 | [`src/picker.ts`](src/picker.ts) | Interactive dual-column TUI picker with fuzzy search, thinking-level toggle, capability badges, `Ctrl+X` swap, and mouse support |
 | [`src/workflow.ts`](src/workflow.ts) | Responsive TUI renderer (`workflowCallView` &amp; `workflowView`) for live stage stepper, nested tool logs, criteria matrix, and usage/cost breakdown |
 | [`src/i18n.ts`](src/i18n.ts) | Automatic system locale detection and bilingual Chinese/English UI message catalogs |
-| [`src/format.ts`](src/format.ts) | Shared formatting helpers for tokens, USD costs, durations, and short model IDs |
+| [`src/format.ts`](src/format.ts) | Shared formatting and clipping helpers for tokens, USD costs, durations, short model IDs, and bounded text |
 
 ---
 

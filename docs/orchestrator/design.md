@@ -132,10 +132,10 @@ sequenceDiagram
 
 | 模块 | 职责 |
 | --- | --- |
-| `src/extension.ts`、`src/profile.ts` | 注册模型、命令与参数补全、CLI 标志及工具；配置快照与原子持久化；处理会话切换、模型切换、转向与状态栏。 |
-| `src/picker.ts`、`src/workflow.ts`、`src/format.ts` | 双列模糊搜索选择器（含思考级别与互换）；响应式阶段进度条、嵌套操作日志、验收矩阵与用量/费用渲染。 |
+| `src/extension.ts`、`src/commands.ts`、`src/profile.ts` | 注册模型、CLI 标志与工具；`/orchestrator` 命令解析、补全与交互选择；纯读写配置校验与原子持久化；处理会话切换、模型切换、转向与状态栏。 |
+| `src/picker.ts`、`src/workflow.ts`、`src/workflow-state.ts`、`src/criteria.ts`、`src/format.ts` | 双列模糊搜索选择器（含思考级别与互换）；纯净阶段状态推导、轻量验收匹配与响应式阶段进度条、嵌套操作日志、验收矩阵与用量/费用渲染。 |
 | `src/provider.ts` | 本地确定性的流适配，提取会话快照（含转向中断上下文），校验任务与工具结果配对，发布唯一最终正文。 |
-| `src/run.ts`、`src/contracts.ts` | 阶段转换、角色提示、工具权限过滤、证据与修订账本、只读循环保护、临时错误重试、返工与用量统计。 |
+| `src/run.ts`、`src/evidence.ts`、`src/retry.ts`、`src/workspace.ts`、`src/contracts.ts` | 阶段转换与编排主线、角色提示、工具权限过滤、证据与修订账本、工作区指纹、只读循环保护、临时错误重试、返工与用量统计。 |
 | `src/context.ts` | 分角色 Token 估算、溢出缩容重打包、早期工具输出压缩与历史证据索引保留。 |
 
 第一条可用链路是「选两个模型 → 完成一个真实修改 → 强模型依据证据验收 → 原会话交付」。验收场景与成本对照方法见[验证记录与交付计划](verification.md)。

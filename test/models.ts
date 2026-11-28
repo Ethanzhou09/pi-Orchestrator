@@ -29,6 +29,10 @@ export default function(pi: ExtensionAPI) {
     }]);
     return;
   }
+  if (scenario === "plan-error") {
+    planner.setResponses([reply([], {stopReason: "error", errorMessage: "401 Unauthorized"})]);
+    return;
+  }
   if (scenario === "architecture" || scenario === "read-loop" || scenario === "grep-loop") {
     const readPart = (offset: number) => scenario === "grep-loop"
       ? call("grep", {pattern: "Parser", path: "sample.txt"})

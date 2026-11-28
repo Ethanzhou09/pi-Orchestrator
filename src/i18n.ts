@@ -75,6 +75,7 @@ const zh = {
     hintSave: "Enter 保存",
     hintClearFilter: "Esc 清除筛选",
     hintCancel: "Esc 取消",
+    clearFilterToSave: "存在无匹配筛选，请先按 Esc 清除后再保存",
     blockedMessage: "选择模型组合",
   },
   workflow: {
@@ -90,6 +91,8 @@ const zh = {
     omittedItems: (n: number) => `… 另 ${n} 项`,
     retrying: (attempt: number, max: number, reason: string) =>
       `临时错误，正在第 ${attempt}/${max} 次重试 (${reason})`,
+    modelWaiting: "等待模型响应",
+    modelGenerating: "正在生成",
     criteriaHeader: "验收条件",
     usageHeader: "角色用量",
     usageRow: (label: string, model: string, calls: number, inp: string, out: string, cache: string, cost: string) =>
@@ -192,6 +195,8 @@ const zh = {
     missingUserEntry: "缺少当前用户消息。",
     interruptedPrevious: "上一次执行中断。请检查已有改动，再发送新要求以继续。",
     retryWorking: (base: string, attempt: number, max: number) => `${base} · 重试 (${attempt}/${max})`,
+    modelWaiting: "等待响应",
+    modelGenerating: "正在生成",
   },
   profile: {
     unavailableModel: (role: string, id: string) => `${role} 模型不可用或不在当前模型范围内：${id}。请检查 /login 或 /scoped-models。`,
@@ -238,6 +243,7 @@ const en: typeof zh = {
     hintSave: "Enter save",
     hintClearFilter: "Esc clear filter",
     hintCancel: "Esc cancel",
+    clearFilterToSave: "Clear empty filter (Esc) before saving",
     blockedMessage: "Select model pairing",
   },
   workflow: {
@@ -253,6 +259,8 @@ const en: typeof zh = {
     omittedItems: (n: number) => `… +${n} more`,
     retrying: (attempt: number, max: number, reason: string) =>
       `Transient error, retry ${attempt}/${max} (${reason})`,
+    modelWaiting: "Waiting for model response",
+    modelGenerating: "Generating",
     criteriaHeader: "Acceptance Criteria",
     usageHeader: "Role Usage",
     usageRow: (label: string, model: string, calls: number, inp: string, out: string, cache: string, cost: string) =>
@@ -355,6 +363,8 @@ const en: typeof zh = {
     missingUserEntry: "Missing current user message.",
     interruptedPrevious: "Previous execution was interrupted. Inspect existing workspace changes and send a new message to continue.",
     retryWorking: (base: string, attempt: number, max: number) => `${base} · retry (${attempt}/${max})`,
+    modelWaiting: "waiting",
+    modelGenerating: "generating",
   },
   profile: {
     unavailableModel: (role: string, id: string) => `${role} model unavailable or out of scope: ${id}. Check /login or /scoped-models.`,

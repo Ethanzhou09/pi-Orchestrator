@@ -5,13 +5,10 @@ import {
 } from "@earendil-works/pi-ai";
 import { DISPATCH, ENTRY, LEGACY_MODEL, LEGACY_PROVIDER } from "./profile.ts";
 import { t } from "./i18n.ts";
+import { emptyUsage } from "./workflow-state.ts";
 
 export const RUN_TOOL = "orchestrate_run";
 export type Snapshot = { system: string; history: Message[] };
-
-export function emptyUsage(): Usage {
-  return {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0}};
-}
 
 // Preserve the public conversation without replaying provider-specific reasoning or unmatched tool IDs.
 function snapshot(messages: Message[]): Snapshot {

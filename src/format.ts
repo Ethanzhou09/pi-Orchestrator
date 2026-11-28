@@ -30,3 +30,13 @@ export function shortModelId(full: string): string {
   const slash = full.indexOf("/");
   return slash >= 0 ? full.slice(slash + 1) : full;
 }
+
+export function clip(s: string, max: number): string {
+  if (s.length <= max) return s;
+  return s.slice(0, Math.floor(max / 2)) + "\n[… truncated …]\n" + s.slice(-Math.floor(max / 2));
+}
+
+export function clipOneLine(s: string, max: number): string {
+  const single = s.replace(/\s+/g, " ").trim();
+  return single.length <= max ? single : single.slice(0, max - 1) + "…";
+}

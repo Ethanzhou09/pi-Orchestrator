@@ -6,7 +6,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { formatCost, formatTokens } from "./format.ts";
 import { resolveLanguage, t, type Language } from "./i18n.ts";
-import { choice, modelName, type Role, type Roles } from "./profile.ts";
+import { choice, modelName, swapRoleChoices, type Role, type Roles } from "./profile.ts";
 
 type ModelEntry = {
   id: string;
@@ -16,18 +16,17 @@ type ModelEntry = {
 
 export function pickRoleModels(
   ctx: ExtensionContext,
-  names: string[],
+  models: Model<Api>[],
   previous?: Roles,
   onLocaleChange?: (lang: Language) => void,
 ) {
-  const entries: ModelEntry[] = names.map(id => {
-    const slash = id.indexOf("/");
-    const provider = slash >= 0 ? id.slice(0, slash) : "";
-    const modelId = slash >= 0 ? id.slice(slash + 1) : id;
-    const model = ctx.modelRegistry.find(provider, modelId)!;
-    const displayName = model.name && model.name !== model.id ? " " + model.name : "";
-    return {id, model, searchText: id + displayName};
-  });
+  const entries: ModelEntry[] = [...models]
+    .sort((a, b) => modelName(a).localeCompare(modelName(b)))
+    .map(model => {
+      const id = modelName(model);
+      const displayName = model.name && model.name !== model.id ? " " + model.name : "";
+      return { id, model, searchText: id + displayName };
+    });
   const entryById = new Map(entries.map(e => [e.id, e]));
 
   function select(role: Role, id: string) {
@@ -38,12 +37,12 @@ export function pickRoleModels(
   function initial(role: Role) {
     const preferred = previous?.[role] ?? ctx.model;
     const id = preferred && modelName(preferred);
-    return select(role, id && entryById.has(id) ? id : names[0]);
+    return select(role, id && entryById.has(id) ? id : entries[0].id);
   }
 
-  const roles: Roles = {planner: initial("planner"), executor: initial("executor")};
-  const filters: Record<Role, string> = {planner: "", executor: ""};
-  const filtered: Record<Role, ModelEntry[]> = {planner: [...entries], executor: [...entries]};
+  const roles: Roles = { planner: initial("planner"), executor: initial("executor") };
+  const filters: Record<Role, string> = { planner: "", executor: "" };
+  const filtered: Record<Role, ModelEntry[]> = { planner: [...entries], executor: [...entries] };
   const selectedIndex: Record<Role, number> = {
     planner: Math.max(0, filtered.planner.findIndex(e => e.id === modelName(roles.planner))),
     executor: Math.max(0, filtered.executor.findIndex(e => e.id === modelName(roles.executor))),
@@ -53,13 +52,16 @@ export function pickRoleModels(
 
   return ctx.ui.custom<Roles | undefined>((tui, theme, keys, done) => {
     let active: Role = "planner";
+    let confirmBlocked = false;
+    const hasEmptyFilter = () => filtered.planner.length === 0 || filtered.executor.length === 0;
     const maxRows = () => Math.max(2, Math.min(8, tui.terminal.rows - 13));
-    let lastLayout: {leftWidth: number; gapWidth: number; listStartY: number; visibleRows: number} | undefined;
+    let lastLayout: { leftWidth: number; gapWidth: number; listStartY: number; visibleRows: number } | undefined;
 
     function levels(role: Role) {
       const spec = roles[role];
       if (ctx.scopedModels.some(s => s.thinkingLevel && modelName(s.model) === modelName(spec))) return [spec.thinkingLevel];
-      return getSupportedThinkingLevels(ctx.modelRegistry.find(spec.provider, spec.id)!);
+      const model = entryById.get(modelName(spec))?.model ?? ctx.modelRegistry.find(spec.provider, spec.id);
+      return model ? getSupportedThinkingLevels(model) : [spec.thinkingLevel];
     }
 
     function applyFilter(role: Role, preferredId = modelName(roles[role])) {
@@ -94,14 +96,13 @@ export function pickRoleModels(
       const idx = selectedIndex[role];
       const start = Math.max(0, Math.min(idx - Math.floor(limit / 2), list.length - limit));
       const end = Math.min(list.length, start + limit);
-      return {start, end};
+      return { start, end };
     }
 
     function swapRoles() {
-      const prevPlanner = roles.planner;
-      const prevExecutor = roles.executor;
-      roles.planner = choice(ctx, modelName(prevExecutor), "planner", prevExecutor.thinkingLevel);
-      roles.executor = choice(ctx, modelName(prevPlanner), "executor", prevPlanner.thinkingLevel);
+      const swapped = swapRoleChoices(ctx, roles, lang);
+      roles.planner = swapped.planner;
+      roles.executor = swapped.executor;
       if (filters.planner && !fuzzyFilter(entries, filters.planner, e => e.searchText).some(e => e.id === modelName(roles.planner))) {
         filters.planner = "";
       }
@@ -131,7 +132,7 @@ export function pickRoleModels(
       }
 
       // Model rows
-      const {start, end} = visibleRange(role, rows);
+      const { start, end } = visibleRange(role, rows);
       if (!list.length) {
         colLines.push(truncateToWidth(theme.fg("warning", "  " + m.picker.noMatches), colWidth, "…"));
         for (let r = 1; r < rows; r++) colLines.push("");
@@ -239,7 +240,7 @@ export function pickRoleModels(
         lines.push(theme.fg("borderMuted", innerRule));
 
         // Record Y offset where the model list rows start (after filter line)
-        lastLayout = {leftWidth, gapWidth, listStartY: lines.length + 1, visibleRows: rows};
+        lastLayout = { leftWidth, gapWidth, listStartY: lines.length + 1, visibleRows: rows };
 
         const leftCol = renderColumn("planner", leftWidth, rows, m);
         const rightCol = renderColumn("executor", rightWidth, rows, m);
@@ -254,6 +255,10 @@ export function pickRoleModels(
           theme.fg("accent", modelName(roles.executor)) + theme.fg("dim", ` (${roles.executor.thinkingLevel})`);
         lines.push("", ...wrapTextWithAnsi(preview, width));
 
+        if (confirmBlocked && hasEmptyFilter()) {
+          lines.push(...wrapTextWithAnsi(theme.fg("warning", "! " + m.picker.clearFilterToSave), width));
+        }
+
         const hint = [
           m.picker.hintCols,
           m.picker.hintNav,
@@ -261,7 +266,7 @@ export function pickRoleModels(
           levels(active).length > 1 ? m.picker.hintTab : "",
           m.picker.hintSwap,
           m.picker.hintLang,
-          m.picker.hintSave,
+          hasEmptyFilter() ? "" : m.picker.hintSave,
           filters[active] ? m.picker.hintClearFilter : m.picker.hintCancel,
         ].filter(Boolean).join(" · ");
         lines.push(...wrapTextWithAnsi(theme.fg("dim", hint), width));
@@ -274,21 +279,33 @@ export function pickRoleModels(
           active = targetRole;
           const delta = event.wheelDelta < 0 ? -1 : 1;
           moveSelection(targetRole, selectedIndex[targetRole] + delta);
-          return {handled: true, render: true};
+          return { handled: true, render: true };
         }
         if (event.button === "left" && (event.type === "click" || event.type === "press")) {
           active = targetRole;
           const rowInList = event.y - lastLayout.listStartY;
           if (rowInList >= 0 && rowInList < lastLayout.visibleRows) {
-            const {start, end} = visibleRange(targetRole, lastLayout.visibleRows);
+            const { start, end } = visibleRange(targetRole, lastLayout.visibleRows);
             const idx = start + rowInList;
             if (idx < end) moveSelection(targetRole, idx);
           }
-          return {handled: true, render: true};
+          return { handled: true, render: true };
         }
         return undefined;
       },
       handleInput(data) {
+        if (keys.matches(data, "tui.select.confirm")) {
+          if (hasEmptyFilter()) {
+            if (filtered[active].length > 0) {
+              active = active === "planner" ? "executor" : "planner";
+            }
+            confirmBlocked = true;
+            tui.requestRender();
+            return;
+          }
+          return done(roles);
+        }
+        confirmBlocked = false;
         if (keys.matches(data, "tui.select.cancel")) {
           if (filters[active]) {
             filters[active] = "";
@@ -298,13 +315,14 @@ export function pickRoleModels(
           }
           return done(undefined);
         }
-        if (keys.matches(data, "tui.select.confirm")) return done(roles);
         if (matchesKey(data, "left")) active = "planner";
         else if (matchesKey(data, "right")) active = "executor";
         else if (matchesKey(data, "tab")) {
-          const options = levels(active);
-          const spec = roles[active];
-          spec.thinkingLevel = options[(options.indexOf(spec.thinkingLevel) + 1) % options.length];
+          if (filtered[active].length) {
+            const options = levels(active);
+            const spec = roles[active];
+            spec.thinkingLevel = options[(options.indexOf(spec.thinkingLevel) + 1) % options.length];
+          }
         } else if (matchesKey(data, "ctrl+x")) {
           swapRoles();
         } else if (matchesKey(data, "ctrl+l")) {
@@ -343,5 +361,5 @@ export function pickRoleModels(
         tui.requestRender();
       },
     };
-  }, {blocked: {kind: "question", message: t(lang).picker.blockedMessage}});
+  }, { blocked: { kind: "question", message: t(lang).picker.blockedMessage } });
 }
