@@ -20,7 +20,7 @@
 
 **Pi Orchestrator** brings an AGY-style **Architect → Executor → Reviewer** workflow into Pi Coding Agent as a first-class virtual model (`orchestrator`).
 
-Instead of choosing between burning frontier-model tokens on routine file edits and risking unverified shortcuts from a small fast model, Pi Orchestrator pairs **two distinct models**:
+You can pair a reasoning model with a faster coding model, or assign the same model to both roles.
 
 1. **Planner &amp; Reviewer (`Orchestrator Model`)** — analyzes the request, answers simple questions or read-only codebase inquiries directly, or drafts a concrete plan with numbered acceptance criteria (`C1, C2, ...`).
 2. **Executor (`Executor Model`)** — receives only the approved plan, constraints, and relevant evidence to implement edits, run commands/tests, and submit a work report.
@@ -33,10 +33,10 @@ Throughout the entire flow, internal planning drafts, tool-call chatter, and rew
 ## Features
 
 - **Dual-Path Intelligence**: Conversational questions and read-only codebase analyses are answered directly via `answer_directly` (zero executor calls), while tasks requiring edits, commands, or verification automatically route through `submit_plan` → Executor → `finish_review`.
+- **Follow-up questions about code.** After the Planner reads `paginate.ts`, ask “What happens if the list is empty?” in the same session. The Planner checks the file version and can reuse the earlier read if the file is unchanged and the full result is still in context. A changed file needs a fresh read. Questions about current directory contents or search matches need a fresh listing or search. [File version benchmark](docs/orchestrator/verification.md#规划者的文件版本检查)
 - **Evidence &amp; Revision Ledger**: Host tool executions get evidence IDs (`E1..En`) and workspace revisions (`rev`). The revision advances after observed changes, successful writes, or when a dispatched tool's side effects cannot be determined. Acceptance requires successful evidence from the current revision for each work criterion (`C1..Cn`).
 - **Required Command Evidence**: A plan can bind exact `bash` or `powershell` commands to criteria. Each bound command needs a successful host execution on the current revision, cited under that criterion. Exit codes come from host metadata, not stdout or the worker's report. Quoting a UI label such as `Save changes` does not turn it into a command requirement.
-- **Automated Repair Loop**: When verification reveals missing checks or failed assertions, the Reviewer sends only the unmet criteria back to the Executor (configurable `maxRepairRounds`, `0–5`, default `3`).
-- **Per-Role Context Budgeting &amp; Prompt-Cache Preservation**: The shared Pi session uses the smaller context window of the two models, while each Planner, Executor, and Reviewer call independently budgets against its own physical model window and output cap. Each stage uses an isolated `sessionId` and keeps an incremental transcript of paired tool-call exchanges. When the window fills or shrinks, it compacts or releases old text and images while preserving evidence summaries and re-check hints and reusing the prompt prefix where it fits.
+- **Per-role context and prompt caching.** Pi shows the smaller of the two model context windows. Each stage budgets against its own model’s window and output limit and keeps its own tool transcript. Within a Pi session, planning and review share the Planner’s model-specific `sessionId`. The Executor gets a separate ID even when both roles use the same model. As space runs low, the stage keeps evidence summaries and reuses the prompt prefix where it fits.
 - **Crafted Interactive TUI**:
   - **Bilingual English &amp; Chinese UI**: defaults to English (`locale: "en"`), and supports switching to Chinese or OS-locale auto-detection at any time via `/orchestrator config lang en|zh|auto`, `PI_ORCHESTRATOR_LANG`, or `Ctrl+L` inside the role picker.
   - **Dual-Column Fuzzy Picker** (`/orchestrator`): per-column live fuzzy filtering (blocking `Enter` save while either column has an active zero-match filter), thinking-level cycling (`Tab`), live capability &amp; pricing strips, shared window indicator, `Ctrl+X` role swap, `Ctrl+L` live language toggle, and mouse support.
@@ -44,7 +44,6 @@ Throughout the entire flow, internal planning drafts, tool-call chatter, and rew
   - **Persistent Footer Status**: displays the active role pairing and thinking levels in the Pi status bar.
 - **Resilient Execution**:
   - **Bounded Concurrent Reads**: independent built-in read-only tool batches (`read`, `grep`, `find`, `ls`) execute concurrently (up to 4) and commit evidence in deterministic call order.
-  - Transient model errors allow two retries by default. The orchestrator honors Pi’s `retry.provider.maxRetries`, `retry.enabled: false`, and server-provided `Retry-After` within `retry.provider.maxRetryDelayMs`. The workflow shows the wait before each retry.
   - Multi-step dynamic window shrinking on confirmed context-overflow errors.
   - **Graceful Steering**: a dispatched side-effecting operation that is interrupted is recorded once as **outcome unknown**. If the tool passed a path or URL as its target, the next plan gets the exact value, not the shortened display label. The operation is not replayed automatically.
   - **No-Progress Guards**: identical reads count as repeats if any complete matching copy is still in the outgoing context. Identical tool failures across consecutive batches without new evidence or observed workspace changes first prompt a change of approach; continued identical failures close the stage with a report or blocker. These guards add no total call or time limit.
@@ -88,13 +87,13 @@ The collapsed workflow shows up to three recent stages, the active tool or model
 
 ### 1. Installation
 
-Requires **Pi Coding Agent `1.6.1+`** and **Node.js `22+`**. Install directly from GitHub:
+Requires **Pi Coding Agent `1.6.1+`** and **Node.js `22+`**. The unpinned install tracks `main`, which defaults to three review-requested repair rounds and an unlimited task duration.
 
 ```sh
 pi install git:github.com/Ethanzhou09/pi-Orchestrator
 ```
 
-To pin a specific release tag:
+To pin `v0.1.1`, which defaults to one repair round and a 600-second task deadline, install the tagged version.
 
 ```sh
 pi install git:github.com/Ethanzhou09/pi-Orchestrator@v0.1.1
@@ -113,6 +112,8 @@ pi update --extensions
 # Or update only Pi Orchestrator
 pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 ```
+
+A tagged install stays pinned on update. After upgrading to `main`, previously saved settings still apply. Run `/orchestrator config repair 3 timeout 0` to adopt both current defaults.
 
 ### 2. Select Models &amp; Run
 
@@ -182,7 +183,16 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
 | `deadlineSeconds` | Integer `0` or `1–3600` | `0` | Total task timeout in seconds. `0` means no time limit, so long exploratory tasks keep running until they finish, are cancelled, or are steered |
 | `locale` | `"en" \| "zh" \| "auto"` | `"en"` | UI display language (`"auto"` detects OS locale; `PI_ORCHESTRATOR_LANG=zh\|en` overrides for a single process) |
 
-*(Unsupported schema versions other than `1` are rejected on both load and save without overwriting existing files; legacy `maxModelCalls` fields from older v1 configs are automatically stripped on load/save. Existing positive `deadlineSeconds` values are preserved until you change them; set `timeout 0` to disable the limit.)*
+The extension reads and writes schema version `1`, preserves files with an unsupported version, and strips the legacy `maxModelCalls` field from v1 settings.
+
+#### Review repairs and provider retries
+
+| Trigger | Default behavior on `main` | Setting |
+| --- | --- | --- |
+| The Reviewer returns `revise` | The Executor addresses the unmet criteria and submits the work for review again. Up to 3 repairs give at most 4 reviews including the initial review. | `maxRepairRounds` in `orchestrator.json` |
+| A model request hits a transient error, such as HTTP 429 | The orchestrator retries that call up to 2 times, for at most 3 attempts. | `retry.provider.maxRetries` in Pi’s `settings.json`. Set `retry.enabled` to `false` to disable these retries. |
+
+The workflow displays the wait before a provider retry. If the server’s `Retry-After` exceeds the configured `retry.provider.maxRetryDelayMs` ceiling, the call ends with an error.
 
 ---
 
