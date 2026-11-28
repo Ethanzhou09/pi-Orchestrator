@@ -9,7 +9,10 @@ import {
   type Profile, type Roles, type SettingsPatch, type StoredSettings,
 } from "./profile.ts";
 import { RUN_TOOL, type ModelLimits } from "./provider.ts";
+import { parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
 import { summarizeTotalsCacheHit, type FinishedDetails } from "./workflow-state.ts";
+
+export { parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
 
 function lastResult(branch: SessionEntry[]) {
   for (const entry of branch.toReversed()) {
@@ -17,29 +20,6 @@ function lastResult(branch: SessionEntry[]) {
       return entry.message.details as FinishedDetails | undefined;
     }
   }
-}
-
-export function parseConfigArgs(tokens: string[]): SettingsPatch | undefined {
-  if (!tokens.length) return undefined;
-  const m = t();
-  const patch: SettingsPatch = {};
-  for (let i = 0; i < tokens.length; i += 2) {
-    const key = tokens[i];
-    const raw = tokens[i + 1];
-    if (raw === undefined) throw new Error(m.ext.configUsage);
-    if (key === "lang" || key === "locale") {
-      const parsed = parseLocaleInput(raw);
-      if (!parsed) throw new Error(m.ext.configLangError(raw));
-      patch.locale = parsed;
-      continue;
-    }
-    const num = Number(raw);
-    if (!Number.isInteger(num)) throw new Error(m.ext.configIntError(key, raw));
-    if (key === "repair") patch.maxRepairRounds = num;
-    else if (key === "timeout") patch.deadlineSeconds = num;
-    else throw new Error(m.ext.configUnknownKey(key));
-  }
-  return patch;
 }
 
 export type RolePickSelection = {
@@ -116,7 +96,7 @@ export function getOrchestratorCompletions(argumentPrefix: string, cachedCandida
       const opts = [
         { value: base + "lang ", label: "lang <auto|zh|en>", description: m.ext.autocomplete.lang },
         { value: base + "repair ", label: "repair <0-5>", description: m.ext.autocomplete.repair },
-        { value: base + "timeout ", label: "timeout <1-3600>", description: m.ext.autocomplete.timeout },
+        { value: base + "timeout ", label: "timeout <0|1-3600>", description: m.ext.autocomplete.timeout },
       ];
       return last ? fuzzyFilter(opts, last, item => item.label) : opts;
     }
@@ -230,14 +210,22 @@ async function promptInteractiveConfig(ctx: ExtensionContext, deps: Orchestrator
   if (picked === repairOpt) {
     const raw = await ctx.ui.input(m.ext.configRepairInput, String(current.maxRepairRounds));
     if (raw === undefined) return undefined;
-    const num = Number(raw.trim());
-    if (!Number.isInteger(num)) throw new Error(m.ext.configRepairIntError);
+    const num = parseInteractiveNumber(raw);
+    // Blank input keeps the stored value instead of coercing "" into 0.
+    if (num === undefined) {
+      if (!raw.trim()) return undefined;
+      throw new Error(m.ext.configRepairIntError);
+    }
     return { maxRepairRounds: num };
   }
   const raw = await ctx.ui.input(m.ext.configTimeoutInput, String(current.deadlineSeconds));
   if (raw === undefined) return undefined;
-  const num = Number(raw.trim());
-  if (!Number.isInteger(num)) throw new Error(m.ext.configTimeoutIntError);
+  const num = parseInteractiveNumber(raw);
+  if (num === undefined) {
+    // Blank input keeps the stored deadline; only an explicit 0 disables the limit.
+    if (!raw.trim()) return undefined;
+    throw new Error(m.ext.configTimeoutIntError);
+  }
   return { deadlineSeconds: num };
 }
 

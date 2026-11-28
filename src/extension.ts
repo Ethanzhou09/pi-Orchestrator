@@ -1,6 +1,7 @@
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { chooseRoles, registerOrchestratorCommand } from "./commands.ts";
+import { taskSignal } from "./deadline.ts";
 import { shortModelId } from "./format.ts";
 import { setLocaleSetting, t } from "./i18n.ts";
 import {
@@ -232,8 +233,7 @@ export default function orchestrator(pi: ExtensionAPI) {
       const readOnlyTools = new Set(pi.getAllTools().filter(tool => tool.annotations?.readOnlyHint === true).map(tool => tool.name));
       const interrupt = new AbortController();
       active = interrupt;
-      const timeout = AbortSignal.timeout(config.deadlineSeconds * 1000);
-      const signal = AbortSignal.any([interrupt.signal, timeout, ...(hostSignal ? [hostSignal] : [])]);
+      const signal = taskSignal(interrupt.signal, config.deadlineSeconds, hostSignal);
       try {
         let lastWorking: string | undefined;
         return await runTask(ctx, config, snapshot, signal, s => ctx.ui.setStatus(ENTRY, s), activity => {

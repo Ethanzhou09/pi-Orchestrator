@@ -2,6 +2,12 @@
 
 All notable changes to **Pi Orchestrator** are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Task deadline defaults to unlimited (`src/settings.ts`, `src/deadline.ts`, `src/extension.ts`)**: `deadlineSeconds: 0` (the new default) skips the task timer so long exploratory runs are not cut off; positive values `1–3600` still abort with `Task timed out`. `/orchestrator config timeout 0` disables the limit, status/config labels report "unlimited" instead of `0s`, and manual cancel plus steering still interrupt the run. Existing positive settings continue to apply until changed.
+- **Blank interactive input keeps the stored setting (`src/commands.ts`, `src/settings.ts`)**: the interactive `/orchestrator config` prompt now parses numeric answers with `parseInteractiveNumber`, so an empty or whitespace-only timeout answer keeps the current deadline instead of coercing `""` to `0` and silently disabling the limit; only an explicit `0` does. Non-integer input still raises the validation error.
+
 ## [0.1.1] - 2026-11-28
 
 ### Fixed

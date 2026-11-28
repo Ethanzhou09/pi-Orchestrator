@@ -127,8 +127,8 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 | `/orchestrator <planner> <executor>` | Directly bind two `provider/model` IDs (e.g. `/orchestrator deepseek/deepseek-v4-pro deepseek/deepseek-flash`) |
 | `/orchestrator status` | Show active state, roles, thinking levels, shared context window, repair/timeout settings, and last task token, cost, and input cache hit rate breakdown |
 | `/orchestrator swap` | Swap the configured Planner and Executor models |
-| `/orchestrator config` | Interactively adjust `locale` (`auto`/`zh`/`en`), `maxRepairRounds` (`0–5`), and `deadlineSeconds` (`1–3600`) |
-| `/orchestrator config repair <n> timeout <s> lang <l>` | Update repair rounds, timeout, and/or UI language inline |
+| `/orchestrator config` | Interactively adjust `locale` (`auto`/`zh`/`en`), `maxRepairRounds` (`0–5`), and `deadlineSeconds` (`0` = unlimited, `1–3600`) |
+| `/orchestrator config repair <n> timeout <s> lang <l>` | Update repair rounds, timeout (`0` disables the limit), and/or UI language inline |
 
 > Tab autocomplete is supported for subcommands (`status`, `swap`, `config`) and available `provider/model` names.
 
@@ -169,7 +169,7 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
     "thinkingLevel": "low"
   },
   "maxRepairRounds": 1,
-  "deadlineSeconds": 600,
+  "deadlineSeconds": 0,
   "locale": "en"
 }
 ```
@@ -178,10 +178,10 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
 | --- | --- | --- | --- |
 | `planner` / `executor` | `{ provider, id, thinkingLevel }` | — | Physical model references and reasoning levels (reuses Pi credentials) |
 | `maxRepairRounds` | Integer `0–5` | `1` | Maximum rework rounds after `verdict: "revise"` |
-| `deadlineSeconds` | Integer `1–3600` | `600` | Total task timeout in seconds |
+| `deadlineSeconds` | Integer `0` or `1–3600` | `0` | Total task timeout in seconds. `0` means no time limit, so long exploratory tasks keep running until they finish, are cancelled, or are steered |
 | `locale` | `"en" \| "zh" \| "auto"` | `"en"` | UI display language (`"auto"` detects OS locale; `PI_ORCHESTRATOR_LANG=zh\|en` overrides for a single process) |
 
-*(Unsupported schema versions other than `1` are rejected on both load and save without overwriting existing files; legacy `maxModelCalls` fields from older v1 configs are automatically stripped on load/save.)*
+*(Unsupported schema versions other than `1` are rejected on both load and save without overwriting existing files; legacy `maxModelCalls` fields from older v1 configs are automatically stripped on load/save. Existing positive `deadlineSeconds` values are preserved until you change them; set `timeout 0` to disable the limit.)*
 
 ---
 

@@ -216,10 +216,11 @@ test("Pi terminal: select two roles, cancel edits and watch the workflow", t => 
   assert.equal(readFileSync(join(cwd, "sample.txt"), "utf8"), "OK");
 });
 
-function startRpc(t, cwd, env, args) {
+function startRpc(t, cwd, env, args, responders = {}) {
   const child = spawn("pi", [...args, "--mode", "rpc"], {cwd, env, stdio: ["pipe","pipe","pipe"]});
   t.after(() => { child.stdin.end(); child.kill(); });
   const picks = [];
+  const inputs = [];
   const notifications = new EventEmitter();
   const events = [];
   const pending = new Map();
@@ -231,7 +232,11 @@ function startRpc(t, cwd, env, args) {
     if (event.type === "agent_settled") notifications.emit("settled");
     if (event.type === "extension_ui_request" && event.method === "select") {
       picks.push(event.options);
-      const value = ["fixture-p/p", "fixture-e/e"][picks.length - 1];
+      const value = responders.select?.(event, picks) ?? ["fixture-p/p", "fixture-e/e"][picks.length - 1];
+      child.stdin.write(JSON.stringify({type:"extension_ui_response", id:event.id, value}) + "\n");
+    } else if (event.type === "extension_ui_request" && event.method === "input") {
+      inputs.push({title: event.title, value: event.value ?? event.placeholder});
+      const value = responders.input?.(event, inputs) ?? "";
       child.stdin.write(JSON.stringify({type:"extension_ui_response", id:event.id, value}) + "\n");
     } else if (event.type === "response") pending.get(event.id)?.(event);
   });
@@ -256,8 +261,71 @@ function startRpc(t, cwd, env, args) {
     ]);
     return events.slice(start).filter(e => e.type === "message_end" && e.message.role === "assistant").map(e => e.message);
   }
-  return {command, picks, promptAndSettle};
+  return {command, picks, inputs, promptAndSettle};
 }
+
+for (const [deadlineSeconds, expected, forbidden] of [
+  [1, /timed out/i, /Slow check finished/],
+  [0, /Slow check finished/, /timed out/i],
+]) {
+  test(`Pi: deadlineSeconds ${deadlineSeconds} ${deadlineSeconds === 0 ? "runs without a task deadline" : "aborts a slow task"}`, t => {
+    const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-deadline-"));
+    t.after(() => rmSync(cwd, {recursive: true, force: true}));
+    const configDir = join(cwd, "config");
+    mkdirSync(configDir, {recursive: true});
+    writeFileSync(join(configDir, "orchestrator.json"), JSON.stringify({version: 1, deadlineSeconds}));
+    const args = ["-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session",
+      "-e", root, "-e", join(root, "test/models.ts"), "--model", "orchestrator",
+      "--orchestrator-planner", "fixture-p/p", "--orchestrator-executor", "fixture-e/e", "--mode", "json"];
+    const run = spawnSync("pi", [...args, "-p", "Run the slow check and verify it."], {
+      cwd, encoding: "utf8", timeout: 20000,
+      env: {...process.env, PI_CODING_AGENT_DIR: configDir, PI_OFFLINE: "1", PI_TELEMETRY: "0",
+        PI_ORCHESTRATOR_LANG: "en", ORCHESTRATOR_TEST: "deadline"},
+    });
+    assert.equal(run.status, 0, run.stderr + run.stdout.slice(-1000));
+    const events = run.stdout.trim().split("\n").map(line => JSON.parse(line));
+    const result = events.filter(e => e.type === "message_end").map(e => e.message)
+      .find(m => m.role === "toolResult" && m.toolName === "orchestrate_run");
+    assert.equal(result.details.status, "partial");
+    const publicText = events.filter(e => e.type === "message_update" && e.assistantMessageEvent.type === "text_delta")
+      .map(e => e.assistantMessageEvent.delta).join("");
+    assert.doesNotMatch(publicText, forbidden);
+    assert.match(publicText, expected);
+  });
+}
+
+test("interactive config keeps a stored timeout for blank input and disables it only on explicit 0", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-config-input-"));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const configDir = join(cwd, "config");
+  mkdirSync(configDir, {recursive: true});
+  const profilePath = join(configDir, "orchestrator.json");
+  writeFileSync(profilePath, JSON.stringify({
+    version: 1,
+    planner: {provider: "fixture-p", id: "p", thinkingLevel: "off"},
+    executor: {provider: "fixture-e", id: "e", thinkingLevel: "off"},
+    maxRepairRounds: 1,
+    deadlineSeconds: 300,
+    locale: "en",
+  }));
+  const answers = ["", "0"];
+  const args = ["-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session",
+    "-e", root, "-e", join(root, "test/models.ts")];
+  const {command, inputs} = startRpc(t, cwd, {...process.env, PI_CODING_AGENT_DIR: configDir, PI_OFFLINE: "1",
+    PI_TELEMETRY: "0", PI_ORCHESTRATOR_LANG: "en"}, [...args, "--model", "fixture-p/p"], {
+    select: event => event.options.find(option => /timeout/i.test(option)),
+    input: () => answers.shift() ?? "",
+  });
+  const stored = () => JSON.parse(readFileSync(profilePath, "utf8")).deadlineSeconds;
+
+  await command("prompt", {message: "/orchestrator config"});
+  assert.equal(inputs.length, 1, JSON.stringify(inputs));
+  assert.equal(stored(), 300, "blank input must keep the existing 300s deadline");
+
+  await command("prompt", {message: "/orchestrator config"});
+  assert.equal(inputs.length, 2, JSON.stringify(inputs));
+  assert.equal(stored(), 0, "an explicit 0 disables the deadline");
+});
 
 test("Pi model picker selects and persists both roles; switch back to a normal model", async t => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-picker-"));
@@ -299,6 +367,10 @@ test("Pi model picker selects and persists both roles; switch back to a normal m
   assert.equal(configured.maxRepairRounds, 2);
   assert.equal(configured.deadlineSeconds, 300);
   assert.equal(configured.locale, "en");
+  await command("prompt", {message: "/orchestrator config timeout 0"});
+  assert.equal(JSON.parse(readFileSync(join(configDir, "orchestrator.json"), "utf8")).deadlineSeconds, 0);
+  await command("prompt", {message: "/orchestrator config timeout 300"});
+  assert.equal(JSON.parse(readFileSync(join(configDir, "orchestrator.json"), "utf8")).deadlineSeconds, 300);
   await command("prompt", {message: "/orchestrator config lang zh"});
   assert.equal(JSON.parse(readFileSync(join(configDir, "orchestrator.json"), "utf8")).locale, "zh");
   await command("prompt", {message: "/orchestrator config lang auto"});
@@ -473,6 +545,7 @@ test("profile read, load, and save operations never mutate runtime locale", asyn
           assert.equal(getLocaleSetting(), "en");
           const loaded = await loadProfile(ctx);
           assert.equal(loaded.locale, "zh");
+          assert.equal(loaded.deadlineSeconds, 0);
           assert.equal(getLocaleSetting(), "en");
           const savedSettings = await saveSettings({locale: "zh"});
           assert.equal(savedSettings.locale, "zh");

@@ -127,8 +127,8 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 | `/orchestrator <规划模型> <执行模型>` | 命令行快速指定两个 `provider/model`（例：`/orchestrator deepseek/deepseek-v4-pro deepseek/deepseek-flash`） |
 | `/orchestrator status` | 查看启用状态、角色模型、思考级别、共享窗口容量、返工/超时设置及最近任务的分角色 Token、费用与输入缓存命中率明细 |
 | `/orchestrator swap` | 快速互换当前的规划与执行模型 |
-| `/orchestrator config` | 交互式修改 `locale`（`auto`/`zh`/`en`）、`maxRepairRounds`（`0–5`）和 `deadlineSeconds`（`1–3600`） |
-| `/orchestrator config repair <n> timeout <s> lang <l>` | 行内直接更新最大返工次数、超时秒数或界面语言 |
+| `/orchestrator config` | 交互式修改 `locale`（`auto`/`zh`/`en`）、`maxRepairRounds`（`0–5`）和 `deadlineSeconds`（`0` 表示不限时，`1–3600`） |
+| `/orchestrator config repair <n> timeout <s> lang <l>` | 行内直接更新最大返工次数、超时秒数（`0` 关闭时限）或界面语言 |
 
 > 所有子命令（`status`、`swap`、`config`）及可用 `provider/model` 均支持斜杠命令参数自动补全。
 
@@ -169,7 +169,7 @@ pi --model orchestrator \
     "thinkingLevel": "low"
   },
   "maxRepairRounds": 1,
-  "deadlineSeconds": 600,
+  "deadlineSeconds": 0,
   "locale": "en"
 }
 ```
@@ -178,10 +178,10 @@ pi --model orchestrator \
 | --- | --- | --- | --- |
 | `planner` / `executor` | `{ provider, id, thinkingLevel }` | — | 实体模型引用与推理级别（复用 Pi 已有凭证） |
 | `maxRepairRounds` | 整数 `0–5` | `1` | 验收返回 `revise` 后的最大返工轮次 |
-| `deadlineSeconds` | 整数 `1–3600` | `600` | 单次编排任务的超时时间（秒） |
+| `deadlineSeconds` | 整数 `0` 或 `1–3600` | `0` | 单次编排任务的超时时间（秒）。`0` 表示不限时，探索性长任务会一直运行到完成、手动取消或转向 |
 | `locale` | `"en" \| "zh" \| "auto"` | `"en"` | 界面显示语言（`"auto"` 跟随系统环境；也可用 `PI_ORCHESTRATOR_LANG=zh\|en` 单次覆盖） |
 
-*(仅支持 `version: 1`，读取或保存遇到不支持的配置版本时会直接拒绝且不覆盖原文件；旧版 v1 配置中遗留的 `maxModelCalls` 字段会在读取或保存时自动清理。)*
+*(仅支持 `version: 1`，读取或保存遇到不支持的配置版本时会直接拒绝且不覆盖原文件；旧版 v1 配置中遗留的 `maxModelCalls` 字段会在读取或保存时自动清理。已保存的正数 `deadlineSeconds` 会继续生效，直到你主动修改；用 `timeout 0` 关闭时限。)*
 
 ---
 

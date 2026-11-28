@@ -4,6 +4,10 @@ import { join } from "node:path";
 import { clampThinkingLevel, getSupportedThinkingLevels, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isLocaleSetting, resolveLanguage, t, type Language, type LocaleSetting } from "./i18n.ts";
+import { defaults, validateSettings, type SettingsPatch, type StoredSettings } from "./settings.ts";
+
+export { SETTINGS_BOUNDS, UNLIMITED_DEADLINE, defaults, validateSettings } from "./settings.ts";
+export type { SettingsPatch, StoredSettings } from "./settings.ts";
 
 export const ENTRY = "orchestrator";
 export const DISPATCH = "dispatch";
@@ -12,11 +16,7 @@ export const LEGACY_PROVIDER = "pi-orchestrator-local";
 export type Role = "planner" | "executor";
 type Choice = { provider: string; id: string; thinkingLevel: ModelThinkingLevel };
 export type Roles = Record<Role, Choice>;
-export type StoredSettings = { version: 1; maxRepairRounds: number; deadlineSeconds: number; locale: LocaleSetting };
 export type Profile = Roles & StoredSettings;
-export type SettingsPatch = Partial<Pick<Profile, "maxRepairRounds" | "deadlineSeconds" | "locale">>;
-export const SETTINGS_BOUNDS = { maxRepairRounds: [0, 5], deadlineSeconds: [1, 3600] } as const;
-export const defaults: StoredSettings = { version: 1 as const, maxRepairRounds: 1, deadlineSeconds: 600, locale: "en" as LocaleSetting };
 const location = () => join(getAgentDir(), "orchestrator.json");
 export const modelName = (m: { provider: string; id: string }) => m.provider + "/" + m.id;
 
@@ -63,18 +63,6 @@ export async function readStoredLocale(): Promise<LocaleSetting> {
     // Ignore missing or unreadable profile before explicit load.
   }
   return defaults.locale;
-}
-
-export function validateSettings(profile: { maxRepairRounds: number; deadlineSeconds: number; locale?: unknown }, lang?: Language) {
-  const m = t(lang);
-  for (const [key, [min, max]] of Object.entries(SETTINGS_BOUNDS) as Array<["maxRepairRounds" | "deadlineSeconds", readonly [number, number]]>) {
-    if (!Number.isInteger(profile[key]) || profile[key] < min || profile[key] > max) {
-      throw new Error(m.profile.settingRange(key, min, max));
-    }
-  }
-  if (profile.locale !== undefined && !isLocaleSetting(profile.locale)) {
-    throw new Error(m.profile.invalidLocale(profile.locale));
-  }
 }
 
 /** Load and validate the orchestrator profile without side effects on runtime locale. */

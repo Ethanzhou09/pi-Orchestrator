@@ -163,6 +163,17 @@ export default function(pi: ExtensionAPI) {
     ]);
     return;
   }
+  if (scenario === "deadline") {
+    planner.setResponses([
+      call("submit_plan", {kind: "work", steps: ["Run slow check"], criteria: ["Check completed"]}),
+      call("finish_review", {verdict: "blocked", checks: [], message: "Slow check finished."}),
+    ]);
+    worker.setResponses([
+      call("bash", {command: "sleep 2"}),
+      report("Slow check finished."),
+    ]);
+    return;
+  }
   planner.setResponses([
     ...scenario === "inspected" ? [
       call("read", {path: "sample.txt"}),

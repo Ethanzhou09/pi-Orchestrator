@@ -4,13 +4,16 @@ import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { parseConfigArgs, parseInteractiveNumber } from "../src/settings.ts";
 import { resolveCriterionDisplay } from "../src/criteria.ts";
+import { deadlineSignal, taskSignal } from "../src/deadline.ts";
 import {
   checkReview, DEDUP_READ_MIN_CHARS, EvidenceLedger, findCriterionCheck, prioritizeReviewEvidence,
   ReadLoopTracker, validateDirectAnswerEvidence,
 } from "../src/evidence.ts";
 import { clip, clipOneLine, formatCost, formatDuration, formatTokens, shortModelId } from "../src/format.ts";
 import { callModelWithRetry, isTransientStreamError } from "../src/retry.ts";
+import { defaults, UNLIMITED_DEADLINE, validateSettings } from "../src/settings.ts";
 import { emptyUsage, resolveStageStates, resolveStoppedStage, summarizeInputCacheHit, summarizeTotalsCacheHit } from "../src/workflow-state.ts";
 import { parsePorcelainV2Paths, targetFileFingerprint, workspaceFingerprint } from "../src/workspace.ts";
 
@@ -904,4 +907,69 @@ test("summarizeInputCacheHit and summarizeTotalsCacheHit compute ratio over non-
     percent: 71,
   });
   assert.equal(summarizeTotalsCacheHit(undefined), undefined);
+});
+
+test("deadline settings default to unlimited and accept 0 or 1-3600", () => {
+  assert.equal(defaults.deadlineSeconds, 0);
+  assert.equal(UNLIMITED_DEADLINE, 0);
+  validateSettings({ maxRepairRounds: 1, deadlineSeconds: 0 });
+  validateSettings({ maxRepairRounds: 1, deadlineSeconds: 1 });
+  validateSettings({ maxRepairRounds: 1, deadlineSeconds: 3600 });
+  for (const invalid of [-1, 3601, 1.5, Number.NaN]) {
+    assert.throws(() => validateSettings({ maxRepairRounds: 1, deadlineSeconds: invalid }), /deadlineSeconds/);
+  }
+  assert.deepEqual(parseConfigArgs(["timeout", "0"]), { deadlineSeconds: 0 });
+  assert.deepEqual(parseConfigArgs(["timeout", "300"]), { deadlineSeconds: 300 });
+  assert.deepEqual(parseConfigArgs(["repair", "2", "timeout", "0"]), { maxRepairRounds: 2, deadlineSeconds: 0 });
+});
+
+test("parseInteractiveNumber keeps current settings for blank input", () => {
+  assert.equal(parseInteractiveNumber(""), undefined);
+  assert.equal(parseInteractiveNumber("   "), undefined);
+  assert.equal(parseInteractiveNumber("300"), 300);
+  assert.equal(parseInteractiveNumber(" 0 "), 0);
+  assert.equal(parseInteractiveNumber("1.5"), undefined);
+  assert.equal(parseInteractiveNumber("abc"), undefined);
+  // The old implementation coerced blank input to 0, which silently disabled the deadline.
+  assert.notEqual(Number(" ".trim()), parseInteractiveNumber(" "));
+});
+
+test("deadlineSignal starts a timer only for positive seconds and taskSignal still honors interrupts", async () => {
+  assert.equal(deadlineSignal(0), undefined);
+  assert.equal(deadlineSignal(-5), undefined);
+  assert.equal(deadlineSignal(Number.NaN), undefined);
+  assert.equal(deadlineSignal(Number.POSITIVE_INFINITY), undefined);
+
+  const timer = deadlineSignal(0.03);
+  assert.ok(timer);
+  assert.equal(timer.aborted, false);
+  await new Promise(resolve => timer.addEventListener("abort", resolve, { once: true }));
+  assert.equal(timer.reason?.name, "TimeoutError");
+
+  const interrupt = new AbortController();
+  const unlimited = taskSignal(interrupt.signal, 0);
+  assert.equal(unlimited.aborted, false);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(unlimited.aborted, false, "deadline 0 must not abort the task");
+  interrupt.abort(new Error("manual cancel"));
+  assert.equal(unlimited.aborted, true);
+  assert.equal(unlimited.reason.message, "manual cancel");
+
+  const host = new AbortController();
+  const withHost = taskSignal(new AbortController().signal, 0, host.signal);
+  host.abort(new Error("host stop"));
+  assert.equal(withHost.aborted, true);
+  assert.equal(withHost.reason.message, "host stop");
+});
+
+test("status and config labels report unlimited instead of 0s", async () => {
+  const { t } = await import("../src/i18n.ts");
+  for (const lang of ["en", "zh"]) {
+    const m = t(lang);
+    assert.match(m.ext.timeoutLabel(0), lang === "en" ? /unlimited/ : /不限时/);
+    assert.doesNotMatch(m.ext.timeoutLabel(0), /0s/);
+    assert.match(m.ext.timeoutLabel(300), /300s/);
+    assert.match(m.ext.configTimeoutOption(0), lang === "en" ? /unlimited/ : /不限时/);
+    assert.match(m.ext.statusShared("32k", 1, 0, lang, lang), lang === "en" ? /timeout unlimited/ : /超时 不限时/);
+  }
 });

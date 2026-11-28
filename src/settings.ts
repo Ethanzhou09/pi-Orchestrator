@@ -1,0 +1,55 @@
+import { isLocaleSetting, parseLocaleInput, t, type Language, type LocaleSetting } from "./i18n.ts";
+
+export type StoredSettings = { version: 1; maxRepairRounds: number; deadlineSeconds: number; locale: LocaleSetting };
+export type SettingsPatch = Partial<Pick<StoredSettings, "maxRepairRounds" | "deadlineSeconds" | "locale">>;
+export const SETTINGS_BOUNDS = { maxRepairRounds: [0, 5], deadlineSeconds: [0, 3600] } as const;
+/** `deadlineSeconds: 0` means no task-level timeout; any positive value keeps the timer. */
+export const UNLIMITED_DEADLINE = 0;
+export const defaults: StoredSettings = { version: 1 as const, maxRepairRounds: 1, deadlineSeconds: UNLIMITED_DEADLINE, locale: "en" as LocaleSetting };
+
+export function validateSettings(profile: { maxRepairRounds: number; deadlineSeconds: number; locale?: unknown }, lang?: Language) {
+  const m = t(lang);
+  for (const [key, [min, max]] of Object.entries(SETTINGS_BOUNDS) as Array<["maxRepairRounds" | "deadlineSeconds", readonly [number, number]]>) {
+    if (!Number.isInteger(profile[key]) || profile[key] < min || profile[key] > max) {
+      throw new Error(key === "deadlineSeconds" ? m.profile.deadlineRange(min, max) : m.profile.settingRange(key, min, max));
+    }
+  }
+  if (profile.locale !== undefined && !isLocaleSetting(profile.locale)) {
+    throw new Error(m.profile.invalidLocale(profile.locale));
+  }
+}
+
+/**
+ * Parse an interactive numeric answer (timeout, repair rounds).
+ * Blank or whitespace-only input returns `undefined` so callers keep the current
+ * value; coercing `""` to `0` would silently disable the task deadline.
+ */
+export function parseInteractiveNumber(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const num = Number(trimmed);
+  return Number.isInteger(num) ? num : undefined;
+}
+
+export function parseConfigArgs(tokens: string[]): SettingsPatch | undefined {
+  if (!tokens.length) return undefined;
+  const m = t();
+  const patch: SettingsPatch = {};
+  for (let i = 0; i < tokens.length; i += 2) {
+    const key = tokens[i];
+    const raw = tokens[i + 1];
+    if (raw === undefined) throw new Error(m.ext.configUsage);
+    if (key === "lang" || key === "locale") {
+      const parsed = parseLocaleInput(raw);
+      if (!parsed) throw new Error(m.ext.configLangError(raw));
+      patch.locale = parsed;
+      continue;
+    }
+    const num = Number(raw);
+    if (!Number.isInteger(num)) throw new Error(m.ext.configIntError(key, raw));
+    if (key === "repair") patch.maxRepairRounds = num;
+    else if (key === "timeout") patch.deadlineSeconds = num;
+    else throw new Error(m.ext.configUnknownKey(key));
+  }
+  return patch;
+}
