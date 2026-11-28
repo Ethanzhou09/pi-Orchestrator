@@ -1,14 +1,17 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, readdir, readFile, readlink, stat } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const IGNORED_DIRS = new Set([".git", "node_modules", ".pytest_cache", "__pycache__", ".vitest", ".nyc_output", "dist", "build", ".next", ".cache", "coverage"]);
 const SMALL_FILE_BYTES = 256 * 1024;
 const MAX_HASHED_FILES = 500;
+export const MAX_TRACKED_PATHS = 2000;
 const HASH_CONCURRENCY = 16;
+
+export type PorcelainEntry = { path: string; untracked: boolean };
 
 function sliceAfterFields(entry: string, fieldCount: number): string | undefined {
   let pos = 0;
@@ -20,28 +23,33 @@ function sliceAfterFields(entry: string, fieldCount: number): string | undefined
   return entry.slice(pos);
 }
 
-/** Parse NUL-delimited `git status --porcelain=v2 --branch -uall -z` output into affected paths. */
-export function parsePorcelainV2Paths(statusOut: string): string[] {
+/** Parse NUL-delimited `git status --porcelain=v2 --branch -uall -z` output into tracked/untracked entries. */
+export function parsePorcelainV2Entries(statusOut: string): PorcelainEntry[] {
   const tokens = statusOut.split("\0");
-  const paths: string[] = [];
+  const entries: PorcelainEntry[] = [];
   for (let i = 0; i < tokens.length; i++) {
     const entry = tokens[i];
     if (!entry || entry[0] === "#" || entry[0] === "!") continue;
     if (entry.startsWith("? ")) {
-      paths.push(entry.slice(2));
+      entries.push({ path: entry.slice(2), untracked: true });
     } else if (entry.startsWith("1 ")) {
       const p = sliceAfterFields(entry, 8);
-      if (p) paths.push(p);
+      if (p) entries.push({ path: p, untracked: false });
     } else if (entry.startsWith("2 ")) {
       const p = sliceAfterFields(entry, 9);
-      if (p) paths.push(p);
+      if (p) entries.push({ path: p, untracked: false });
       i++; // Skip <origPath> token that follows rename/copy entries in -z mode.
     } else if (entry.startsWith("u ")) {
       const p = sliceAfterFields(entry, 10);
-      if (p) paths.push(p);
+      if (p) entries.push({ path: p, untracked: false });
     }
   }
-  return paths;
+  return entries;
+}
+
+/** Parse NUL-delimited `git status --porcelain=v2 --branch -uall -z` output into affected paths. */
+export function parsePorcelainV2Paths(statusOut: string): string[] {
+  return parsePorcelainV2Entries(statusOut).map(e => e.path);
 }
 
 async function computeFileOrStatToken(fullPath: string, hashSmallContent: boolean): Promise<string> {
@@ -51,7 +59,7 @@ async function computeFileOrStatToken(fullPath: string, hashSmallContent: boolea
       const data = await readFile(fullPath);
       return createHash("sha256").update(data).digest("hex");
     }
-    return `${st.mode}:${st.size}:${st.mtimeMs}`;
+    return `${st.ino}:${st.mode}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
   } catch {
     return "missing";
   }
@@ -103,13 +111,36 @@ export async function targetFileFingerprint(cwd: string, targetPath: string, sig
       signal?.throwIfAborted();
       hash.update(createHash("sha256").update(data).digest("hex"));
     } else {
-      hash.update(`${st.mode}:${st.size}:${st.mtimeMs}`);
+      hash.update(`${st.ino}:${st.mode}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`);
     }
   } catch (err) {
     if (signal?.aborted) throw err;
     hash.update("missing");
   }
   return hash.digest("hex");
+}
+
+async function resolveGitTopLevel(cwd: string, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
+  if (!process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !process.env.GIT_CEILING_DIRECTORIES) {
+    let dir = resolve(cwd);
+    while (true) {
+      signal?.throwIfAborted();
+      try {
+        await lstat(join(dir, ".git"));
+        return dir;
+      } catch (err) {
+        if (signal?.aborted) throw err;
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+    cwd, timeout: 2000, signal,
+  });
+  return stdout.trim();
 }
 
 /** Compute a bounded, abortable SHA-256 fingerprint of workspace state to detect mutations by arbitrary tools. */
@@ -121,9 +152,16 @@ export async function workspaceFingerprint(cwd: string, signal?: AbortSignal): P
       cwd, timeout: 2000, maxBuffer: 4 * 1024 * 1024, signal,
     });
     signal?.throwIfAborted();
+    const entries = parsePorcelainV2Entries(statusOut);
+    if (entries.length > MAX_TRACKED_PATHS) return null;
     hash.update("git:" + statusOut);
-    const paths = parsePorcelainV2Paths(statusOut).map(p => ({ key: p, fullPath: join(cwd, p) }));
-    await hashEntriesConcurrently(paths, paths.length <= MAX_HASHED_FILES, hash, signal);
+    if (entries.length > 0) {
+      const gitRoot = await resolveGitTopLevel(cwd, signal);
+      const tracked = entries.filter(e => !e.untracked).map(e => ({ key: e.path, fullPath: join(gitRoot, e.path) }));
+      const untracked = entries.filter(e => e.untracked).map(e => ({ key: e.path, fullPath: join(gitRoot, e.path) }));
+      await hashEntriesConcurrently(tracked, tracked.length <= MAX_HASHED_FILES, hash, signal);
+      await hashEntriesConcurrently(untracked, entries.length <= MAX_HASHED_FILES, hash, signal);
+    }
     return hash.digest("hex");
   } catch (err) {
     if (signal?.aborted) throw err;
@@ -141,7 +179,7 @@ export async function workspaceFingerprint(cwd: string, signal?: AbortSignal): P
           if (!await walk(join(dir, entry.name), depth + 1)) return false;
         } else {
           files.push(join(dir, entry.name));
-          if (files.length > 2000) return false;
+          if (files.length > MAX_TRACKED_PATHS) return false;
         }
       }
       return true;

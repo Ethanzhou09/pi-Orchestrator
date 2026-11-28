@@ -207,7 +207,9 @@ export class EvidenceLedger {
   }
 
   nodeOperationCountsSnapshot(): readonly number[] {
-    if (!this.#countsSnapshot) this.#countsSnapshot = [...this.#nodeOpCounts];
+    if (!this.#countsSnapshot) {
+      this.#countsSnapshot = Array.from({ length: this.#nodeOpCounts.length }, (_, i) => this.#nodeOpCounts[i] ?? 0);
+    }
     return this.#countsSnapshot;
   }
 
@@ -367,10 +369,14 @@ export class EvidenceLedger {
       }
       let workspaceChanged = false;
       if (mayMutate) {
-        const fpAfterStart = performance.now();
-        const afterFp = await captureFp();
-        fingerprintTotalMs += performance.now() - fpAfterStart;
-        workspaceChanged = (beforeFp !== null || afterFp !== null) && beforeFp !== afterFp;
+        if (beforeFp === null) {
+          workspaceChanged = true;
+        } else {
+          const fpAfterStart = performance.now();
+          const afterFp = await captureFp();
+          fingerprintTotalMs += performance.now() - fpAfterStart;
+          workspaceChanged = afterFp === null || beforeFp !== afterFp;
+        }
       }
       this.#recordEntry({
         toolCall,
@@ -391,10 +397,14 @@ export class EvidenceLedger {
     if (WRITE_TOOLS.has(toolCall.name) && !outcome.isError) {
       didMutate = true;
     } else if (mayMutate) {
-      const fpAfterStart = performance.now();
-      const afterFp = await captureFp();
-      fingerprintTotalMs += performance.now() - fpAfterStart;
-      didMutate = beforeFp !== null && afterFp !== null ? beforeFp !== afterFp : !outcome.isError;
+      if (beforeFp === null) {
+        didMutate = true;
+      } else {
+        const fpAfterStart = performance.now();
+        const afterFp = await captureFp();
+        fingerprintTotalMs += performance.now() - fpAfterStart;
+        didMutate = afterFp === null || beforeFp !== afterFp;
+      }
     }
 
     return this.#finalizeOutcome({

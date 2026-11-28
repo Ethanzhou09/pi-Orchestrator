@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -624,14 +624,160 @@ test("workspaceFingerprint honors AbortSignal without fallback and caps git cont
 
   const gitInit = spawnSync("git", ["init"], { cwd: dir, encoding: "utf8" });
   if (gitInit.status === 0) {
+    spawnSync("git", ["config", "user.email", "test@test.com"], { cwd: dir });
+    spawnSync("git", ["config", "user.name", "test"], { cwd: dir });
+    writeFileSync(join(dir, "tracked.txt"), "AAAA");
+    spawnSync("git", ["add", "tracked.txt"], { cwd: dir });
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+    writeFileSync(join(dir, "tracked.txt"), "BBBB"); // Dirty tracked file
+
     for (let i = 0; i < 510; i++) {
       writeFileSync(join(dir, `f-${String(i).padStart(3, "0")}.txt`), `v1-${i}`);
     }
     const fp1 = await workspaceFingerprint(dir);
-    writeFileSync(join(dir, "f-509.txt"), "v2-modified-longer");
+
+    // Equal-length rewrite preserving mtime on dirty tracked file must change fingerprint
+    const trackedStat = statSync(join(dir, "tracked.txt"));
+    writeFileSync(join(dir, "tracked.txt"), "CCCC");
+    utimesSync(join(dir, "tracked.txt"), trackedStat.atime, trackedStat.mtime);
     const fp2 = await workspaceFingerprint(dir);
     assert.ok(fp1 && fp2 && fp1 !== fp2);
+
+    // Equal-length rewrite preserving mtime on untracked file above 500 threshold must also change fingerprint (ctimeMs/ino)
+    const uPath = join(dir, "f-509.txt");
+    const uStat = statSync(uPath);
+    writeFileSync(uPath, "v2-509");
+    utimesSync(uPath, uStat.atime, uStat.mtime);
+    const fp3 = await workspaceFingerprint(dir);
+    assert.ok(fp3 && fp3 !== fp2);
+
+    // Circuit-breaker returns null above 2000 paths
+    for (let i = 510; i < 2050; i++) {
+      writeFileSync(join(dir, `f-${String(i).padStart(4, "0")}.txt`), "x");
+    }
+    assert.equal(await workspaceFingerprint(dir), null);
   }
+});
+
+test("workspaceFingerprint resolves Git porcelain paths from repo root when called from a subdirectory", async t => {
+  const repoDir = mkdtempSync(join(tmpdir(), "pi-orch-subdir-fp-"));
+  t.after(() => rmSync(repoDir, { recursive: true, force: true }));
+  const init = spawnSync("git", ["init"], { cwd: repoDir, encoding: "utf8" });
+  if (init.status !== 0) return;
+
+  spawnSync("git", ["config", "user.email", "test@test.com"], { cwd: repoDir });
+  spawnSync("git", ["config", "user.name", "test"], { cwd: repoDir });
+  const subDir = join(repoDir, "packages/app");
+  mkdirSync(subDir, { recursive: true });
+  const filePath = join(subDir, "a.ts");
+  writeFileSync(filePath, "export const v = 1;\n");
+  spawnSync("git", ["add", "packages/app/a.ts"], { cwd: repoDir });
+  spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+
+  // Dirty the file so git status text stays `1 .M ... packages/app/a.ts` across subsequent equal-length edits
+  writeFileSync(filePath, "export const v = 2;\n");
+  const fp1 = await workspaceFingerprint(subDir);
+  const st = statSync(filePath);
+  writeFileSync(filePath, "export const v = 3;\n");
+  utimesSync(filePath, st.atime, st.mtime);
+  const fp2 = await workspaceFingerprint(subDir);
+  assert.ok(fp1 && fp2 && fp1 !== fp2);
+});
+
+test("EvidenceLedger advances revision and invalidates prior reads on failed or throwing tools when fingerprint is null", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orch-null-fp-chain-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "target.txt"), "before");
+  // Exceed MAX_TRACKED_PATHS (2000) in non-git dir so workspaceFingerprint(cwd) returns null
+  for (let i = 0; i < 2050; i++) {
+    writeFileSync(join(cwd, `bulk-${i}.txt`), "x");
+  }
+  assert.equal(await workspaceFingerprint(cwd), null);
+
+  const ledger = new EvidenceLedger();
+  const tracker = new ReadLoopTracker();
+  const isRead = name => name === "read";
+  const signal = new AbortController().signal;
+  const plan = { kind: "work", steps: ["Run check"], criteria: ["target.txt updated"] };
+
+  // 1. Seed a valid read E1 at revision 0
+  const r1 = await ledger.executeAndRecordTool({
+    ctx: { cwd, executeTool: async () => ({ isError: false, result: { content: [{ type: "text", text: "before" }], details: {} } }) },
+    toolCall: { type: "toolCall", id: "r1", name: "read", arguments: { path: "target.txt" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal,
+    onStart: () => {},
+  });
+  assert.equal(r1.record.id, "E1");
+  assert.equal(ledger.revision, 0);
+
+  // 2. Mutating bash modifies target.txt and returns isError: true while fingerprint is null
+  const bFail = await ledger.executeAndRecordTool({
+    ctx: {
+      cwd,
+      executeTool: async () => {
+        writeFileSync(join(cwd, "target.txt"), "after-error");
+        return { isError: true, result: { content: [{ type: "text", text: "test failed" }], details: {} } };
+      },
+    },
+    toolCall: { type: "toolCall", id: "b1", name: "bash", arguments: { command: "echo after-error > target.txt && exit 1" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal,
+    onStart: () => {},
+  });
+  assert.equal(bFail.record.mutated, true);
+  assert.equal(ledger.revision, 1);
+  assert.throws(
+    () => ledger.validateReview({ verdict: "accept", checks: [{ criterion: "C1", evidence: ["E1"] }], message: "Accept old" }, plan),
+    /Re-read or test/,
+  );
+
+  // 3. Seed a valid read E3 at revision 1
+  const r2 = await ledger.executeAndRecordTool({
+    ctx: { cwd, executeTool: async () => ({ isError: false, result: { content: [{ type: "text", text: "after-error" }], details: {} } }) },
+    toolCall: { type: "toolCall", id: "r2", name: "read", arguments: { path: "target.txt" } },
+    nodeIndex: 1,
+    isReadAllowed: isRead,
+    acceptsImages: false,
+    readTracker: tracker,
+    signal,
+    onStart: () => {},
+  });
+  assert.equal(r2.record.id, "E3");
+  assert.equal(ledger.revision, 1);
+
+  // 4. Mutating bash modifies target.txt and THROWS while fingerprint is null
+  await assert.rejects(
+    ledger.executeAndRecordTool({
+      ctx: {
+        cwd,
+        executeTool: async () => {
+          writeFileSync(join(cwd, "target.txt"), "after-throw");
+          throw new Error("HALF_FAIL");
+        },
+      },
+      toolCall: { type: "toolCall", id: "b2", name: "bash", arguments: { command: "echo after-throw > target.txt" } },
+      nodeIndex: 1,
+      isReadAllowed: isRead,
+      acceptsImages: false,
+      readTracker: tracker,
+      signal,
+      onStart: () => {},
+    }),
+    /HALF_FAIL/,
+  );
+  assert.equal(ledger.revision, 2);
+  assert.equal(ledger.entries.at(-1)?.mutated, true);
+  assert.throws(
+    () => ledger.validateReview({ verdict: "accept", checks: [{ criterion: "C1", evidence: ["E3"] }], message: "Accept old" }, plan),
+    /Re-read or test/,
+  );
 });
 
 test("EvidenceLedger.executeReadBatch runs with bounded concurrency, commits in order, and caches snapshots", async t => {
@@ -699,6 +845,23 @@ test("EvidenceLedger.executeReadBatch runs with bounded concurrency, commits in 
   assert.notEqual(snap1, snap0);
   assert.equal(snap1, ledger.operationsSnapshot());
   assert.deepEqual(ledger.nodeOperationCountsSnapshot(), [4]);
+
+  // Node 0 had 0 ops and node 1 gets ops -> snapshot must be dense [0, 2], never sparse [empty, 2]
+  const sparseLedger = new EvidenceLedger();
+  await sparseLedger.executeReadBatch({
+    ctx,
+    toolCalls: [
+      { type: "toolCall", id: "s1", name: "read", arguments: { path: "a.txt" } },
+      { type: "toolCall", id: "s2", name: "read", arguments: { path: "b.txt" } },
+    ],
+    nodeIndex: 1,
+    acceptsImages: false,
+    readTracker: new ReadLoopTracker(),
+    signal,
+    onStart: () => {},
+  });
+  assert.deepEqual(sparseLedger.nodeOperationCountsSnapshot(), [0, 2]);
+  assert.equal(JSON.stringify(sparseLedger.nodeOperationCountsSnapshot()), "[0,2]");
 });
 
 test("format helpers format numbers, costs, durations, and clipped strings", () => {

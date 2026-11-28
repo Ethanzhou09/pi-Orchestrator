@@ -142,7 +142,9 @@ function renderTimeline(
           ? "↻ "
           : "✓ ";
     const operations = opsByNode ? (opsByNode.get(index) ?? []) : undefined;
-    const opCount = operations ? operations.length : (details.nodeOperationCounts?.[index] ?? countNodeOperations(details.operations, index));
+    const opCount = operations
+      ? operations.length
+      : (details.nodeOperationCounts !== undefined ? (details.nodeOperationCounts[index] ?? 0) : countNodeOperations(details.operations, index));
     const count = opCount ? theme.fg("dim", " · " + m.workflow.toolCallsCount(opCount)) : "";
     const modelLabel = expanded ? theme.fg("dim", "  " + plain(node.model)) : "";
     const color = current && running
