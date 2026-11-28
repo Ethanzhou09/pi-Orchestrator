@@ -251,8 +251,8 @@ sequenceDiagram
 
 1. **单条公开回复边界**：Pi 的 `message_update` 会实时向客户端推送正文。为避免内部规划草稿或未经核验的执行声明提前泄露，`extension.ts` 将普通请求路由到本地流适配器（`provider.ts`），先发出 `orchestrate_run` 工具调用，待编排进入终态后再由适配器将唯一最终正文流式交付给主会话。（而 `reason === "direct"` 的内部压缩摘要请求则直连执行模型，不启动编排。）
 2. **结构化内部契约（`contracts.ts`）**：内部阶段的普通文本输出不会改变状态或结束阶段，模型必须调用经 TypeBox 校验的控制工具（`answer_directly`、`submit_plan`、`submit_work`、`finish_review`）。
-3. **证据与修订版本账本（`evidence.ts`、`workspace.ts`、`criteria.ts`）**：`edit` / `write` 使用目标文件快照，Shell 和其他可能修改工作区的工具使用可取消的 Git 或目录指纹。副作用无法判定时使旧证据失效。`checkReview()` 要求每个工作条件有当前修订的证据，改动后至少有一次非变更检查，绑定命令还须在对应条件下引用匹配的成功 Shell 记录。
-4. **分角色上下文预算与缓存友好打包（`context.ts`、`run.ts`）**：`StageContextState` 增量追加配对的交换组和预算估算，直接替换或移除不再保留的原始载荷。`prepareRoleRequest()` 保留最新交换，并尽量复用稳定前缀。`intactEvidenceIds` 只包含实际发给模型且未缩减的证据。
+3. **证据与修订版本账本（`evidence.ts`、`workspace.ts`、`evidence-checks.ts`）**：`edit` / `write` 使用目标文件快照，Shell 和其他可能修改工作区的工具使用可取消的 Git 或目录指纹。副作用无法判定时使旧证据失效。`checkReview()` 要求每个工作条件有当前修订的证据，改动后至少有一次非变更检查，绑定命令还须在对应条件下引用匹配的成功 Shell 记录。
+4. **分角色上下文预算与缓存友好打包（`context.ts`、`stage-runner.ts`）**：`StageContextState` 增量追加配对的交换组和预算估算，直接替换或移除不再保留的原始载荷。`prepareRoleRequest()` 保留最新交换，并尽量复用稳定前缀。`intactEvidenceIds` 只包含实际发给模型且未缩减的证据。
 
 ### 模块职责
 
@@ -260,12 +260,18 @@ sequenceDiagram
 | --- | --- |
 | [`src/extension.ts`](src/extension.ts) | 注册虚拟模型 `orchestrator`、本地适配器、CLI 标志、转向/关闭钩子、状态栏及 `orchestrate_run` 工具 |
 | [`src/commands.ts`](src/commands.ts) | `/orchestrator` 斜杠命令解析、子命令路由（`status`、`swap`、`config`）、自动补全及角色选择流程 |
-| [`src/provider.ts`](src/provider.ts) | 确定性本地流适配器、会话快照提取（含 `steered` 中断上下文注入）与 `runId` / `toolCallId` 严格配对 |
-| [`src/run.ts`](src/run.ts) | 规划、执行、验收与返工流程，完成条件校验、转向与超时处理 |
+| [`src/provider.ts`](src/provider.ts) | 本地流适配器，将每次编排工具调用与对应的结果配对 |
+| [`src/task-input.ts`](src/task-input.ts) | 提取公开对话快照，并保留被中断操作的原始目标或命令 |
+| [`src/run.ts`](src/run.ts) | 任务生命周期、阶段交接、验收返工、规划者跨轮上下文与最终结果 |
+| [`src/stage-config.ts`](src/stage-config.ts) | 选择阶段所用模型、工具权限和提示词，校验规划者提交的答复或计划 |
+| [`src/stage-runner.ts`](src/stage-runner.ts) | 单个阶段内的模型与工具调用、私有对话记录和完成条件校验 |
+| [`src/stage-loop-guard.ts`](src/stage-loop-guard.ts) | 识别连续批次中的重复读取、重复命令分页查询和相同工具错误 |
 | [`src/model-call.ts`](src/model-call.ts) | 模型请求、流式响应状态、重试等待与每次调用的用量和耗时 |
 | [`src/workflow-state.ts`](src/workflow-state.ts) | 纯净工作流状态类型、`Usage` 与输入缓存命中率汇总（`summarizeInputCacheHit` / `summarizeTotalsCacheHit`）、`SteerAbortError` 与确定性阶段进度条状态解析 |
 | [`src/criteria.ts`](src/criteria.ts) | 轻量级验收条件匹配（`findCriterionCheck`）、关键词提取与“通过态/证据引用”分离解析 |
-| [`src/evidence.ts`](src/evidence.ts) | `EvidenceLedger`、有界并发只读批处理、大段重复读取折叠、`ReadLoopTracker`、工作区变更修订递增与 `checkReview` |
+| [`src/host-tools.ts`](src/host-tools.ts) | 识别内置和带只读标注的工具，提取操作目标和显示标签 |
+| [`src/evidence.ts`](src/evidence.ts) | 执行宿主工具、并发读取、记录结果并维护工作区修订版本 |
+| [`src/evidence-checks.ts`](src/evidence-checks.ts) | 校验直接答复和验收引用的证据，包括必跑命令的成功记录 |
 | [`src/retry.ts`](src/retry.ts) | 临时流错误/异常判定与有界退避重试器（`callModelWithRetry`） |
 | [`src/workspace.ts`](src/workspace.ts) | 支持取消信号的 Git 根目录工作区指纹（含大仓库熔断与非 Git 受限目录兜底）及目标文件快照，用于检测任意工具对工作区的变更 |
 | [`src/context.ts`](src/context.ts) | 分角色 Token 估算、前缀稳定的 `StageContextState`、高水位分批压缩、`intactEvidenceIds` 追踪与溢出缩容重打包 |

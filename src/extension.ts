@@ -9,8 +9,9 @@ import {
   candidates, DISPATCH, ENTRY, LEGACY_MODEL, LEGACY_PROVIDER, loadProfile,
   modelName, readStoredLocale, saveProfile, saveSettings, type Profile, type Roles, type SettingsPatch,
 } from "./profile.ts";
-import { localProvider, RUN_TOOL, type ModelLimits, type Snapshot } from "./provider.ts";
+import { localProvider, type ModelLimits } from "./provider.ts";
 import { runTask } from "./run.ts";
+import { RUN_TOOL, type TaskSnapshot } from "./task-input.ts";
 import { resolveHostStreamOptionsForContext, RoleSessionPool } from "./transport.ts";
 import { workingMessage, workflowCallView, workflowView, type WorkflowDetails } from "./workflow.ts";
 import { SteerAbortError } from "./workflow-state.ts";
@@ -28,7 +29,7 @@ function entryMatches(entry: SessionEntry, previousId: unknown) {
 }
 
 export default function orchestrator(pi: ExtensionAPI) {
-  const pending = new Map<string, Snapshot>();
+  const pending = new Map<string, TaskSnapshot>();
   const roleSessions = new RoleSessionPool();
   const plannerThread = new PlannerThread();
   let active: AbortController | undefined;

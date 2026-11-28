@@ -35,7 +35,7 @@
 | 编排工具 | 用 `pi.registerTool` 注册 `orchestrate_run`，设 `exposure: "model-only"` 以防嵌套调用自己。仅在启用组合时激活。其 `execute(..., ctx)` 负责驱动状态机，通过 `ctx.modelRegistry.streamSimple` 调用实体模型，通过 `ctx.executeTool` 执行当前角色获准使用的工具。 |
 | 交互与会话 | 编排工具通过 `onUpdate` 报告已提交的交接消息和实际工具活动，`renderResult` 把它们显示为可展开的阶段列表。完成记录保存这些节点和操作，最终 assistant 消息承载答复正文。 |
 
-首次请求的上下文也通过这条链路交接。当本地流适配器（`src/provider.ts`）收到普通用户请求时，在 `streamSimple` 内把 `context.messages` 提取为干净的会话快照 `Snapshot`（过滤私有思考块、未配对工具调用，并仅保留 `steered` 中断摘要），分配 `runId = randomUUID()` 暂存到 `pending`，然后发出只带 `{ runId }` 的 `orchestrate_run` 工具调用（且使 `toolCallId === runId`）。工具执行时校验模型状态、`toolCallId === runId` 与分支用户条目（`pi.appendEntry`），随后读取并消费该快照。这样多会话可以并存，工具参数和界面上也不会重复出现整段用户输入。
+首次请求的上下文也通过这条链路交接。当本地流适配器（`src/provider.ts`）收到普通用户请求时，调用 `captureTaskSnapshot`（`src/task-input.ts`）从 `context.messages` 提取公开对话。发生转向时，快照还保留中断摘要、操作目标和最近一次中断的 Shell 命令。适配器为快照分配 `runId = randomUUID()` 暂存到 `pending`，然后发出只带 `{ runId }` 的 `orchestrate_run` 工具调用（且使 `toolCallId === runId`）。工具执行时校验模型状态、`toolCallId === runId` 与分支用户条目（`pi.appendEntry`），随后读取并消费该快照。这样多会话可以并存，工具参数和界面上也不会重复出现整段用户输入。
 
 Pi 官方的 Jev 路由例子已经能在首次成功编辑后从强模型切换到快模型。单纯依赖这个路由，执行模型可以输出文字并自行结束，且没有强制验收边界。Pi 的 `message_update` 会实时发布文本；等到 `turn_end` 再替换消息，之前的文字已经抵达客户端。这是将公开回复的出口放在本地适配器里的原因。[Pi 虚拟模型与路由示例](https://docs.pi.dev/latest/virtual-models) · [Pi 消息事件](https://docs.pi.dev/latest/json) · [自定义 provider 的流协议](https://docs.pi.dev/latest/custom-provider)
 
@@ -94,7 +94,7 @@ sequenceDiagram
 | 验收 | 规划者收到批准计划、执行报告、变更摘要和按当前修订优先保留的证据。绑定命令须逐条引用同一条件下、当前修订的成功 Shell 记录；宿主核对完整命令参数与结构化退出码，不为验收自动执行命令。带反引号的界面标签仍按定性条件处理。通过 `finish_review` 返回 `accept`、`revise` 或 `blocked`。 |
 | 返工与结束 | `revise` 将未通过的条件发回执行者。用完返工次数后仍未通过验收，或任务达到设定的超时时间（默认不限时）时，返回未完成的原因。取消与 `steer` 转向分别作为独立终态处理。 |
 
-内部交接工具契约（`src/contracts.ts`）与运行时记录（`src/run.ts`）使用以下字段：
+内部交接工具的字段由 `src/contracts.ts` 定义，运行时证据记录的字段由 `src/evidence-checks.ts` 定义。
 
 | 对象 | 字段 |
 | --- | --- |
@@ -134,8 +134,12 @@ sequenceDiagram
 | --- | --- |
 | `src/extension.ts`、`src/commands.ts`、`src/profile.ts` | 注册模型、CLI 标志与工具；`/orchestrator` 命令解析、补全与交互选择；纯读写配置校验与原子持久化；处理会话切换、模型切换、转向与状态栏。 |
 | `src/picker.ts`、`src/workflow.ts`、`src/workflow-state.ts`、`src/criteria.ts`、`src/format.ts` | 双列模糊搜索选择器（含思考级别与互换）；纯净阶段状态推导、轻量验收匹配与响应式阶段进度条、嵌套操作日志、验收矩阵与用量/费用渲染。 |
-| `src/provider.ts` | 本地确定性的流适配，提取会话快照（含转向中断上下文），校验任务与工具结果配对，发布唯一最终正文。 |
-| `src/run.ts`、`src/model-call.ts`、`src/evidence.ts`、`src/retry.ts`、`src/workspace.ts`、`src/contracts.ts` | 阶段转换与编排主线、角色提示、工具权限过滤、证据与修订账本、工作区指纹、只读循环保护、临时错误重试、返工与用量统计。 |
+| `src/provider.ts`、`src/task-input.ts` | 适配器校验工具调用与结果的配对，并发布最终答复。快照提取逻辑负责公开对话和中断记录。 |
+| `src/run.ts` | 编排整场任务，交接计划和报告，处理验收返工、取消和最终结果。 |
+| `src/stage-config.ts`、`src/stage-runner.ts`、`src/stage-loop-guard.ts` | 配置每个阶段的模型和可用工具，驱动单阶段的模型与工具调用，识别连续重复的工具结果。验收阶段必须携带已批准的计划。 |
+| `src/host-tools.ts`、`src/evidence.ts`、`src/workspace.ts` | 识别工具及其目标，在执行前后核对文件或工作区，记录结果和证据修订版本。 |
+| `src/contracts.ts`、`src/evidence-checks.ts` | 定义阶段交接契约，依据当前修订和命令执行记录校验提交的证据引用。 |
+| `src/model-call.ts`、`src/retry.ts` | 调用实体模型，处理临时错误重试，统计每次尝试的耗时和用量。 |
 | `src/context.ts` | 分角色 Token 估算、溢出缩容重打包、早期工具输出压缩与历史证据索引保留。 |
 
 第一条可用链路是「选两个模型 → 完成一个真实修改 → 强模型依据证据验收 → 原会话交付」。验收场景与成本对照方法见[验证记录与交付计划](verification.md)。

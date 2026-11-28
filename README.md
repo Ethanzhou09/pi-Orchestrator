@@ -251,8 +251,8 @@ sequenceDiagram
 
 1. **Single Public Reply Boundary**: Pi's `message_update` streams assistant text directly to clients. To prevent private planning drafts or unverified executor claims from leaking into the session transcript, `extension.ts` routes normal turns through a deterministic local stream adapter (`provider.ts`) that emits only a `toolCall` to `orchestrate_run` and streams the final verified text only once after `orchestrate_run` returns. (`reason === "direct"` calls such as compaction bypass the adapter and route directly to the Executor model.)
 2. **Typed Internal Contracts (`contracts.ts`)**: Plain assistant text inside any internal stage never mutates state or finishes a stage — models must invoke `answer_directly`, `submit_plan`, `submit_work`, or `finish_review` (each validated via TypeBox).
-3. **Evidence &amp; Revision Integrity (`evidence.ts`, `workspace.ts`, `criteria.ts`)**: Targeted snapshots track `edit` and `write`; abortable Git or directory fingerprints track shell and other potentially mutating tools. Unknown side effects invalidate prior evidence. `checkReview()` requires current-revision evidence for each work criterion, a fresh non-mutating check after workspace changes, and every bound command's exact shell and successful host receipt under its own criterion.
-4. **Role-Isolated Context &amp; Cache-Friendly Packing (`context.ts`, `run.ts`)**: `StageContextState` appends whole exchanges with cached token estimates and releases payloads that are replaced or evicted. `prepareRoleRequest()` preserves the latest exchange and reuses the prefix when possible. Its `intactEvidenceIds` describes the outgoing context, not every result ever read in the stage.
+3. **Evidence &amp; Revision Integrity (`evidence.ts`, `workspace.ts`, `evidence-checks.ts`)**: Targeted snapshots track `edit` and `write`; abortable Git or directory fingerprints track shell and other potentially mutating tools. Unknown side effects invalidate prior evidence. `checkReview()` requires current-revision evidence for each work criterion, a fresh non-mutating check after workspace changes, and every bound command's exact shell and successful host receipt under its own criterion.
+4. **Role-Isolated Context &amp; Cache-Friendly Packing (`context.ts`, `stage-runner.ts`)**: `StageContextState` appends whole exchanges with cached token estimates and releases payloads that are replaced or evicted. `prepareRoleRequest()` preserves the latest exchange and reuses the prefix when possible. Its `intactEvidenceIds` describes the outgoing context, not every result ever read in the stage.
 
 ### Module Map
 
@@ -260,12 +260,18 @@ sequenceDiagram
 | --- | --- |
 | [`src/extension.ts`](src/extension.ts) | Registers virtual model `orchestrator`, local provider, CLI flags, steering/shutdown hooks, status bar, and `orchestrate_run` tool |
 | [`src/commands.ts`](src/commands.ts) | `/orchestrator` slash-command parsing, subcommand routing (`status`, `swap`, `config`), autocomplete, and role selection |
-| [`src/provider.ts`](src/provider.ts) | Deterministic local stream adapter, conversation `Snapshot` extraction (including interrupted `steered` context), and `runId` / `toolCallId` pairing |
-| [`src/run.ts`](src/run.ts) | Multi-stage orchestration, completion-tool validation, steering and timeouts |
+| [`src/provider.ts`](src/provider.ts) | Local stream adapter and pairing of each orchestration call with its result |
+| [`src/task-input.ts`](src/task-input.ts) | Public conversation snapshot and exact targets or commands from interrupted operations |
+| [`src/run.ts`](src/run.ts) | Task lifecycle, handoffs, repair rounds, planner continuity, and terminal results |
+| [`src/stage-config.ts`](src/stage-config.ts) | Role model, tool permissions, instructions, and planner completion rules for each stage |
+| [`src/stage-runner.ts`](src/stage-runner.ts) | Model and tool calls within one stage, private transcript, and completion validation |
+| [`src/stage-loop-guard.ts`](src/stage-loop-guard.ts) | Detects consecutive batches of repeated reads, command-page lookups, or identical tool failures |
 | [`src/model-call.ts`](src/model-call.ts) | Model requests, stream phase updates, retry waits and per-attempt usage and timing |
 | [`src/workflow-state.ts`](src/workflow-state.ts) | Pure workflow state types, `Usage` &amp; input cache-hit aggregation (`summarizeInputCacheHit` / `summarizeTotalsCacheHit`), `SteerAbortError`, and deterministic stage-chip state resolution |
 | [`src/criteria.ts`](src/criteria.ts) | Lightweight criterion matching (`findCriterionCheck`), keyword extraction, and pass/evidence display resolution |
-| [`src/evidence.ts`](src/evidence.ts) | `EvidenceLedger`, bounded concurrent read batches, large repeated-read folding, `ReadLoopTracker`, workspace-mutation revision tracking, and `checkReview` |
+| [`src/host-tools.ts`](src/host-tools.ts) | Built-in and annotated read-only tools, tool targets, and display labels |
+| [`src/evidence.ts`](src/evidence.ts) | Host tool dispatch, concurrent reads, recorded results, and workspace revisions |
+| [`src/evidence-checks.ts`](src/evidence-checks.ts) | Evidence citations for direct answers and reviews, including receipts for required commands |
 | [`src/retry.ts`](src/retry.ts) | Transient stream/exception classification and bounded backoff retry helper (`callModelWithRetry`) |
 | [`src/workspace.ts`](src/workspace.ts) | Abortable Git-root-aware `workspaceFingerprint` (with large-repo circuit-breaker and non-Git fallback) plus targeted file snapshots for detecting tool side effects |
 | [`src/context.ts`](src/context.ts) | Per-role token estimation, prefix-stable `StageContextState`, high-water batch compaction, `intactEvidenceIds` tracking, and overflow shrinking |

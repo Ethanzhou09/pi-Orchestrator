@@ -1,6 +1,6 @@
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import type { ShellTool } from "./criteria.ts";
+import type { ShellTool } from "./host-tools.ts";
 
 export type InterruptedCommand = { evidenceId: string; tool: ShellTool; command: string };
 

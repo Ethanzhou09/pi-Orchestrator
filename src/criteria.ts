@@ -1,14 +1,10 @@
 import type { Plan, Review } from "./contracts.ts";
+import { defaultShell, isShellTool } from "./host-tools.ts";
 import type { FinishedDetails } from "./workflow-state.ts";
 
+export { defaultShell, isShellTool, type ShellTool } from "./host-tools.ts";
+
 export type CommandRequirement = NonNullable<Plan["requiredCommands"]>[number];
-export type ShellTool = CommandRequirement["tool"];
-export const defaultShell: ShellTool = process.platform === "win32" ? "powershell" : "bash";
-
-export function isShellTool(name: string): name is ShellTool {
-  return name === "bash" || name === "powershell";
-}
-
 /** Explicit bindings are authoritative. Infer only standalone command criteria, not arbitrary prose. */
 export function requiredCommandsForPlan(plan: Plan, shell = defaultShell): CommandRequirement[] {
   const byKey = new Map<string, CommandRequirement>();

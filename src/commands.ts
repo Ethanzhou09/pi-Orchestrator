@@ -8,8 +8,9 @@ import {
   candidates, choice, loadStoredSettings, modelName, readStoredLocale, swapRoleChoices,
   type Profile, type Roles, type SettingsPatch, type StoredSettings,
 } from "./profile.ts";
-import { RUN_TOOL, type ModelLimits } from "./provider.ts";
+import type { ModelLimits } from "./provider.ts";
 import { parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
+import { RUN_TOOL } from "./task-input.ts";
 import { summarizeCallDiagnostics, summarizeTotalsCacheHit, type FinishedDetails } from "./workflow-state.ts";
 
 export { parseConfigArgs, parseInteractiveNumber } from "./settings.ts";

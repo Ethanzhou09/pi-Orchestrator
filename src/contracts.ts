@@ -45,4 +45,5 @@ export const reviewTool = {
 export const controlToolNames = new Set([answerTool.name, planTool.name, reportTool.name, reviewTool.name]);
 export type Plan = Static<typeof planTool.parameters>;
 export type DirectAnswer = Static<typeof answerTool.parameters>;
+export type WorkReport = Static<typeof reportTool.parameters>;
 export type Review = Static<typeof reviewTool.parameters>;

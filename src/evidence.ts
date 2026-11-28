@@ -3,40 +3,27 @@ import type { ImageContent, TextContent, ToolCall } from "@earendil-works/pi-ai"
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { mapConcurrent } from "./concurrency.ts";
 import type { Plan, Review } from "./contracts.ts";
+import type { CommandRequirement } from "./criteria.ts";
 import {
-  criterionIdMatches, extractCriterionKeywords, findCriterionCheck, isShellTool, requiredCommandsForPlan, type CommandRequirement,
-} from "./criteria.ts";
+  checkReview, commandDigest, formatEvidenceObservation, formatRequiredCommandEvidence, prioritizeReviewEvidence,
+  validateDirectAnswerEvidence, type Evidence,
+} from "./evidence-checks.ts";
 import { clip, clipOneLine } from "./format.ts";
+import { WRITE_TOOLS, describeToolCall, extractWriteTargetPath, isShellTool, targetArgument } from "./host-tools.ts";
 import type { Operation, Stage } from "./workflow-state.ts";
 import { targetFileFingerprint, workspaceFingerprint } from "./workspace.ts";
 
-export { extractCriterionKeywords, findCriterionCheck };
-export const READ_TOOLS = new Set(["read", "find", "grep", "ls"]);
-export const WRITE_TOOLS = new Set(["edit", "write"]);
+export { extractCriterionKeywords, findCriterionCheck } from "./criteria.ts";
+export {
+  checkReview, formatEvidenceHeader, formatEvidenceObservation, prioritizeReviewEvidence, validateDirectAnswerEvidence,
+  type Evidence,
+} from "./evidence-checks.ts";
+export { READ_TOOLS, WRITE_TOOLS, describeToolCall } from "./host-tools.ts";
 export const DEDUP_READ_MIN_CHARS = 1024;
 export const READ_BATCH_CONCURRENCY = 4;
 
-export type Evidence = {
-  id: string;
-  tool: string;
-  target?: string;
-  detail?: string;
-  args: string;
-  result: string;
-  error: boolean;
-  revision: number;
-  mutated: boolean;
-  interrupted?: true;
-  /** Host-confirmed shell success, keyed by the exact, unabridged command argument. */
-  commandDigest?: string;
-};
-
 function digest(text: string): string {
   return createHash("sha256").update(text).digest("hex");
-}
-
-function commandDigest(command: string): string {
-  return digest(JSON.stringify(command));
 }
 
 function callKey(name: string, args: Record<string, unknown>): string {
@@ -44,146 +31,6 @@ function callKey(name: string, args: Record<string, unknown>): string {
   return digest(JSON.stringify([name, args], (_key, value) => value && typeof value === "object" && !Array.isArray(value)
     ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]]))
     : value));
-}
-
-function targetArgument(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
-  for (const key of keys) {
-    const value = args[key];
-    if (typeof value === "string" && value.trim()) return value;
-  }
-}
-
-export function describeToolCall(name: string, args: Record<string, unknown>): { target?: string; detail?: string } {
-  const path = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : undefined;
-  if (name === "read") {
-    const offset = typeof args.offset === "number" ? args.offset : undefined;
-    const limit = typeof args.limit === "number" ? args.limit : undefined;
-    let detail: string | undefined;
-    if (offset !== undefined && limit !== undefined) detail = `L${offset}-${offset + Math.max(0, limit - 1)}`;
-    else if (offset !== undefined) detail = `L${offset}+`;
-    else if (limit !== undefined) detail = `L1-${limit}`;
-    return { target: path, detail };
-  }
-  if (name === "write" || name === "edit") return { target: path };
-  if (name === "grep") {
-    const pattern = typeof args.pattern === "string" ? args.pattern : undefined;
-    return {
-      target: path ?? (pattern ? clipOneLine(pattern, 40) : undefined),
-      detail: path && pattern ? `"${clipOneLine(pattern, 40)}"` : undefined,
-    };
-  }
-  if (name === "find") {
-    const pattern = typeof args.pattern === "string" ? args.pattern : undefined;
-    return {
-      target: path ?? (pattern ? clipOneLine(pattern, 40) : undefined),
-      detail: path && pattern ? clipOneLine(pattern, 40) : undefined,
-    };
-  }
-  if (name === "ls") return { target: path ?? "." };
-  if (name === "bash" || name === "powershell") {
-    const command = typeof args.command === "string" ? clipOneLine(args.command, 60) : undefined;
-    return { target: command };
-  }
-  const target = targetArgument(args, ["path", "file_path", "url", "query", "name", "target"]);
-  return target ? { target: clipOneLine(target, 60) } : {};
-}
-
-function extractWriteTargetPath(name: string, args: Record<string, unknown>): string | undefined {
-  if (!WRITE_TOOLS.has(name)) return undefined;
-  const p = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : undefined;
-  return p && p.trim() ? p : undefined;
-}
-
-export function formatEvidenceHeader(e: Evidence): string {
-  const status = e.interrupted ? "interrupted; outcome unknown" : e.error ? "error" : "ok";
-  return `[${e.id}] ${[e.tool, e.target, e.detail].filter(Boolean).join(" ")} (rev ${e.revision}, ${status})`;
-}
-
-export function formatEvidenceObservation(e: Evidence): string {
-  const header = formatEvidenceHeader(e);
-  return e.result ? `${header}\n${e.result}` : header;
-}
-
-function matchesCommand(e: Evidence, tool: string, digest: string, revision: number): boolean {
-  return !e.error && !e.interrupted && e.revision === revision && e.tool === tool && e.commandDigest === digest;
-}
-
-export function prioritizeReviewEvidence(evidence: readonly Evidence[], criteria: string[], revision: number) {
-  const keywords = extractCriterionKeywords(criteria);
-  const scored = evidence.map((e, index) => {
-    const tier = !e.error && e.revision === revision ? 2 : !e.error ? 1 : 0;
-    const haystack = `${e.target ?? ""} ${e.tool} ${e.result}`.toLowerCase();
-    let matches = 0;
-    for (const kw of keywords) {
-      if (haystack.includes(kw)) matches++;
-    }
-    return { e, index, tier, matches };
-  });
-  // Sort ascending so highest-priority evidence sits last (kept first by backwards budget packing).
-  scored.sort((a, b) => a.tier - b.tier || a.matches - b.matches || a.index - b.index);
-  const observations = scored.map(item => formatEvidenceObservation(item.e));
-  const validIndex = scored
-    .filter(item => item.tier === 2)
-    .map(item => `${item.e.id} (${[item.e.tool, item.e.target].filter(Boolean).join(" ")})`);
-  return { observations, validIndex };
-}
-
-export function checkReview(review: Review, plan: Plan, evidence: readonly Evidence[], revision: number): void {
-  if (!review.message.trim()) throw new Error("Provide a non-empty review message.");
-  if (review.verdict !== "accept") return;
-  const byId = new Map(evidence.map(e => [e.id, e]));
-  const latest = evidence.filter(e => !e.error && !e.interrupted && e.revision === revision);
-  const requiredCommands = requiredCommandsForPlan(plan);
-  const needsEvidence = plan.kind === "work" || evidence.length > 0;
-  if (revision > 0 && !latest.some(e => !e.mutated)) {
-    throw new Error("Re-read or test the final change before acceptance.");
-  }
-  for (const [index, criterionText] of plan.criteria.entries()) {
-    const id = "C" + (index + 1);
-    const required = requiredCommands.filter(binding => binding.criterion === id);
-    const check = required.length
-      ? review.checks.find(c => criterionIdMatches(c.criterion, index))
-      : findCriterionCheck(review.checks, index, criterionText);
-    const cited = check?.evidence.flatMap(ref => {
-      const entry = byId.get(ref);
-      return entry && !entry.error && !entry.interrupted ? [entry] : [];
-    }) ?? [];
-    for (const binding of required) {
-      const hash = commandDigest(binding.command);
-      const matches = (e: Evidence) => matchesCommand(e, binding.tool, hash, revision);
-      if (!cited.some(matches)) {
-        const observed = latest.filter(matches).slice(-6).map(e => e.id);
-        throw new Error(`Missing successful ${binding.tool} command evidence for ${id}: ${JSON.stringify(binding.command)}. ` +
-          (observed.length ? `Cite ${observed.join(", ")} in ${id}.` : "Not observed on the current revision; revise or block."));
-      }
-    }
-    if (!check || cited.length !== check.evidence.length || (needsEvidence && !cited.some(e => e.revision === revision))) {
-      throw new Error(
-        "Missing valid evidence for " + id + ". Your checks must look like " +
-        JSON.stringify({ criterion: id, evidence: [latest.at(-1)?.id ?? "E1"] }) +
-        ". Recent current successful IDs: " + latest.slice(-20).map(e => e.id).join(", ") + ". Otherwise revise or block.",
-      );
-    }
-  }
-}
-
-export function validateDirectAnswerEvidence(
-  evidence: readonly Evidence[],
-  refs: readonly string[],
-  isReadAllowed: (name: string) => boolean,
-  priorValidReadIds?: ReadonlySet<string>,
-): void {
-  const readEvidence = evidence.filter(e => isReadAllowed(e.tool));
-  const hasSuccessfulRead = readEvidence.some(e => !e.error);
-  const isValidRef = (ref: string) =>
-    readEvidence.some(e => e.id === ref && (!hasSuccessfulRead || !e.error)) ||
-    Boolean(priorValidReadIds?.has(ref));
-  if (
-    refs.some(ref => !isValidRef(ref)) ||
-    (hasSuccessfulRead && !refs.length)
-  ) {
-    throw new Error("Cite successful read-only evidence IDs for your analysis, or delegate with submit_plan for further work.");
-  }
 }
 
 export type ReadCheckResult = {
@@ -253,6 +100,19 @@ export class ReadLoopTracker {
   }
 }
 
+type ToolHost = Pick<ExtensionToolContext, "cwd" | "executeTool">;
+
+type ToolExecutionOptions = {
+  ctx: ToolHost;
+  nodeIndex: number;
+  acceptsImages: boolean;
+  readTracker: ReadLoopTracker;
+  signal: AbortSignal;
+  onStart: (label: string, detail?: string) => void;
+  visibleEvidenceIds?: ReadonlySet<string>;
+  dedupMinChars?: number;
+};
+
 type ToolOutcome = Awaited<ReturnType<ExtensionToolContext["executeTool"]>>;
 type HostResult = { outcome: ToolOutcome; error?: never } | { outcome?: never; error: Error };
 
@@ -273,7 +133,7 @@ function hostError(result: HostResult): boolean {
   return Boolean(result.error || result.outcome?.isError || result.outcome?.result.isError);
 }
 
-async function dispatch(ctx: ExtensionToolContext, call: ToolCall, signal: AbortSignal): Promise<HostResult> {
+async function dispatch(ctx: ToolHost, call: ToolCall, signal: AbortSignal): Promise<HostResult> {
   try {
     return { outcome: await ctx.executeTool(call.name, call.arguments, { signal }) };
   } catch (err) {
@@ -346,7 +206,7 @@ export class EvidenceLedger {
     toolCall: ToolCall;
     output: string;
     isError: boolean;
-    didMutate: boolean;
+    advanceRevision: boolean;
     durationMs: number;
     fingerprintMs?: number;
     interrupted?: true;
@@ -355,11 +215,11 @@ export class EvidenceLedger {
     commandDigest?: string;
   }): Evidence {
     const {
-      toolCall, output, isError, didMutate, durationMs, fingerprintMs, interrupted, interruptedTarget, interruptedCommand, commandDigest,
+      toolCall, output, isError, advanceRevision, durationMs, fingerprintMs, interrupted, interruptedTarget, interruptedCommand, commandDigest,
     } = params;
     const { state, ...op } = this.#operations[index];
     if (state !== "running") throw new Error(`Operation ${op.id} was already settled.`);
-    if (didMutate) this.#revision++;
+    if (advanceRevision) this.#revision++;
     const record: Evidence = {
       id: op.id,
       tool: op.tool,
@@ -369,7 +229,7 @@ export class EvidenceLedger {
       result: clip(output, 4000),
       error: isError,
       revision: this.#revision,
-      mutated: didMutate,
+      mutated: advanceRevision,
       ...(interrupted ? { interrupted } : {}),
       ...(commandDigest ? { commandDigest } : {}),
     };
@@ -393,7 +253,7 @@ export class EvidenceLedger {
     durationMs: number;
     host: HostResult;
     mayMutate: boolean;
-    didMutate: boolean;
+    advanceRevision: boolean;
     workspaceChanged: boolean;
     beforeFingerprint?: string | null;
     command?: unknown;
@@ -404,7 +264,7 @@ export class EvidenceLedger {
     dedupMinChars: number;
   }): RecordedResult {
     const {
-      toolCall, operation, durationMs, host, mayMutate, didMutate, workspaceChanged, beforeFingerprint, command, fingerprintMs,
+      toolCall, operation, durationMs, host, mayMutate, advanceRevision, workspaceChanged, beforeFingerprint, command, fingerprintMs,
       acceptsImages, readTracker, visibleEvidenceIds, dedupMinChars,
     } = params;
     const { outcome, error } = host;
@@ -421,7 +281,7 @@ export class EvidenceLedger {
     const diff = outcome?.result.details?.diff;
     const record = this.#settleOperation(operation, {
       toolCall, output: output + (typeof diff === "string" ? "\n" + diff : ""),
-      isError, didMutate, durationMs, fingerprintMs,
+      isError, advanceRevision, durationMs, fingerprintMs,
       commandDigest: isError ? undefined : successfulCommand(toolCall, command, outcome),
     });
     const envelopeOutput = folded
@@ -440,17 +300,9 @@ export class EvidenceLedger {
     return { content, isError, repeated: readCheck.repeated, alreadyVisible, folded, record, workspaceChanged, failureKey, error };
   }
 
-  async executeAndRecordTool(params: {
-    ctx: ExtensionToolContext;
+  async executeAndRecordTool(params: ToolExecutionOptions & {
     toolCall: ToolCall;
-    nodeIndex: number;
     isReadAllowed: (name: string) => boolean;
-    acceptsImages: boolean;
-    readTracker: ReadLoopTracker;
-    signal: AbortSignal;
-    onStart: (label: string, detail?: string) => void;
-    visibleEvidenceIds?: ReadonlySet<string>;
-    dedupMinChars?: number;
   }): Promise<RecordedResult> {
     const {
       ctx, toolCall, nodeIndex, isReadAllowed, acceptsImages, readTracker, signal, onStart,
@@ -470,7 +322,7 @@ export class EvidenceLedger {
       ? writeTarget ?? targetArgument(toolCall.arguments, ["path", "file_path", "url", "target", "name"])
       : undefined;
     let fingerprintTotalMs = 0;
-    const captureFp = async () => {
+    const captureFingerprint = async () => {
       const start = performance.now();
       try {
         return await (writeTarget ? targetFileFingerprint(ctx.cwd, writeTarget, signal) : workspaceFingerprint(ctx.cwd, signal));
@@ -478,7 +330,7 @@ export class EvidenceLedger {
         fingerprintTotalMs += performance.now() - start;
       }
     };
-    const beforeFp = mayMutate ? await captureFp() : null;
+    const beforeFingerprint = mayMutate ? await captureFingerprint() : null;
     signal.throwIfAborted();
 
     // Reserve an ID only at dispatch. A still-running write may have changed disk before it returns.
@@ -486,19 +338,19 @@ export class EvidenceLedger {
     const toolStart = performance.now();
     const host = await dispatch(ctx, toolCall, signal);
     const durationMs = Math.round(performance.now() - toolStart);
-    let didMutate = false;
+    let advanceRevision = false;
     let workspaceChanged = false;
     try {
       signal.throwIfAborted();
       if (mayMutate) {
         if (WRITE_TOOLS.has(toolCall.name) && !hostError(host)) {
-          didMutate = true; // successful explicit write is conservatively a new revision
-        } else if (beforeFp === null) {
-          didMutate = true;
+          advanceRevision = true; // successful explicit write is conservatively a new revision
+        } else if (beforeFingerprint === null) {
+          advanceRevision = true;
         } else {
-          const afterFp = await captureFp();
-          workspaceChanged = afterFp !== null && beforeFp !== afterFp;
-          didMutate = workspaceChanged || afterFp === null;
+          const afterFingerprint = await captureFingerprint();
+          workspaceChanged = afterFingerprint !== null && beforeFingerprint !== afterFingerprint;
+          advanceRevision = workspaceChanged || afterFingerprint === null;
         }
       }
       signal.throwIfAborted();
@@ -506,7 +358,7 @@ export class EvidenceLedger {
       if (operation !== undefined) {
         readTracker.clear();
         this.#settleOperation(operation, {
-          toolCall, durationMs, fingerprintMs: Math.round(fingerprintTotalMs), isError: true, didMutate: true,
+          toolCall, durationMs, fingerprintMs: Math.round(fingerprintTotalMs), isError: true, advanceRevision: true,
           output: signal.aborted ? "Interrupted after dispatch. Check the target before retrying." : String(err),
           interrupted: signal.aborted ? true : undefined,
           interruptedTarget,
@@ -515,27 +367,19 @@ export class EvidenceLedger {
       }
       throw err;
     }
-    if (didMutate) readTracker.clear();
+    if (advanceRevision) readTracker.clear();
 
     return this.#finalizeOutcome({
       toolCall, operation: operation ?? this.#beginOperation(toolCall.name, nodeIndex, desc),
-      host, mayMutate, didMutate, workspaceChanged, beforeFingerprint: beforeFp, durationMs, command,
+      host, mayMutate, advanceRevision, workspaceChanged, beforeFingerprint, durationMs, command,
       fingerprintMs: mayMutate ? Math.round(fingerprintTotalMs) : undefined,
       acceptsImages, readTracker, visibleEvidenceIds, dedupMinChars,
     });
   }
 
   /** Execute a batch of built-in read-only tool calls with bounded concurrency and deterministic commit order. */
-  async executeReadBatch(params: {
-    ctx: ExtensionToolContext;
+  async executeReadBatch(params: ToolExecutionOptions & {
     toolCalls: readonly ToolCall[];
-    nodeIndex: number;
-    acceptsImages: boolean;
-    readTracker: ReadLoopTracker;
-    signal: AbortSignal;
-    onStart: (label: string, detail?: string) => void;
-    visibleEvidenceIds?: ReadonlySet<string>;
-    dedupMinChars?: number;
     concurrency?: number;
   }): Promise<Array<RecordedResult & { toolCall: ToolCall }>> {
     const {
@@ -558,7 +402,7 @@ export class EvidenceLedger {
       const toolCall = toolCalls[idx];
       const operation = this.#beginOperation(toolCall.name, nodeIndex, describeToolCall(toolCall.name, toolCall.arguments));
       return { toolCall, ...this.#finalizeOutcome({
-        toolCall, operation, ...raw, mayMutate: false, didMutate: false, workspaceChanged: false,
+        toolCall, operation, ...raw, mayMutate: false, advanceRevision: false, workspaceChanged: false,
         acceptsImages, readTracker, visibleEvidenceIds, dedupMinChars,
       }) };
     });
@@ -590,11 +434,7 @@ export class EvidenceLedger {
   }
 
   requiredCommandEvidence(bindings: readonly CommandRequirement[]): string {
-    return bindings.map((binding, index) => {
-      const hash = commandDigest(binding.command);
-      const receipt = this.#entries.findLast(e => matchesCommand(e, binding.tool, hash, this.#revision));
-      return `${index + 1}. ${binding.criterion}: ${receipt?.id ?? "not observed on the current revision"}`;
-    }).join("\n");
+    return formatRequiredCommandEvidence(bindings, this.#entries, this.#revision);
   }
 
   modifiedSummary(): string {
