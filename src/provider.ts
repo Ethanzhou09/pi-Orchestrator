@@ -5,7 +5,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { DISPATCH, ENTRY, LEGACY_MODEL, LEGACY_PROVIDER } from "./profile.ts";
 import { t } from "./i18n.ts";
-import { emptyUsage } from "./workflow-state.ts";
+import { emptyUsage, type FinishedDetails } from "./workflow-state.ts";
 
 export const RUN_TOOL = "orchestrate_run";
 export type Snapshot = { system: string; history: Message[] };
@@ -22,14 +22,26 @@ function snapshot(messages: Message[]): Snapshot {
     }
     if (m.role === "toolResult") {
       if (m.toolName === RUN_TOOL) {
-        const status = (m as {details?: {status?: string}}).details?.status;
-        if (status === "steered") {
+        const details = (m as { details?: Partial<Pick<FinishedDetails, "status" | "operations">> }).details;
+        if (details?.status === "steered") {
           const text = m.content.filter(b => b.type === "text").map(b => b.text).join("\n");
           history.push({
             role: "user",
             content: "[Previous orchestrated run interrupted by user steering. Check current workspace state before continuing.]\n" + text.slice(0, 2000),
             timestamp: m.timestamp,
           });
+          const targets = Array.isArray(details.operations) ? details.operations.flatMap(op =>
+            op.state === "interrupted" && typeof op.interruptedTarget === "string"
+              ? [JSON.stringify({ evidenceId: op.id, tool: op.tool, target: op.interruptedTarget })] : [],
+          ) : [];
+          if (targets.length) {
+            // Keep exact targets outside the clipped display summary and prioritize them as recent context.
+            history.push({
+              role: "user",
+              content: "[Interrupted operations; outcome unknown. Verify these exact targets before retrying.]\n" + targets.join("\n"),
+              timestamp: m.timestamp,
+            });
+          }
         }
       } else {
         const text = m.content.filter(b => b.type === "text").map(b => b.text).join("\n");

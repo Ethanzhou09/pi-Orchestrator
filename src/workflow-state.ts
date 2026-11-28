@@ -10,6 +10,8 @@ export type Operation = {
   durationMs?: number; fingerprintMs?: number;
   /** Terminal success/failure omits state for compatibility with persisted records. */
   state?: "running" | "interrupted";
+  /** Exact destination of an interrupted dispatch, separate from the display target. */
+  interruptedTarget?: string;
 };
 export type BudgetInfo = { model: string; estimatedInput: number; contextWindow: number };
 export type RetryInfo = { attempt: number; maxAttempts: number; reason: string };

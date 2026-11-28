@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { appendStageExchange, collectIntactEvidenceIds, createStageContextState, prepareRoleRequest } from "../src/context.ts";
 import { requiredCommandsForPlan } from "../src/criteria.ts";
-import { EvidenceLedger, READ_TOOLS, ReadLoopTracker } from "../src/evidence.ts";
+import { checkReview, DEDUP_READ_MIN_CHARS, EvidenceLedger, READ_TOOLS, ReadLoopTracker } from "../src/evidence.ts";
 import { runTask } from "../src/run.ts";
 import { emptyUsage, SteerAbortError } from "../src/workflow-state.ts";
 
@@ -276,17 +276,82 @@ test("C4: repeated read batches still converge when both original outputs are vi
   assert.deepEqual(folded, ["[Unchanged content already shown in E1]", "[Unchanged content already shown in E2]"]);
 });
 
+const shortReadPath = "short.txt";
+const shortReadOutput = "READ_COPY ".repeat(100);
+
+function assertOnlyIntactShortRead(request, evidenceId) {
+  assert.ok(shortReadOutput.length < DEDUP_READ_MIN_CHARS);
+  assert.deepEqual([...collectIntactEvidenceIds(request.messages)], [evidenceId]);
+  const copy = request.messages.map(resultEnvelope).find(e => e?.evidenceId === evidenceId);
+  assert.equal(copy?.output, shortReadOutput);
+}
+
+test("C4: single reads converge even when only the newest short copy fits", async t => {
+  const steps = [read(shortReadPath), read(shortReadPath), read(shortReadPath), report()];
+  const { result, requests, dispatched } = await drive(t, steps, (name, args) => toolOutcome(name, args, shortReadOutput), 950);
+  assert.equal(result.details.status, "accepted", result.content[0].text);
+  assert.equal(dispatched.length, 3);
+  assertOnlyIntactShortRead(requests[1], "E1");
+  assertOnlyIntactShortRead(requests[2], "E2");
+  assert.ok(visibleTools(requests[2]).includes("read"));
+  assert.deepEqual(visibleTools(requests[3]), ["submit_work"]);
+});
+
+test("C1/C4: one intact short read per mixed batch does not reset a fixed failure streak", async t => {
+  const steps = [...Array.from({ length: 4 }, () => [read(shortReadPath), read("broken.txt")]), read("must-not-dispatch.txt"), report()];
+  const { result, requests, dispatched } = await drive(t, steps, (name, args) => args.path === "broken.txt"
+    ? toolOutcome(name, args, "BROKEN_INPUT", { error: true })
+    : toolOutcome(name, args, shortReadOutput), 1050);
+  assertOnlyIntactShortRead(requests[1], "E1");
+  assertOnlyIntactShortRead(requests[2], "E3");
+  assertOnlyIntactShortRead(requests[3], "E5");
+  assert.doesNotMatch(JSON.stringify(requests[2].messages), /Change approach/);
+  assert.match(JSON.stringify(requests[3].messages), /BROKEN_INPUT.*Change approach/);
+  assert.ok(visibleTools(requests[3]).includes("read"));
+  assert.deepEqual(visibleTools(requests[4]), ["submit_work"]);
+  assert.equal(dispatched.length, 8);
+  assert.equal(result.details.status, "partial");
+  assert.match(result.content[0].text, /read broken\.txt.*BROKEN_INPUT/);
+});
+
+test("C4: a matching older full copy still counts when the newer copy is not intact", async t => {
+  const ledger = new EvidenceLedger();
+  const readTracker = new ReadLoopTracker();
+  const ctx = { cwd: tempDir(t), executeTool: async (name, args) => toolOutcome(name, args, shortReadOutput) };
+  const readOnce = (visibleEvidenceIds = new Set()) => ledgerCall(ledger, { ctx, toolCall: read(shortReadPath), readTracker, visibleEvidenceIds });
+  const first = await readOnce();
+  const second = await readOnce(new Set([first.record.id]));
+  assert.equal(second.alreadyVisible, true);
+  assert.equal(second.folded, false);
+  assert.equal(JSON.parse(second.content[0].text).output, shortReadOutput);
+  const third = await readOnce(new Set([first.record.id]));
+  assert.equal(third.alreadyVisible, true);
+});
+
 test("C5: validate bindings, infer standalone requirements, and keep qualitative criteria unbound", () => {
-  const example = { ...plan, criteria: ["npm test passes.", "`module.ts` passes", "运行 `node --test test/unit.test.mjs` 并通过。"] };
+  const example = { ...plan, criteria: ["npm test passes.", "`module.ts` passes", "运行 `node --test test/unit.test.mjs` 并通过。", "`npm test` 通过。"] };
   assert.deepEqual(requiredCommandsForPlan(example, "bash"), [
     { criterion: "C1", tool: "bash", command: "npm test" },
     { criterion: "C3", tool: "bash", command: "node --test test/unit.test.mjs" },
+    { criterion: "C4", tool: "bash", command: "npm test" },
   ]);
   const binding = { criterion: "C1", tool: "powershell", command: " npm test " };
   assert.deepEqual(requiredCommandsForPlan({ ...example, requiredCommands: [binding, binding] }, "bash")[0], binding);
-  for (const invalid of [{ ...binding, criterion: "C4" }, { ...binding, command: "   " }, { ...binding, tool: "ls" }]) {
+  for (const invalid of [{ ...binding, criterion: "C5" }, { ...binding, command: "   " }, { ...binding, tool: "ls" }]) {
     assert.throws(() => requiredCommandsForPlan({ ...example, requiredCommands: [invalid] }), /existing criterion ID/);
   }
+});
+
+test("C5: quoted UI labels are qualitative unless explicitly bound to a shell command", () => {
+  const qualitative = { ...plan, criteria: ["`Save changes` 成功。", "`Publish updates` succeeds."] };
+  const evidence = [{ id: "E1", tool: "read", args: "{}", result: "UI checks passed", error: false, revision: 0, mutated: false }];
+  const review = { verdict: "accept", message: "Verified the UI", checks: [
+    { criterion: "C1", evidence: ["E1"] }, { criterion: "C2", evidence: ["E1"] },
+  ] };
+  assert.deepEqual(requiredCommandsForPlan(qualitative, "bash"), []);
+  assert.doesNotThrow(() => checkReview(review, qualitative, evidence, 0));
+  const bound = { ...qualitative, requiredCommands: [{ criterion: "C1", tool: "bash", command: "node --test" }] };
+  assert.throws(() => checkReview(review, bound, evidence, 0), /Missing successful bash command evidence for C1/);
 });
 
 test("C5: exact successful shell receipts must be current and cited under every bound criterion", async t => {

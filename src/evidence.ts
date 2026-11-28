@@ -45,6 +45,13 @@ function callKey(name: string, args: Record<string, unknown>): string {
     : value));
 }
 
+function targetArgument(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+}
+
 export function describeToolCall(name: string, args: Record<string, unknown>): { target?: string; detail?: string } {
   const path = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : undefined;
   if (name === "read") {
@@ -76,12 +83,8 @@ export function describeToolCall(name: string, args: Record<string, unknown>): {
     const command = typeof args.command === "string" ? clipOneLine(args.command, 60) : undefined;
     return { target: command };
   }
-  for (const key of ["path", "file_path", "url", "query", "name", "target"]) {
-    if (typeof args[key] === "string" && (args[key] as string).trim()) {
-      return { target: clipOneLine(args[key] as string, 60) };
-    }
-  }
-  return {};
+  const target = targetArgument(args, ["path", "file_path", "url", "query", "name", "target"]);
+  return target ? { target: clipOneLine(target, 60) } : {};
 }
 
 function extractWriteTargetPath(name: string, args: Record<string, unknown>): string | undefined {
@@ -181,33 +184,59 @@ export function validateDirectAnswerEvidence(
 export type ReadCheckResult = {
   repeated: boolean;
   digest?: string;
+  /** A matching copy that was intact in the request that produced this call. */
   previousEvidenceId?: string;
 };
 
-/** Tracks repeated identical read-only tool outputs within a stage to detect read loops and enable safe dedup. */
+/** Track content equality separately from the presence of full copies in the model's context. */
 export class ReadLoopTracker {
-  readonly #previousReads = new Map<string, { digest: string; evidenceId: string }>();
+  readonly #lastDigests = new Map<string, string>();
+  readonly #fullCopies = new Map<string, Set<string>>();
 
   clear(): void {
-    this.#previousReads.clear();
+    this.#lastDigests.clear();
+    this.#fullCopies.clear();
   }
 
-  check(toolName: string, args: Record<string, unknown>, isError: boolean, rawContent: unknown): ReadCheckResult {
+  /** Packed exchanges cannot resurrect discarded output. Keep copy IDs only for the current window. */
+  retainVisibleCopies(intactEvidenceIds: ReadonlySet<string>): void {
+    for (const [key, copies] of this.#fullCopies) {
+      for (const id of copies) if (!intactEvidenceIds.has(id)) copies.delete(id);
+      if (!copies.size) this.#fullCopies.delete(key);
+    }
+  }
+
+  check(
+    toolName: string, args: Record<string, unknown>, isError: boolean, rawContent: unknown,
+    intactEvidenceIds?: ReadonlySet<string>,
+  ): ReadCheckResult {
     const key = callKey(toolName, args);
     if (isError) {
-      this.#previousReads.delete(key);
+      this.#lastDigests.delete(key);
+      this.#fullCopies.delete(key);
       return { repeated: false };
     }
     const hash = digest(JSON.stringify(rawContent));
-    const prev = this.#previousReads.get(key);
-    if (prev && prev.digest === hash) {
-      return { repeated: true, digest: hash, previousEvidenceId: prev.evidenceId };
+    const repeated = this.#lastDigests.get(key) === hash;
+    if (repeated && intactEvidenceIds) {
+      for (const id of this.#fullCopies.get(key) ?? []) {
+        if (intactEvidenceIds.has(id)) return { repeated, digest: hash, previousEvidenceId: id };
+      }
     }
-    return { repeated: false, digest: hash };
+    return { repeated, digest: hash };
   }
 
-  remember(toolName: string, args: Record<string, unknown>, digest: string, evidenceId: string): void {
-    this.#previousReads.set(callKey(toolName, args), { digest, evidenceId });
+  remember(toolName: string, args: Record<string, unknown>, digest: string, evidenceId?: string): void {
+    const key = callKey(toolName, args);
+    if (this.#lastDigests.get(key) !== digest) {
+      this.#lastDigests.set(key, digest);
+      this.#fullCopies.delete(key);
+    }
+    if (evidenceId) {
+      const copies = this.#fullCopies.get(key);
+      if (copies) copies.add(evidenceId);
+      else this.#fullCopies.set(key, new Set([evidenceId]));
+    }
   }
 
   record(toolName: string, args: Record<string, unknown>, isError: boolean, rawContent: unknown, evidenceId = ""): boolean {
@@ -307,9 +336,10 @@ export class EvidenceLedger {
     durationMs: number;
     fingerprintMs?: number;
     interrupted?: true;
+    interruptedTarget?: string;
     commandDigest?: string;
   }): Evidence {
-    const { toolCall, output, isError, didMutate, durationMs, fingerprintMs, interrupted, commandDigest } = params;
+    const { toolCall, output, isError, didMutate, durationMs, fingerprintMs, interrupted, interruptedTarget, commandDigest } = params;
     const { state, ...op } = this.#operations[index];
     if (state !== "running") throw new Error(`Operation ${op.id} was already settled.`);
     if (didMutate) this.#revision++;
@@ -333,6 +363,7 @@ export class EvidenceLedger {
       durationMs,
       ...(fingerprintMs !== undefined ? { fingerprintMs } : {}),
       ...(interrupted ? { state: "interrupted" } : {}),
+      ...(interrupted && interruptedTarget !== undefined ? { interruptedTarget } : {}),
     };
     this.#opsSnapshot = undefined;
     return record;
@@ -365,8 +396,8 @@ export class EvidenceLedger {
     const images = raw.filter(b => b.type === "image");
     const readCheck = mayMutate
       ? { repeated: false }
-      : readTracker.check(toolCall.name, toolCall.arguments, isError, raw);
-    const alreadyVisible = Boolean(readCheck.previousEvidenceId && visibleEvidenceIds?.has(readCheck.previousEvidenceId));
+      : readTracker.check(toolCall.name, toolCall.arguments, isError, raw, visibleEvidenceIds);
+    const alreadyVisible = Boolean(readCheck.previousEvidenceId);
     const folded = alreadyVisible && !images.length && output.length >= dedupMinChars;
 
     const diff = outcome?.result.details?.diff;
@@ -375,14 +406,14 @@ export class EvidenceLedger {
       isError, didMutate, durationMs, fingerprintMs,
       commandDigest: isError ? undefined : successfulCommand(toolCall, command, outcome),
     });
-    if (!isError && !alreadyVisible && readCheck.digest) {
-      readTracker.remember(toolCall.name, toolCall.arguments, readCheck.digest, record.id);
-    }
-
     const envelopeOutput = folded
       ? `[Unchanged content already shown in ${readCheck.previousEvidenceId}]`
       : clip(output, 48000);
     const outputReduced = folded || output.length > 48000 || (!acceptsImages && images.length > 0);
+    // Even an unchanged short result is a new full copy. It can outlive the older one after packing.
+    if (readCheck.digest) {
+      readTracker.remember(toolCall.name, toolCall.arguments, readCheck.digest, outputReduced ? undefined : record.id);
+    }
     const content: (TextContent | ImageContent)[] = [
       { type: "text", text: JSON.stringify({ evidenceId: record.id, isError, output: envelopeOutput, ...(outputReduced ? { outputReduced } : {}) }) },
     ];
@@ -415,6 +446,10 @@ export class EvidenceLedger {
     const mayMutate = !isReadAllowed(toolCall.name);
     const command = toolCall.arguments.command;
     const writeTarget = mayMutate ? extractWriteTargetPath(toolCall.name, toolCall.arguments) : undefined;
+    // Capture the exact destination before dispatch. Don't use the display label or store the entire payload.
+    const interruptedTarget = mayMutate && !isShellTool(toolCall.name)
+      ? writeTarget ?? targetArgument(toolCall.arguments, ["path", "file_path", "url", "target", "name"])
+      : undefined;
     let fingerprintTotalMs = 0;
     const captureFp = async () => {
       const start = performance.now();
@@ -455,6 +490,7 @@ export class EvidenceLedger {
           toolCall, durationMs, fingerprintMs: Math.round(fingerprintTotalMs), isError: true, didMutate: true,
           output: signal.aborted ? "Interrupted after dispatch. Check the target before retrying." : String(err),
           interrupted: signal.aborted ? true : undefined,
+          interruptedTarget,
         });
       }
       throw err;
@@ -530,7 +566,7 @@ export class EvidenceLedger {
 
   formatRecentActions(labels: { actionFailed: string; actionDone: string; actionInterrupted: string }): string {
     const recent = this.#entries.slice(-6);
-    // Put the uncertain dispatch first so it survives the next turn's snapshot clipping.
+    // Prioritize uncertain dispatches in the summary. Exact destinations are handed off separately.
     return [...recent.filter(e => e.interrupted), ...recent.filter(e => !e.interrupted)]
       .map(e => {
         const target = e.interrupted

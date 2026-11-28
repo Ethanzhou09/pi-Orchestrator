@@ -23,10 +23,10 @@ export function requiredCommandsForPlan(plan: Plan, shell = defaultShell): Comma
     const criterion = `C${i + 1}`;
     const c = text.trim();
     const runQuoted = c.match(/^(?:(?:run|rerun|re-run|execute|verify with)\s+|(?:重新运行|运行|执行)\s*)`([^`\r\n]+)`(?:\s*(?:and pass|successfully|并通过|通过))?[.。]?$/i)?.[1];
-    const passingQuoted = c.match(/^`([^`\r\n]+)`\s*(?:must\s+)?(?:pass(?:es)?\b|succeed(?:s)?\b|通过|成功)[.。]?$/i)?.[1];
+    const quotedNpmTest = c.match(/^`(npm test)`\s*(?:must\s+)?(?:pass(?:es)?\b|succeed(?:s)?\b|通过|成功)[.。]?$/i)?.[1];
     const npmTest = c.match(/^(?:(?:run|rerun|re-run|execute)\s+|(?:重新运行|运行|执行)\s*)?(npm test)(?:\s*(?:并通过|通过|(?:and\s+)?(?:must\s+)?pass(?:es)?\b))?[.。]?$/i)?.[1];
-    // A leading quoted filename or identifier followed by 'passes' is not necessarily a shell command.
-    const command = runQuoted?.trim() || (passingQuoted && /\s|^\.\//.test(passingQuoted.trim()) ? passingQuoted.trim() : npmTest);
+    // Preserve the standalone npm test shorthand. A quoted label followed by 'succeeds' is not a run instruction.
+    const command = runQuoted?.trim() || quotedNpmTest || npmTest;
     if (command && ![...byKey.values()].some(binding => binding.criterion === criterion && binding.command.trim() === command)) {
       byKey.set(JSON.stringify([criterion, shell, command]), { criterion, command, tool: shell });
     }

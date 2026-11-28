@@ -9,10 +9,10 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - **Blank interactive input keeps the stored setting (`src/commands.ts`, `src/settings.ts`)**: the interactive `/orchestrator config` prompt now parses numeric answers with `parseInteractiveNumber`, so an empty or whitespace-only timeout answer keeps the current deadline instead of coercing `""` to `0` and silently disabling the limit; only an explicit `0` does. Non-integer input still raises the validation error.
 
 ### Fixed
-- Stop consecutive identical tool failures without adding a total time or tool-call limit. Read-loop checks only count outputs that are still fully visible to the model.
-- Record dispatched side-effecting tools once, with an unknown outcome on interruption; carry the target into the next steering turn for verification before retrying.
+- Stop consecutive identical tool failures without adding a total time or tool-call limit. Read-loop checks use any intact copy of the matching result, even when the window has room for only one short copy.
+- Record dispatched side-effecting tools once, with an unknown outcome on interruption; give the next steering turn exact paths and URLs separately from shortened display labels.
 - Keep an incremental stage transcript and release compacted or evicted payloads, including old images, without dropping the latest call/result exchange.
-- Require exact, current-revision successful shell receipts for any acceptance criterion that binds a command.
+- Require exact, current-revision successful shell receipts for bound commands without treating quoted UI labels as commands.
 
 ## [0.1.1] - 2026-11-28
 

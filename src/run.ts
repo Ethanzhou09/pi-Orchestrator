@@ -187,6 +187,7 @@ async function runStage(
         evidenceIndex,
       );
       const visibleEvidenceIds = request.intactEvidenceIds;
+      readTracker.retainVisibleCopies(visibleEvidenceIds);
       runtime.setBudget({ model: modelName(model), estimatedInput: request.estimatedInput, contextWindow: model.contextWindow });
       runtime.progress(m.run.budgetProgress(phase, modelName(model), request.estimatedInput, model.contextWindow));
 

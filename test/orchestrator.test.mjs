@@ -486,43 +486,55 @@ test("RPC steering aborts active execution gracefully and replans with steered i
   assert.equal(assistants.at(-1)?.content?.[0]?.text, "Steered fixture OK.");
 });
 
-test("RPC steering records a dispatched shell operation even when interrupted after it writes", async t => {
-  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-steer-write-"));
-  t.after(() => rmSync(cwd, {recursive: true, force: true}));
-  const env = {...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"), PI_OFFLINE: "1", PI_TELEMETRY: "0",
-    PI_ORCHESTRATOR_LANG: "en", ORCHESTRATOR_TEST: "steer-after-write"};
-  const {command, events, notifications} = startRpc(t, cwd, env, [
-    "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session", "-e", root, "-e", join(root, "test/models.ts"),
-    "--model", "orchestrator", "--orchestrator-planner", "fixture-p/p", "--orchestrator-executor", "fixture-e/e",
-  ]);
-  // The child only emits this output after writing the file and is still awaiting sleep.
-  await Promise.all([
-    waitForRpcEvent(notifications, event => event.type === "tool_execution_update" && event.toolName === "bash" &&
-      event.partialResult?.content.some(block => block.type === "text" && block.text.includes("SIDE_EFFECT_READY"))),
-    command("prompt", {message: "Run slow check"}),
-  ]);
-  assert.equal(readFileSync(join(cwd, "side-effect.txt"), "utf8"), "written");
-  assert.equal(events.some(ev => ev.type === "tool_execution_end" && ev.toolName === "bash"), false);
-  await Promise.all([
-    once(notifications, "settled", {signal: AbortSignal.timeout(8000)}),
-    command("steer", {message: "STEER_OVERRIDE"}),
-  ]);
-  const results = events.filter(ev => ev.type === "message_end" && ev.message.role === "toolResult" && ev.message.toolName === "orchestrate_run")
-    .map(ev => ev.message);
-  assert.deepEqual(results.map(result => result.details.status), ["steered", "answered"], JSON.stringify(results));
-  const [op] = results[0].details.operations;
-  assert.equal(results[0].details.operations.length, 1);
-  assert.deepEqual(results[0].details.nodeOperationCounts, [0, 1]);
-  assert.equal(op.tool, "bash");
-  assert.equal(op.state, "interrupted");
-  assert.equal(op.error, true);
-  assert.match(op.target, /side-effect\.txt/);
-  assert.match(results[0].content[0].text, /Check their targets[\s\S]*outcome unknown/);
-  assert.equal(results[1].content[0].text, "Steered fixture OK.");
-  assert.deepEqual(results[1].details.operations, []);
-  assert.equal(events.filter(ev => ev.type === "tool_execution_start" && ev.toolName === "bash").length, 1);
-  assert.equal(readFileSync(join(cwd, "side-effect.txt"), "utf8"), "written");
-});
+for (const custom of [false, true]) {
+  const description = custom ? "hands off an exact long custom-write target" : "records a dispatched shell operation even when interrupted after it writes";
+  test(`RPC steering ${description}`, async t => {
+    const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-steer-write-"));
+    t.after(() => rmSync(cwd, {recursive: true, force: true}));
+    const tool = custom ? "fixture_write_then_wait" : "bash";
+    const filename = "side-effect.txt";
+    // The filename is beyond both the 60-character UI label and the 300-character recent-actions summary.
+    const path = custom ? ["a".repeat(120), "b".repeat(120), "c".repeat(120), `two  spaces ${filename}`].join("/") : filename;
+    const env = {...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"), PI_OFFLINE: "1", PI_TELEMETRY: "0",
+      PI_ORCHESTRATOR_LANG: "en", ORCHESTRATOR_TEST: custom ? "steer-after-custom-write" : "steer-after-write", ORCHESTRATOR_STEER_PATH: path};
+    const {command, events, notifications} = startRpc(t, cwd, env, [
+      "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session", "-e", root, "-e", join(root, "test/models.ts"),
+      "--model", "orchestrator", "--orchestrator-planner", "fixture-p/p", "--orchestrator-executor", "fixture-e/e",
+    ]);
+    // The tool only emits this update after writing the file and is still awaiting interruption.
+    await Promise.all([
+      waitForRpcEvent(notifications, event => event.type === "tool_execution_update" && event.toolName === tool &&
+        event.partialResult?.content.some(block => block.type === "text" && block.text.includes("SIDE_EFFECT_READY"))),
+      command("prompt", {message: "Run slow check"}),
+    ]);
+    assert.equal(readFileSync(join(cwd, path), "utf8"), "written");
+    assert.equal(events.some(ev => ev.type === "tool_execution_end" && ev.toolName === tool), false);
+    await Promise.all([
+      once(notifications, "settled", {signal: AbortSignal.timeout(8000)}),
+      command("steer", {message: "STEER_OVERRIDE"}),
+    ]);
+    const results = events.filter(ev => ev.type === "message_end" && ev.message.role === "toolResult" && ev.message.toolName === "orchestrate_run")
+      .map(ev => ev.message);
+    assert.deepEqual(results.map(result => result.details.status), ["steered", "answered"], JSON.stringify(results));
+    const [op] = results[0].details.operations;
+    assert.equal(results[0].details.operations.length, 1);
+    assert.deepEqual(results[0].details.nodeOperationCounts, [0, 1]);
+    assert.equal(op.tool, tool);
+    assert.equal(op.state, "interrupted");
+    assert.equal(op.error, true);
+    if (custom) {
+      assert.equal(op.interruptedTarget, path);
+      assert.ok(op.target.length <= 60 && !op.target.includes(filename), "keep the display label short");
+    } else {
+      assert.match(op.target, /side-effect\.txt/);
+    }
+    assert.match(results[0].content[0].text, /Check their targets[\s\S]*outcome unknown/);
+    assert.equal(results[1].content[0].text, "Steered fixture OK.");
+    assert.deepEqual(results[1].details.operations, []);
+    assert.equal(events.filter(ev => ev.type === "tool_execution_start" && ev.toolName === tool).length, 1);
+    assert.equal(readFileSync(join(cwd, path), "utf8"), "written");
+  });
+}
 
 test("first prompt after upgrading the legacy virtual model in a running Pi session", async t => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-upgrade-"));

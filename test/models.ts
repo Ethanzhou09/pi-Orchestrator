@@ -1,5 +1,9 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fauxProvider, fauxAssistantMessage as reply, fauxText, fauxToolCall, getCurrentTools } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 
 const call = (name: string, args: Record<string, any>) => reply(fauxToolCall(name, args), {stopReason: "toolUse"});
 const report = (s: string) => call("submit_work", {summary: s});
@@ -187,8 +191,25 @@ export default function(pi: ExtensionAPI) {
     pi.on("context", event => ({messages: event.messages.map(m => m.role === "user"
       ? {...m, content: "这是必须保留的当前请求。".repeat(4800)} : m)}));
   }
-  if (scenario === "steer" || scenario === "steer-after-write") {
-    const afterWrite = scenario === "steer-after-write";
+  if (scenario === "steer" || scenario === "steer-after-write" || scenario === "steer-after-custom-write") {
+    const afterShellWrite = scenario === "steer-after-write";
+    const customPath = scenario === "steer-after-custom-write" ? process.env.ORCHESTRATOR_STEER_PATH : undefined;
+    if (scenario === "steer-after-custom-write" && !customPath) throw Error("missing custom write target fixture");
+    if (customPath) {
+      pi.registerTool({
+        name: "fixture_write_then_wait", label: "Fixture write", description: "Write to a path and wait for interruption.",
+        parameters: Type.Object({path: Type.String()}),
+        async execute(_id, {path}, signal, onUpdate, ctx) {
+          const target = join(ctx.cwd, path);
+          await mkdir(dirname(target), {recursive: true});
+          await writeFile(target, "written");
+          onUpdate?.({content: [{type: "text", text: "SIDE_EFFECT_READY"}], details: undefined});
+          await delay(30000, undefined, {signal});
+          return {content: [{type: "text", text: "done"}], details: undefined};
+        },
+      });
+    }
+    const expectedTarget = customPath ?? (afterShellWrite ? "side-effect.txt" : undefined);
     planner.setResponses([
       call("submit_plan", {kind: "work", steps: ["Run slow check"], criteria: ["Check completed"]}),
       context => {
@@ -196,14 +217,15 @@ export default function(pi: ExtensionAPI) {
         if (!text.includes("STEER_OVERRIDE") || !text.includes("interrupted by user steering")) {
           throw Error("missing steered handoff context");
         }
-        if (afterWrite && (!text.includes("side-effect.txt") || !text.includes("outcome unknown") || !text.includes("Check their targets"))) {
-          throw Error("missing the uncertain target and re-check instruction in the next planner context");
+        if (expectedTarget && (!text.includes(expectedTarget) || !text.includes("outcome unknown") || !text.includes("Check their targets"))) {
+          throw Error("missing the exact uncertain target and re-check instruction in the next planner context");
         }
         return call("answer_directly", {answer: "Steered fixture OK."});
       },
     ]);
     worker.setResponses([
-      call("bash", {command: afterWrite ? "printf written > side-effect.txt; printf SIDE_EFFECT_READY; sleep 30" : "sleep 1.5"}),
+      customPath ? call("fixture_write_then_wait", {path: customPath})
+        : call("bash", {command: afterShellWrite ? "printf written > side-effect.txt; printf SIDE_EFFECT_READY; sleep 30" : "sleep 1.5"}),
       report("Slow check finished."),
     ]);
     return;
