@@ -1,14 +1,18 @@
 import type { AssistantMessageDiagnostic, Usage } from "@earendil-works/pi-ai";
 import type { Review } from "./contracts.ts";
-import { clipOneLine } from "./format.ts";
+import { diagnosticText } from "./diagnostics.ts";
+import { formatCost, sliceText } from "./format.ts";
 import { t } from "./i18n.ts";
 import type { Role } from "./profile.ts";
 
 export type Stage = "plan" | "execute" | "review";
-export type Milestone = { stage: Stage; title: string; model: string; messages: string[] };
+export type Milestone = { stage: Stage; title: string; model: string; messages: string[]; startedAt?: number };
+export type BatchProgress = { completed: number; total: number };
 export type Operation = {
   id: string; tool: string; target?: string; detail?: string; error: boolean; node: number;
   durationMs?: number; fingerprintMs?: number;
+  /** Structured host metadata from a completed shell command, never parsed from its output. */
+  exitCode?: number;
   /** Terminal success/failure omits state for compatibility with persisted records. */
   state?: "running" | "interrupted";
   /** Exact destination of an interrupted dispatch, separate from the display target. */
@@ -16,12 +20,13 @@ export type Operation = {
   /** Original shell command of an interrupted dispatch. Read-only handoff data, not a receipt or display label. */
   interruptedCommand?: string;
 };
-export type BudgetInfo = { model: string; estimatedInput: number; contextWindow: number };
+export type BudgetInfo = { model: string; estimatedInput: number; contextWindow: number; contextReduced?: true };
 export type RetryInfo = { attempt: number; maxAttempts: number; reason: string; retryAt?: number };
 export type ModelPhase = "waiting" | "thinking" | "generating";
 export type ModelState = { phase: ModelPhase; startedAt: number };
 export const MAX_STREAM_PREVIEW_CHARS = 4000;
-export type Totals = Record<Role, { model: string; calls: number; usage: Usage }>;
+type UsageTotal = { calls: number; usage: Usage; unknownCost?: boolean };
+export type Totals = Record<Role, UsageTotal & { model: string }>;
 export type CacheHitSummary = { cacheRead: number; totalInput: number; ratio: number; percent: number };
 export type CallDiagnostic = {
   type: string;
@@ -41,6 +46,8 @@ export type CallDiagnosticsSummary = {
 export type CallMetric = {
   stage: Stage;
   callIndex: number;
+  /** One-based retry number within a provider request. Absent on the initial attempt. */
+  retryAttempt?: number;
   role: Role;
   model: string;
   input: number;
@@ -57,10 +64,15 @@ export type Activity = {
   status: "running";
   stage: Stage;
   timeline: Milestone[];
+  /** Headless updates can abbreviate repeated messages/criteria after the complete stage transition. */
+  handoffReduced?: true;
   operations: readonly Operation[];
+  /** Number of earlier operations omitted from this live snapshot. The final receipt is complete. */
+  operationOffset?: number;
   nodeOperationCounts?: readonly number[];
   operation?: string;
   operationDetail?: string;
+  batchProgress?: BatchProgress;
   operationStartedAt?: number;
   startedAt: number;
   totals: Totals;
@@ -73,7 +85,7 @@ export type Activity = {
   streamingPreview?: string;
 };
 
-export type LiveActivity = Pick<Activity, "operation" | "operationDetail" | "operationStartedAt" | "modelState" | "retrying" | "streamingPreview">;
+export type LiveActivity = Pick<Activity, "operation" | "operationDetail" | "operationStartedAt" | "batchProgress" | "modelState" | "retrying" | "streamingPreview">;
 
 export type FinishedDetails = {
   status: "answered" | "accepted" | "partial" | "steered";
@@ -88,12 +100,41 @@ export type FinishedDetails = {
   checks?: Review["checks"];
   verdict?: Review["verdict"];
   repairRounds: number;
+  /** At least one model input was shortened to fit. Independent of headless preview limits. */
+  contextReduced?: true;
   callMetrics?: CallMetric[];
 };
 
 export type WorkflowDetails = Activity | FinishedDetails;
 export type StageChipState = "done" | "active" | "pending" | "warn" | "steer";
 export type StageStates = Record<Stage, StageChipState>;
+
+export const LIVE_HANDOFF_CHARS = 4096;
+
+/** Allocate a shared budget across repeated progress text, leaving short items intact. */
+export function previewHandoff(timeline: readonly Milestone[], criteria?: readonly string[]) {
+  const lengths = timeline.flatMap(node => node.messages.map(text => text.length));
+  if (criteria) lengths.push(...criteria.map(text => text.length));
+  if (lengths.reduce((sum, length) => sum + length, 0) <= LIVE_HANDOFF_CHARS) return;
+
+  lengths.sort((a, b) => a - b);
+  let left = LIVE_HANDOFF_CHARS;
+  let limit = left;
+  for (const [index, length] of lengths.entries()) {
+    limit = Math.floor(left / (lengths.length - index));
+    if (length > limit) break;
+    left -= length;
+  }
+  const shorten = (text: string) => {
+    if (text.length <= limit) return text;
+    const half = Math.floor((limit - 1) / 2);
+    return sliceText(text, 0, half) + "…" + sliceText(text, text.length - half);
+  };
+  return {
+    timeline: timeline.map(node => ({ ...node, messages: node.messages.map(shorten) })),
+    criteria: criteria?.map(shorten),
+  };
+}
 
 export class SteerAbortError extends Error {
   constructor(message = t().run.steerDefault) {
@@ -110,17 +151,86 @@ export function emptyUsage(): Usage {
   return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 }
 
-export function sumUsage(total: Usage, item: Usage): void {
+// Pi 1.7 adds imageOutput as a subset of output. Retain it when present on newer hosts.
+type ReportedUsage = Usage & { imageOutput?: number };
+
+const nonnegative = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n >= 0;
+const strings = (items: unknown) => Array.isArray(items) && items.every(item => typeof item === "string");
+
+function usableRole(role?: Totals[Role]): boolean {
+  if (!role?.usage?.cost || typeof role.model !== "string" || !nonnegative(role.calls)) return false;
+  const usage: ReportedUsage = role.usage;
+  const cost = usage.cost;
+  return [usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.totalTokens,
+    cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total].every(nonnegative)
+    && [usage.reasoning, usage.imageOutput, usage.cacheWrite1h].every(n => n === undefined || nonnegative(n));
+}
+
+/** Guard persisted records before rendering or adding them to branch totals. Older versions omit some sections. */
+export function usableReceipt(details: FinishedDetails): boolean {
+  if (!["answered", "accepted", "partial", "steered"].includes(details.status)) return false;
+  if (details.totals != null && (!usableRole(details.totals.planner) || !usableRole(details.totals.executor))) return false;
+  if (![details.durationMs, details.repairRounds, details.startedAt].every(n => n === undefined || nonnegative(n))) return false;
+  const { operations, timeline, callMetrics, criteria, checks } = details;
+  return (operations == null || (Array.isArray(operations) && operations.every(op => typeof op?.tool === "string"
+    && (op.target == null || typeof op.target === "string") && (op.detail == null || typeof op.detail === "string"))))
+    && (timeline == null || (Array.isArray(timeline) && timeline.every(node => typeof node?.title === "string"
+      && typeof node.model === "string" && strings(node.messages))))
+    && (callMetrics == null || (Array.isArray(callMetrics) && callMetrics.every(call => call && typeof call === "object")))
+    && (criteria == null || strings(criteria))
+    && (checks == null || (Array.isArray(checks) && checks.every(check => typeof check?.criterion === "string"
+      && strings(check.evidence))));
+}
+
+export function sumUsage(total: ReportedUsage, item: ReportedUsage): void {
+  if (item.totalTokens || item.cost.total || item.cost.totalFromProvider) {
+    const first = !total.totalTokens && !total.cost.total;
+    if ((first || total.cost.totalFromProvider) && item.cost.totalFromProvider) total.cost.totalFromProvider = true;
+    else if (total.cost.totalFromProvider) total.cost.totalFromProvider = false;
+  }
   for (const key of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) total[key] += item[key];
-  for (const key of ["reasoning", "cacheWrite1h"] as const) if (item[key] !== undefined) total[key] = (total[key] ?? 0) + item[key];
+  for (const key of ["reasoning", "imageOutput", "cacheWrite1h"] as const) if (item[key] !== undefined) total[key] = (total[key] ?? 0) + item[key];
   for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) total.cost[key] += item.cost[key];
 }
 
 export function cloneTotals(totals: Totals): Totals {
-  return {
-    planner: { model: totals.planner.model, calls: totals.planner.calls, usage: structuredClone(totals.planner.usage) },
-    executor: { model: totals.executor.model, calls: totals.executor.calls, usage: structuredClone(totals.executor.usage) },
-  };
+  const clone = ({ usage, ...role }: Totals[Role]) =>
+    ({ ...role, usage: { ...usage, cost: { ...usage.cost } } });
+  return { planner: clone(totals.planner), executor: clone(totals.executor) };
+}
+
+export function hasUnknownCost(role: UsageTotal): boolean {
+  return role.calls > 0 && (role.unknownCost === true || (!role.usage.cost.total && !role.usage.cost.totalFromProvider));
+}
+
+export function usageCostText(roles: UsageTotal[], m = t(), compact = false): string {
+  const amount = formatCost(roles.reduce((sum, role) => sum + role.usage.cost.total, 0));
+  if (roles.some(hasUnknownCost)) return amount ? m.ext.knownCost(amount) : compact ? "" : m.ext.statusUnknownCost;
+  return amount || (roles.some(role => role.calls) ? "$0" : "");
+}
+
+/** Wall time includes model waits, tools and retries. Concurrent reads count once. */
+export function summarizePerformance(details: FinishedDetails) {
+  const stages: Partial<Record<Stage, number>> = {};
+  const timeline = details.timeline ?? [];
+  const end = details.startedAt + details.durationMs;
+  for (const [index, node] of timeline.entries()) {
+    const start = node.startedAt;
+    const stop = index + 1 < timeline.length ? timeline[index + 1].startedAt : end;
+    if (start === undefined || stop === undefined || !Number.isFinite(stop - start)) continue;
+    stages[node.stage] = (stages[node.stage] ?? 0) + Math.max(0, stop - start);
+  }
+  let retries = 0;
+  let slowestFirstEventMs = 0;
+  for (const call of details.callMetrics ?? []) {
+    if (call.retryAttempt) retries++;
+    if (call.firstEventMs !== undefined && Number.isFinite(call.firstEventMs)) {
+      slowestFirstEventMs = Math.max(slowestFirstEventMs, call.firstEventMs);
+    }
+  }
+  let failures = 0;
+  for (const op of details.operations ?? []) if (op.error && op.state !== "interrupted") failures++;
+  return { stages, retries, slowestFirstEventMs, failures };
 }
 
 /** Summarize input prompt-cache reuse over non-overlapping input token counts (excluding output). */
@@ -152,55 +262,60 @@ export function summarizeTotalsCacheHit(totals?: Totals): CacheHitSummary | unde
 export function summarizeDiagnostics(
   diagnostics?: readonly AssistantMessageDiagnostic[],
 ): CallDiagnostic[] | undefined {
-  if (!diagnostics?.length) return undefined;
+  if (!Array.isArray(diagnostics) || !diagnostics.length) return undefined;
   const out: CallDiagnostic[] = [];
   for (const item of diagnostics.slice(0, 4)) {
+    if (!item || typeof item !== "object") continue;
     const details = item.details && typeof item.details === "object" && !Array.isArray(item.details)
       ? item.details as Record<string, unknown>
       : undefined;
     const entry: CallDiagnostic = {
-      type: clipOneLine(String(item.type || "diagnostic"), 64),
+      type: diagnosticText(String(item.type || "diagnostic"), 64),
     };
-    if (item.error?.message) entry.message = clipOneLine(item.error.message, 160);
-    if (typeof item.error?.code === "string" || typeof item.error?.code === "number") entry.code = item.error.code;
+    if (typeof item.error?.message === "string") entry.message = diagnosticText(item.error.message, 160);
+    if (typeof item.error?.code === "string") entry.code = diagnosticText(item.error.code, 64);
+    if (typeof item.error?.code === "number") entry.code = item.error.code;
     if (typeof details?.configuredTransport === "string") {
-      entry.configuredTransport = clipOneLine(details.configuredTransport, 32);
+      entry.configuredTransport = diagnosticText(details.configuredTransport, 32);
     }
     if (typeof details?.fallbackTransport === "string") {
-      entry.fallbackTransport = clipOneLine(details.fallbackTransport, 32);
+      entry.fallbackTransport = diagnosticText(details.fallbackTransport, 32);
     }
     if (typeof details?.phase === "string") {
-      entry.phase = clipOneLine(details.phase, 64);
+      entry.phase = diagnosticText(details.phase, 64);
     }
     out.push(entry);
   }
-  return out;
+  return out.length ? out : undefined;
 }
 
 export function summarizeCallDiagnostics(
   callMetrics?: readonly CallMetric[],
 ): CallDiagnosticsSummary | undefined {
-  if (!callMetrics?.length) return undefined;
+  if (!Array.isArray(callMetrics) || !callMetrics.length) return undefined;
   let count = 0;
   let fallbacks = 0;
   let fallbackTransport: string | undefined;
   let latestMessage: string | undefined;
   let slowestFirstEventMs: number | undefined;
   for (const metric of callMetrics) {
-    const items = metric.diagnostics;
-    if (!items?.length) continue;
-    count += items.length;
+    const items = metric?.diagnostics;
+    if (!Array.isArray(items) || !items.length) continue;
+    const previous = count;
+    for (const diag of items) {
+      if (!diag || typeof diag !== "object") continue;
+      count++;
+      if (typeof diag.fallbackTransport === "string" && diag.fallbackTransport) {
+        fallbacks++;
+        fallbackTransport = diagnosticText(diag.fallbackTransport, 32);
+      }
+      if (typeof diag.message === "string" && diag.message) latestMessage = diagnosticText(diag.message, 160);
+    }
+    if (count === previous) continue;
     if (typeof metric.firstEventMs === "number" && Number.isFinite(metric.firstEventMs)) {
       slowestFirstEventMs = slowestFirstEventMs === undefined
         ? metric.firstEventMs
         : Math.max(slowestFirstEventMs, metric.firstEventMs);
-    }
-    for (const diag of items) {
-      if (diag.fallbackTransport) {
-        fallbacks++;
-        fallbackTransport = diag.fallbackTransport;
-      }
-      if (diag.message) latestMessage = diag.message;
     }
   }
   if (!count) return undefined;
@@ -244,7 +359,7 @@ export function resolveStageStates(details: WorkflowDetails): StageStates {
 
 export function capStreamPreview(raw: string): string {
   if (raw.length <= MAX_STREAM_PREVIEW_CHARS) return raw;
-  let tail = raw.slice(-MAX_STREAM_PREVIEW_CHARS);
+  let tail = sliceText(raw, raw.length - MAX_STREAM_PREVIEW_CHARS);
   const nl = tail.indexOf("\n");
   if (nl > 0 && nl < 160) tail = tail.slice(nl + 1);
   return "…\n" + tail;

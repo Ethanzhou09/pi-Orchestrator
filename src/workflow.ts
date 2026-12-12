@@ -1,10 +1,13 @@
 import type { KeybindingHints, Theme, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
 import { resolveCriterionDisplay } from "./criteria.ts";
-import { formatCost, formatDuration, formatTokens, shortModelId } from "./format.ts";
+import { diagnosticText } from "./diagnostics.ts";
+import { formatDuration, formatTokens, shortModelId } from "./format.ts";
+import { isShellTool } from "./host-tools.ts";
 import { resolveLanguage, t } from "./i18n.ts";
+import { fitMiddle, plain } from "./terminal-text.ts";
 import {
-  resolveStageStates, summarizeCallDiagnostics, summarizeInputCacheHit, summarizeTotalsCacheHit,
+  hasUnknownCost, resolveStageStates, summarizeCallDiagnostics, summarizeInputCacheHit, summarizePerformance, summarizeTotalsCacheHit, usableReceipt, usageCostText,
   type Activity, type FinishedDetails, type Operation, type StageChipState, type Totals, type WorkflowDetails,
 } from "./workflow-state.ts";
 
@@ -26,13 +29,37 @@ function retryWait(activity: Activity, m: ReturnType<typeof t>) {
   return at && at > Date.now() ? " · " + m.workflow.retryIn(Math.ceil((at - Date.now()) / 1000)) : "";
 }
 
+function operationSuffix(activity: Activity, m: ReturnType<typeof t>) {
+  const batch = activity.batchProgress;
+  const count = batch ? " · " + m.workflow.batchCount(batch.completed, batch.total) : "";
+  return count + elapsedSuffix(activity.operationStartedAt);
+}
+
 export function workingMessage(activity: Activity, m = t()): string {
   const base = m.workflow.working[activity.stage];
   if (activity.retrying) return m.ext.retryWorking(base, activity.retrying.attempt, activity.retrying.maxAttempts) + retryWait(activity, m);
-  if (activity.operation) return base + " · " + plain(activity.operation) + elapsedSuffix(activity.operationStartedAt);
+  if (activity.operation) return base + " · " + plain(activity.operation) + operationSuffix(activity, m);
   if (activity.modelState) return base + " · " + modelPhaseLabel(activity, m) + elapsedSuffix(activity.modelState.startedAt);
   return base;
 }
+
+export function performanceLines(details: FinishedDetails, m = t()): string[] {
+  const { stages, retries, failures, slowestFirstEventMs } = summarizePerformance(details);
+  const labels = { plan: m.workflow.stagePlan, execute: m.workflow.stageExecute, review: m.workflow.stageReview };
+  const times = (["plan", "execute", "review"] as const).flatMap(stage => {
+    const duration = stages[stage];
+    return duration === undefined ? [] : [labels[stage] + " " + formatDuration(duration)];
+  });
+  const metrics = [
+    details.operations?.length ? m.workflow.toolCallsCount(details.operations.length) : "",
+    failures ? m.workflow.failures(failures) : "",
+    retries ? m.workflow.retries(retries) : "",
+    slowestFirstEventMs >= 1000 ? m.workflow.firstEvent(formatDuration(slowestFirstEventMs)) : "",
+    details.contextReduced ? m.workflow.contextReduced : "",
+  ].filter(Boolean);
+  return [times.join(" · "), metrics.join(" · ")].filter(Boolean);
+}
+
 const MAX_COLLAPSED_PREVIEW_LINES = 12;
 const MAX_EXPANDED_PREVIEW_LINES = 32;
 
@@ -54,16 +81,11 @@ function renderStreamingPreview(preview: string, expanded: boolean, width: numbe
   }
 }
 
-function plain(value: string) {
-  return replaceControlCharacters(stripTerminalSequences(value)).replace(/\s+/g, " ").trim();
-}
-
 function summarizeTotals(totals?: Totals) {
-  if (!totals) return { calls: 0, tokens: 0, cost: 0 };
+  if (!totals) return { calls: 0, tokens: 0 };
   return {
     calls: totals.planner.calls + totals.executor.calls,
     tokens: totals.planner.usage.totalTokens + totals.executor.usage.totalTokens,
-    cost: totals.planner.usage.cost.total + totals.executor.usage.cost.total,
   };
 }
 
@@ -89,19 +111,37 @@ function countNodeOperations(operations: readonly Operation[], nodeIndex: number
   return count;
 }
 
+type ModelPair = { planner: string; executor: string };
+/** Preserve the provider when two different models would otherwise look identical. */
+export function modelPairLabels(pair: ModelPair): ModelPair {
+  const planner = plain(pair.planner);
+  const executor = plain(pair.executor);
+  const short = { planner: shortModelId(planner), executor: shortModelId(executor) };
+  return planner !== executor && short.planner === short.executor ? { planner, executor } : short;
+}
+
+type LiveRows = {
+  width: number; theme: Theme; lang: string; expanded: boolean;
+  operations: WeakMap<Operation, string>;
+  handoffs: WeakMap<readonly string[], string[]>;
+};
+type RenderState = { pair?: ModelPair; liveRows?: LiveRows };
+
 export function workflowCallView(
   theme: Theme,
-  context: { durationMs?: number; isPartial: boolean },
-  pair?: { planner: string; executor: string },
+  context: { durationMs?: number; isPartial: boolean; state?: RenderState },
+  activePair?: ModelPair,
 ): Component {
   return {
     invalidate() {},
     render(width) {
       let line = theme.fg("toolTitle", theme.bold("Orchestrator"));
+      const pair = context.state?.pair ?? (context.isPartial ? activePair : undefined);
       if (pair) {
-        line += theme.fg("dim", " · ") + theme.fg("muted", `${shortModelId(pair.planner)} ⟶ ${shortModelId(pair.executor)}`);
+        const labels = modelPairLabels(pair);
+        line += theme.fg("dim", " · ") + theme.fg("muted", `${labels.planner} ⟶ ${labels.executor}`);
       }
-      if (!context.isPartial && context.durationMs !== undefined) {
+      if (!context.isPartial && !context.state?.pair && context.durationMs !== undefined) {
         line += theme.fg("dim", " · " + formatDuration(context.durationMs));
       }
       return [truncateToWidth(line, width, "…")];
@@ -132,21 +172,54 @@ function stageStepper(details: WorkflowDetails, theme: Theme, m: ReturnType<type
 }
 
 function renderOperationLine(op: Operation, expanded: boolean, width: number, theme: Theme): string {
-  const parts = [op.id, op.tool, op.target].filter(Boolean).join(" ");
-  const fpSuffix = expanded && op.fingerprintMs !== undefined && op.fingerprintMs > 0
-    ? ` +${formatDuration(op.fingerprintMs)} fp`
-    : "";
-  const suffix = (op.detail ? " " + op.detail : "") +
-    (op.state === "interrupted" ? " " + t().run.actionInterrupted.trim() : "") +
-    (expanded && op.durationMs !== undefined ? " · " + formatDuration(op.durationMs) + fpSuffix : "");
   const [color, icon] = op.state === "interrupted" ? ["warning", "?"] as const
     : op.state === "running" ? ["accent", "…"] as const : op.error ? ["error", "×"] as const : ["muted", "✓"] as const;
-  return truncateToWidth(
-    theme.fg(color, `    ${icon} ` + plain(parts)) +
-      (suffix ? theme.fg("dim", " " + plain(suffix)) : ""),
-    width,
-    "…",
-  );
+  const prefix = (width < 40 ? "  " : "    ") + icon + " " + plain(op.id + " " + op.tool);
+  const room = width - visibleWidth(prefix);
+  let info = op.detail ? plain(op.detail) : "";
+  if (op.state === "interrupted") {
+    const label = t().run.actionInterrupted.trim();
+    info = visibleWidth(label) + 16 <= room ? label : t().workflow.unknownOutcome;
+  } else if (op.exitCode) info = t().workflow.exitCode(op.exitCode);
+  else if (info && op.tool !== "read" && op.target && visibleWidth(info) + 16 > room) {
+    info = room > 20 ? truncateToWidth(info, Math.floor(room / 2) - 1, "…") : "";
+  }
+  let suffix = info ? " " + info : "";
+  // Prioritize the filename and line range or exit code over optional timings.
+  if (expanded && op.durationMs !== undefined) {
+    const duration = " · " + formatDuration(op.durationMs);
+    const available = room - visibleWidth(suffix) - (op.target ? 16 : 0);
+    if (duration.length <= available) {
+      suffix += duration;
+      const fp = op.fingerprintMs ? " +" + formatDuration(op.fingerprintMs) + " fp" : "";
+      if (duration.length + fp.length <= available) suffix += fp;
+    }
+  }
+  // Previous versions persisted unsanitized shell and URL labels.
+  const display = op.target && (isShellTool(op.tool) || /^https?:\/\//i.test(op.target))
+    ? diagnosticText(op.target, 300) : op.target;
+  const target = display ? fitMiddle(display, room - visibleWidth(suffix) - 1) : "";
+  const label = theme.fg(color, prefix + (target ? " " + target : ""));
+  return truncateToWidth(label + (suffix ? theme.fg("dim", suffix) : ""), width, "…");
+}
+
+export function liveUsage(details: Activity, m = t()): string[] {
+  const { calls, tokens } = summarizeTotals(details.totals);
+  const metricParts: string[] = [];
+  if (calls > 0) metricParts.push(m.workflow.callsCount(calls));
+  if (tokens > 0) metricParts.push(`${formatTokens(tokens)} tok`);
+  if (details.totals) {
+    // A call is counted on dispatch. Only include usage received so far in the cost.
+    const reported = [details.totals.planner, details.totals.executor].filter(({ usage }) =>
+      usage.totalTokens || usage.cost.total || usage.cost.totalFromProvider);
+    const cost = usageCostText(reported, m, true);
+    if (cost) metricParts.push(reported.some(hasUnknownCost) ? cost : m.workflow.costSoFar(cost));
+  }
+  if (details.currentBudget) {
+    metricParts.push(m.workflow.contextBudget(formatTokens(details.currentBudget.estimatedInput), formatTokens(details.currentBudget.contextWindow)));
+    if (details.currentBudget.contextReduced) metricParts.push(m.workflow.contextReduced);
+  }
+  return metricParts;
 }
 
 function renderHeader(
@@ -156,15 +229,41 @@ function renderHeader(
   pushWrapped: (text: string) => void,
 ) {
   const stepper = stageStepper(details, theme, m);
-  const { calls, tokens } = summarizeTotals(details.totals);
-  const metricParts: string[] = [];
-  if (calls > 0) metricParts.push(m.workflow.callsCount(calls));
-  if (tokens > 0) metricParts.push(`${formatTokens(tokens)} tok`);
-  if (details.status === "running" && details.currentBudget) {
-    metricParts.push(m.workflow.contextBudget(formatTokens(details.currentBudget.estimatedInput), formatTokens(details.currentBudget.contextWindow)));
-  }
+  const metricParts = details.status === "running" ? liveUsage(details, m) : [];
   const meta = metricParts.length ? theme.fg("dim", "  " + metricParts.join(" · ")) : "";
   pushWrapped(stepper + meta);
+}
+
+function appendWrapped(lines: string[], text: string, width: number) {
+  if (width <= 4) lines.push(truncateToWidth(text, width, "…"));
+  else for (const line of wrapTextWithAnsi(text, width)) lines.push(line);
+}
+
+function renderHandoff(handoff: readonly string[], expanded: boolean, width: number, theme: Theme, m: ReturnType<typeof t>) {
+  const lines: string[] = [];
+  const pushWrapped = (text: string) => appendWrapped(lines, text, width);
+  const collapsedLimit = handoff.length <= 3 ? handoff.length : 2;
+  const messages = expanded ? handoff : handoff.slice(0, collapsedLimit);
+  const hasOmitted = !expanded && handoff.length > messages.length;
+  for (const [i, message] of messages.entries()) {
+    const isLastRendered = i === messages.length - 1 && !hasOmitted;
+    const connector = isLastRendered ? "  └ " : "  ├ ";
+    if (expanded) {
+      const rawLines = message.split(/\r?\n/).map(plain);
+      pushWrapped(connector + rawLines[0]);
+      const contPrefix = isLastRendered ? "    " : "  │ ";
+      for (const extra of rawLines.slice(1)) {
+        if (!extra) continue;
+        pushWrapped(contPrefix + extra);
+      }
+    } else {
+      lines.push(truncateToWidth(theme.fg("dim", connector) + plain(message), width, "…"));
+    }
+  }
+  if (hasOmitted) {
+    pushWrapped(theme.fg("dim", "  └ " + m.workflow.omittedItems(handoff.length - messages.length)));
+  }
+  return lines;
 }
 
 function renderTimeline(
@@ -176,6 +275,7 @@ function renderTimeline(
   width: number,
   lines: string[],
   pushWrapped: (text: string) => void,
+  cachedRows?: LiveRows,
 ) {
   const running = details.status === "running";
   const timeline = details.timeline ?? [];
@@ -192,9 +292,8 @@ function renderTimeline(
           ? "↻ "
           : "✓ ";
     const operations = opsByNode ? (opsByNode.get(index) ?? []) : undefined;
-    const opCount = operations
-      ? operations.length
-      : (details.nodeOperationCounts !== undefined ? (details.nodeOperationCounts[index] ?? 0) : countNodeOperations(details.operations, index));
+    const opCount = details.nodeOperationCounts !== undefined
+      ? (details.nodeOperationCounts[index] ?? 0) : operations?.length ?? countNodeOperations(details.operations, index);
     const count = opCount ? theme.fg("dim", " · " + m.workflow.toolCallsCount(opCount)) : "";
     const modelLabel = expanded ? theme.fg("dim", "  " + plain(node.model)) : "";
     const color = current && running
@@ -202,30 +301,25 @@ function renderTimeline(
       : current && details.status === "partial"
         ? "warning"
         : "muted";
-    pushWrapped(theme.fg(color, mark + node.title) + count + modelLabel);
+    pushWrapped(theme.fg(color, mark + plain(node.title)) + count + modelLabel);
 
-    const collapsedLimit = node.messages.length <= 3 ? node.messages.length : 2;
-    const messages = expanded ? node.messages : node.messages.slice(0, collapsedLimit);
-    const hasOmitted = !expanded && node.messages.length > messages.length;
-    for (const [i, message] of messages.entries()) {
-      const isLastRendered = i === messages.length - 1 && !hasOmitted;
-      const connector = isLastRendered ? "  └ " : "  ├ ";
-      if (expanded) {
-        const rawLines = message.split(/\r?\n/).map(plain);
-        lines.push(...wrapTextWithAnsi(connector + rawLines[0], width));
-        const contPrefix = isLastRendered ? "    " : "  │ ";
-        for (const extra of rawLines.slice(1)) {
-          if (!extra) continue;
-          lines.push(...wrapTextWithAnsi(contPrefix + extra, width));
+    let handoff = cachedRows?.handoffs.get(node.messages);
+    if (!handoff) {
+      handoff = renderHandoff(node.messages, expanded, width, theme, m);
+      cachedRows?.handoffs.set(node.messages, handoff);
+    }
+    for (const line of handoff) lines.push(line);
+    if (expanded && operations) {
+      if (opCount > operations.length) pushWrapped(theme.fg("dim", "    " + m.workflow.earlierOperations(opCount - operations.length)));
+      for (const op of operations) {
+        let line = cachedRows?.operations.get(op);
+        if (line === undefined) {
+          line = renderOperationLine(op, true, width, theme);
+          cachedRows?.operations.set(op, line);
         }
-      } else {
-        lines.push(truncateToWidth(theme.fg("dim", connector) + plain(message), width, "…"));
+        lines.push(line);
       }
     }
-    if (hasOmitted) {
-      pushWrapped(theme.fg("dim", "  └ " + m.workflow.omittedItems(node.messages.length - messages.length)));
-    }
-    if (expanded && operations) lines.push(...operations.map(op => renderOperationLine(op, true, width, theme)));
   }
 }
 
@@ -240,7 +334,7 @@ function renderCriteriaMatrix(
   for (const [index, text] of details.criteria.entries()) {
     const item = resolveCriterionDisplay(details.checks, details.status, index, text);
     const mark = item.passed ? theme.fg("success", "✓ ") : details.status === "partial" ? theme.fg("warning", "! ") : theme.fg("dim", "○ ");
-    const refs = item.evidence.length ? theme.fg("dim", "  [" + item.evidence.join(", ") + "]") : "";
+    const refs = item.evidence.length ? theme.fg("dim", "  [" + plain(item.evidence.join(", ")) + "]") : "";
     pushWrapped("  " + mark + theme.fg("muted", item.id + " ") + plain(text) + refs);
   }
 }
@@ -253,8 +347,12 @@ function renderUsageBreakdown(
 ) {
   if (!details.totals) return;
   pushWrapped(theme.fg("muted", theme.bold(m.workflow.usageHeader)));
-  for (const [label, role] of [["Planner ", details.totals.planner], ["Executor", details.totals.executor]] as const) {
-    const cost = formatCost(role.usage.cost.total);
+  for (const [label, role] of [[m.ext.statusRolePlanner, details.totals.planner], [m.ext.statusRoleExecutor, details.totals.executor]] as const) {
+    if (!role.calls) {
+      pushWrapped(theme.fg("dim", "  " + label + "  " + plain(role.model) + " · " + m.workflow.unused));
+      continue;
+    }
+    const cost = usageCostText([role], m);
     const roleCache = summarizeInputCacheHit(role.usage);
     const totalInput = roleCache?.totalInput ?? role.usage.input;
     const cache = roleCache && roleCache.cacheRead > 0
@@ -275,10 +373,11 @@ function renderUsageBreakdown(
   if (overall) {
     pushWrapped(theme.fg("muted", "  " + m.workflow.cacheHitRate(overall.percent, formatTokens(overall.cacheRead), formatTokens(overall.totalInput))));
   }
+  for (const line of performanceLines(details, m)) pushWrapped(theme.fg("muted", "  " + line));
   const diag = summarizeCallDiagnostics(details.callMetrics);
   if (diag) {
     const firstEvent = diag.slowestFirstEventMs !== undefined ? formatDuration(diag.slowestFirstEventMs) : undefined;
-    pushWrapped(theme.fg("warning", "  " + m.workflow.transportDiagnostics(diag.count, diag.fallbacks, diag.fallbackTransport, firstEvent, diag.latestMessage)));
+    pushWrapped(theme.fg("warning", "  " + plain(m.workflow.transportDiagnostics(diag.count, diag.fallbacks, diag.fallbackTransport, firstEvent, diag.latestMessage))));
   }
 }
 
@@ -289,16 +388,20 @@ function renderFinishedStatus(
   m: ReturnType<typeof t>,
   pushWrapped: (text: string) => void,
 ) {
-  const label = m.workflow.statusLabels[details.status];
+  const label = details.status === "partial" && details.verdict === "blocked" ? m.workflow.blocked
+    : details.status === "partial" && details.verdict === "revise" ? m.workflow.repairsExhausted
+    : m.workflow.statusLabels[details.status];
   const statusColor = details.status === "partial" ? "warning" : details.status === "steered" ? "accent" : "success";
-  const { tokens, cost } = summarizeTotals(details.totals);
+  const { tokens } = summarizeTotals(details.totals);
   const duration = details.durationMs ?? context.durationMs;
   const summaryMeta: string[] = [];
+  if (details.status === "accepted" && details.criteria?.length) summaryMeta.push(m.workflow.criteriaPassed(details.criteria.length));
+  if (details.status === "answered" && details.operations.length) summaryMeta.push(m.workflow.toolCallsCount(details.operations.length));
   if (details.totals) {
     summaryMeta.push(`P:${details.totals.planner.calls} E:${details.totals.executor.calls}`);
   }
   if (tokens > 0) summaryMeta.push(`${formatTokens(tokens)} tok`);
-  const costStr = formatCost(cost);
+  const costStr = details.totals ? usageCostText([details.totals.planner, details.totals.executor], m, true) : "";
   if (costStr) summaryMeta.push(costStr);
   if (duration !== undefined) summaryMeta.push(formatDuration(duration));
   const suffix = summaryMeta.length ? theme.fg("dim", "  ·  " + summaryMeta.join(" · ")) : "";
@@ -309,32 +412,52 @@ export function workflowView(
   details: WorkflowDetails | undefined,
   { expanded }: ToolRenderResultOptions,
   theme: Theme,
-  context: KeybindingHints & { isError: boolean; durationMs?: number },
+  context: KeybindingHints & { isError: boolean; durationMs?: number; state?: RenderState },
   errorText?: string,
 ): Component {
+  const invalid = details?.status && details.status !== "running" && (!Array.isArray(details.operations) || !usableReceipt(details));
+  // Pi creates both components before drawing a row. Keep the recorded pair local to that row.
+  if (!invalid && context.state && details?.totals?.planner?.model && details.totals.executor?.model) {
+    context.state.pair = { planner: details.totals.planner.model, executor: details.totals.executor.model };
+  }
+  // A completed component is often redrawn for each keystroke. Its receipt never changes.
+  let finished: { width: number; lang: string; lines: string[] } | undefined;
+  if (context.state && details?.status !== "running") context.state.liveRows = undefined;
   return {
-    invalidate() {},
+    invalidate() {
+      finished = undefined;
+      if (context.state) context.state.liveRows = undefined;
+    },
     render(width) {
-      const m = t(resolveLanguage());
+      const lang = resolveLanguage();
+      if (finished?.width === width && finished.lang === lang) return finished.lines;
+      const m = t(lang);
       // Pi stores empty details for host-generated errors, including aborted calls.
-      if (!details || !Array.isArray(details.operations)) {
-        const msg = context.isError ? theme.fg("error", plain(errorText ?? "") || m.workflow.aborted) : theme.fg("dim", m.workflow.waiting);
+      if (!details || !Array.isArray(details.operations) || invalid) {
+        const msg = context.isError ? theme.fg("error", diagnosticText(errorText ?? "", 500) || m.workflow.aborted)
+          : invalid ? theme.fg("warning", m.workflow.invalidReceipt) : theme.fg("dim", m.workflow.waiting);
         return expanded && width > 4 ? wrapTextWithAnsi(msg, width) : [truncateToWidth(msg, width, "…")];
       }
 
       const running = details.status === "running";
       const timeline = details.timeline ?? [];
       const opsByNode = expanded ? getGroupedOperations(details.operations) : undefined;
+      // Snapshots share immutable handoffs and operations. Counts and elapsed times stay live.
+      let rows: LiveRows | undefined;
+      if (running && context.state) {
+        const cached = context.state.liveRows;
+        if (cached?.width !== width || cached.theme !== theme || cached.lang !== lang || cached.expanded !== expanded) {
+          context.state.liveRows = { width, theme, lang, expanded, operations: new WeakMap(), handoffs: new WeakMap() };
+        }
+        rows = context.state.liveRows;
+      }
       const lines: string[] = [];
-      const pushWrapped = (text: string) => {
-        if (width <= 4) lines.push(truncateToWidth(text, width, "…"));
-        else lines.push(...wrapTextWithAnsi(text, width));
-      };
+      const pushWrapped = (text: string) => appendWrapped(lines, text, width);
 
       const showPipeline = running || expanded || timeline.length > 1 || details.status === "partial" || details.status === "steered";
       if (showPipeline) {
         renderHeader(details, theme, m, pushWrapped);
-        renderTimeline(details, opsByNode, expanded, theme, m, width, lines, pushWrapped);
+        renderTimeline(details, opsByNode, expanded, theme, m, width, lines, pushWrapped, rows);
       }
 
       if (running) {
@@ -342,12 +465,17 @@ export function workflowView(
         if (details.retrying) {
           pushWrapped(theme.fg("warning", "    ↻ " + m.workflow.retrying(details.retrying.attempt, details.retrying.maxAttempts, plain(details.retrying.reason)) + retryWait(details, m)));
         } else if (details.operation) {
-          const detailSuffix = details.operationDetail ? theme.fg("dim", " " + plain(details.operationDetail)) : "";
-          const elapsed = elapsedSuffix(details.operationStartedAt);
-          const label = theme.fg("accent", "    → " + plain(details.operation)) + detailSuffix;
-          const suffix = truncateToWidth(elapsed, width);
-          lines.push(truncateToWidth(label, Math.max(0, width - visibleWidth(suffix)), "…") + theme.fg("dim", suffix));
+          const elapsed = operationSuffix(details, m);
+          const detail = details.operationDetail ? " " + plain(details.operationDetail) : "";
+          const suffix = truncateToWidth(visibleWidth(detail + elapsed) + 15 <= width ? detail + elapsed : elapsed, width);
+          const room = Math.max(0, width - visibleWidth(suffix));
+          const prefix = width < 40 ? "  → " : "    → ";
+          const label = theme.fg("accent", prefix + fitMiddle(details.operation, room - visibleWidth(prefix)));
+          lines.push(truncateToWidth(label, room, "…") + theme.fg("dim", suffix));
         } else if (details.modelState) {
+          if (!expanded && !details.streamingPreview && last?.node === timeline.length - 1) {
+            lines.push(renderOperationLine(last, false, width, theme));
+          }
           const label = modelPhaseLabel(details, m) + elapsedSuffix(details.modelState.startedAt);
           pushWrapped(theme.fg("dim", "    ⋯ " + label));
           if (details.streamingPreview) renderStreamingPreview(details.streamingPreview, expanded, width, theme, lines);
@@ -355,7 +483,9 @@ export function workflowView(
           lines.push(renderOperationLine(last, false, width, theme));
         }
       } else {
-        if (expanded && !timeline.length) lines.push(...details.operations.map(op => renderOperationLine(op, true, width, theme)));
+        if (expanded && !timeline.length) {
+          for (const op of details.operations) lines.push(renderOperationLine(op, true, width, theme));
+        }
         if (expanded) {
           renderCriteriaMatrix(details, theme, m, pushWrapped);
           renderUsageBreakdown(details, theme, m, pushWrapped);
@@ -366,6 +496,7 @@ export function workflowView(
       if (!expanded && (timeline.length > 1 || details.operations.length || details.criteria?.length)) {
         pushWrapped(context.keyHint("app.tools.expand", m.workflow.expandHint));
       }
+      if (!running) finished = { width, lang, lines };
       return lines;
     },
   };

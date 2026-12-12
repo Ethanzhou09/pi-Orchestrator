@@ -4,18 +4,35 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Look up commands with `/orchestrator help`, inspect an active task with `/orchestrator status` and summarize completed requests on the current conversation branch with `/orchestrator stats`. All three work locally.
+- Show stage timings, slow read progress, shell exit codes, retries and costs reported so far. Preserve filenames on narrow terminals and the original pairing in historical cards.
+- Indicate when model inputs have been shortened. Explain the active input budget and reply allowance when the request cannot fit, including after overflow retries.
+- Add `npm run typecheck` for strict TypeScript checks and `npm run benchmark` for offline progress serialization, workspace fingerprints, expanded terminal redraws and long conversations.
+
 ### Changed
+- Adapt the picker to narrow terminals. Support exact pasted IDs, Home/End, reverse thinking-level cycling with Shift+Tab, and per-role filters that move with the selected model.
+- Keep the latest 32 operations in live JSON/RPC updates, with `operationOffset` and complete per-stage counts. After a full stage transition, `handoffReduced` marks updates with abbreviated messages and criteria. Final results and the interactive TUI retain all records.
+- Reuse stable file digests within a task and rendered rows during redraws. Align the declared Node.js minimum with Pi’s `22.19.0` requirement.
 - Increase the default `maxRepairRounds` from 1 to 3. Saved profiles with an explicit value keep that limit.
 - **Task deadline defaults to unlimited (`src/settings.ts`, `src/deadline.ts`, `src/extension.ts`)**: `deadlineSeconds: 0` (the new default) skips the task timer so long exploratory runs are not cut off; positive values `1–3600` still abort with `Task timed out`. `/orchestrator config timeout 0` disables the limit, status/config labels report "unlimited" instead of `0s`, and manual cancel plus steering still interrupt the run. Existing positive settings continue to apply until changed.
 - **Blank interactive input keeps the stored setting (`src/commands.ts`, `src/settings.ts`)**: the interactive `/orchestrator config` prompt now parses numeric answers with `parseInteractiveNumber`, so an empty or whitespace-only timeout answer keeps the current deadline instead of coercing `""` to `0` and silently disabling the limit; only an explicit `0` does. Non-integer input still raises the validation error.
 
 ### Fixed
+- Preserve more recent evidence in small windows, including multilingual text and captions from oversized tool images. Keep long worker reports from displacing mandatory instructions and checks.
+- Restore a repeated read when compaction would remove its original text. Validate public history once per turn, including attachments.
+- Keep temporary model overrides out of saved role swaps. Explain active language overrides and accept a UTF-8 byte order mark in the profile.
+- Require a distinct check for every criterion and a cited verification after changes. Treat a nonzero structured shell exit code as a failure even when the host omits its error flag.
+- Stop waiting for stalled model streams or built-in reads on cancellation. Deliver configured timeouts in headless runs with no other active handles.
+- Include the model and stage in provider failures, suggest recovery steps and mask common credentials in diagnostics, shell previews and URL labels. Interrupted operations retain their original command or destination for recovery.
+- Identify the tool that rejected invalid arguments when a model exhausts its correction attempts.
+- Skip malformed historical receipts in status and branch totals. Show a short warning when an incomplete record cannot be displayed.
 - Verify reusable planner file reads against their pre-dispatch revision, refresh search and listing evidence across turns, and keep evidence IDs distinct after delegated work.
 - Honor configured model retry counts and server retry delays. Keep failed attempts in call metrics and deliver completed replies even if the profile changes during review.
 - Show tool elapsed time and retry waits in the selected language. Keep the active stage visible on narrow terminals and preserve the full timeline in the expanded view.
 - Enforce the 24-item limit for plan steps and criteria, show saved settings before model selection, and detect changes to file permissions and symlinks, and detect empty-directory changes in non-Git workspaces.
 - Stop consecutive identical tool failures without adding a total time or tool-call limit. Read-loop checks use any intact copy of the matching result, even when the window has room for only one short copy.
-- Record dispatched side-effecting tools once, with an unknown outcome on interruption; give the next steering turn exact paths and URLs separately from shortened display labels.
+- Record interrupted side effects once with an unknown outcome. Preserve target recovery even if the next planning request has to drop older history. Long paths, URLs and shell commands can be retrieved in slices without replay.
 - Keep an incremental stage transcript and release compacted or evicted payloads, including old images, without dropping the latest call/result exchange.
 - Require exact, current-revision successful shell receipts for bound commands without treating quoted UI labels as commands.
 - Stop repeated reads of the same already-visible interrupted-command slice from looping the plan stage forever under an unlimited deadline: a first idle repeat warns, a sustained one collapses the stage to completion tools. Distinct pages and slices that packing already dropped stay allowed, so recovering a long interrupted shell script still works. Lookup slices never become workspace evidence.

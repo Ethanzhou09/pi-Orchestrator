@@ -150,6 +150,7 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
       assert.equal(result.details.totals.executor.calls, 0);
       assert.deepEqual(resolveStageStates(result.details), {plan: "warn", execute: "pending", review: "pending"});
       assert.match(publicText, /401 Unauthorized/);
+      assert.match(publicText, /规划 · fixture-p\/p.*\/login/);
       assert.equal(existsSync(join(cwd, "sample.txt")), false);
       return;
     }
@@ -166,6 +167,7 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
       assert.equal(result.details.totals.planner.calls, 1);
       assert.equal(result.details.totals.executor.calls, 0);
       assert.match(publicText, /fixture-e\/e.*32000/);
+      assert.match(publicText, /输入上限.*预留.*\/orchestrator/);
       assert.equal(existsSync(join(cwd, "sample.txt")), false);
       return;
     }
@@ -190,9 +192,23 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
     if (scenario === "many-evidence-review") {
       assert.equal(result.details.status, "accepted", publicText);
       assert.equal(result.details.operations.filter(op => op.target === "checklist.txt" && !op.error).length, 35);
+      assert.ok(updates.some(u => u.operationOffset > 0));
+      for (const u of updates) {
+        const offset = u.operationOffset ?? 0;
+        assert.ok(u.operations.length <= 32);
+        assert.equal(offset + u.operations.length, u.nodeOperationCounts.reduce((n, x) => n + x, 0));
+        assert.deepEqual(u.operations, result.details.operations.slice(offset, offset + u.operations.length));
+      }
+      assert.equal(result.details.operationOffset, undefined);
+      assert.equal(result.details.operations[0].id, "E1");
     }
     if (scenario === "mixed") assert.equal(result.details.operations[0].tool, "write");
     if (scenario === "inspected") assert.equal(result.details.operations[0].tool, "read");
+    if (scenario === "windows" || scenario === "historical-image") {
+      assert.ok(updates.some(u => u.stage === "execute" && u.currentBudget?.contextReduced));
+      assert.ok(updates.filter(u => u.stage !== "execute").every(u => !u.currentBudget?.contextReduced));
+      assert.equal(result.details.contextReduced, true);
+    }
     if (scenario === "denied" || scenario === "en-denied") {
       assert.equal(existsSync(join(cwd, "sample.txt")), false);
       assert.match(publicText, scenario === "en-denied" ? /Not accepted\..*denied/ : /未通过验收.*denied/);
@@ -200,6 +216,20 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
     } else if (scenario === "long-review") {
       assert.ok(publicText.length > 10000);
       assert.match(publicText, /^Reviewed fixture\./);
+      const [transition, ...progress] = updates.filter(u => u.stage === "review");
+      assert.deepEqual(transition.timeline, result.details.timeline);
+      assert.equal(transition.handoffReduced, undefined);
+      assert.equal(result.details.handoffReduced, undefined);
+      assert.equal(result.details.contextReduced, undefined);
+      assert.ok(result.details.timeline.at(-1).messages[0].length > 7000);
+      assert.ok(progress.length > 1);
+      for (const u of progress) {
+        assert.equal(u.handoffReduced, true);
+        assert.deepEqual(u.criteria, result.details.criteria);
+        const report = u.timeline.at(-1).messages[0];
+        assert.match(report, /^Updated\. .*….* Report end\.$/);
+        assert.ok(report.isWellFormed() && report.length < 4096);
+      }
       assert.equal(readFileSync(join(cwd, "sample.txt"), "utf8"), "OK");
       assert.equal(result.details.status, "accepted");
     } else {
@@ -230,6 +260,19 @@ test("Pi terminal: select two roles, cancel edits and watch the workflow", t => 
   const roles = JSON.parse(readFileSync(join(config, "orchestrator.json"), "utf8"));
   assert.deepEqual(roles.planner, {provider: "fixture-p", id: "p", thinkingLevel: "minimal"});
   assert.deepEqual(roles.executor, {provider: "fixture-e", id: "e", thinkingLevel: "off"});
+  assert.equal(readFileSync(join(cwd, "sample.txt"), "utf8"), "OK");
+});
+
+test("Pi terminal restores historical models and usage after switching the active pairing", t => {
+  if (spawnSync("expect", ["-v"]).error?.code === "ENOENT") return t.skip("requires Expect for a pseudo-terminal");
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-history-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const run = spawnSync("expect", [join(root, "test/interactive-history.exp"), root], {
+    cwd, encoding: "utf8", timeout: 30000,
+    env: { ...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"), PI_OFFLINE: "1", PI_TELEMETRY: "0",
+      PI_ORCHESTRATOR_LANG: "en", TERM: "xterm-256color", ORCHESTRATOR_TEST: "success" },
+  });
+  assert.equal(run.status, 0, run.stderr || run.error?.message);
   assert.equal(readFileSync(join(cwd, "sample.txt"), "utf8"), "OK");
 });
 
@@ -357,7 +400,13 @@ test("Pi model picker selects and persists both roles; switch back to a normal m
   const env = {...process.env, PI_CODING_AGENT_DIR: configDir, PI_OFFLINE: "1", PI_TELEMETRY: "0"};
   const args = ["-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session",
     "-e", root, "-e", join(root, "test/models.ts")];
-  const {command, picks} = startRpc(t, cwd, env, [...args, "--model", "fixture-p/p"]);
+  const {command, picks, events} = startRpc(t, cwd, env, [...args, "--model", "fixture-p/p"]);
+  await command("prompt", {message: "/orchestrator status"});
+  const setup = events.findLast(e => e.type === "extension_ui_request" && e.method === "notify")?.message;
+  assert.match(setup, /2 models available|2 个可用模型/);
+  assert.match(setup, /\/orchestrator/);
+  assert.equal(picks.length, 0);
+  assert.equal(existsSync(join(configDir, "orchestrator.json")), false);
   const {models} = await command("get_available_models");
   assert.deepEqual(models.filter(m => m.provider === "orchestrator").map(m => m.id), ["orchestrator"]);
   await command("set_model", {provider:"orchestrator", modelId:"orchestrator"});
@@ -407,17 +456,21 @@ test("Pi model picker selects and persists both roles; switch back to a normal m
   await command("prompt", {message: "/orchestrator status"});
 });
 
-test("Pi terminal picker: fuzzy filter, Esc clears filter, Ctrl+X swaps roles", t => {
+for (const [script, description] of [
+  ["interactive-picker.exp", "fuzzy filter, Esc clears filter, Ctrl+X swaps roles"],
+  ["interactive-compact.exp", "compact role tabs, Shift+Tab and bracketed paste"],
+]) test("Pi terminal picker: " + description, t => {
   if (spawnSync("expect", ["-v"]).error?.code === "ENOENT") return t.skip("requires Expect for a pseudo-terminal");
   const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-picker-tui-"));
   t.after(() => rmSync(cwd, {recursive: true, force: true}));
   const config = join(cwd, "config");
-  const run = spawnSync("expect", [join(root, "test/interactive-picker.exp"), root], {cwd, encoding: "utf8", timeout: 30000,
+  const run = spawnSync("expect", [join(root, "test", script), root], {cwd, encoding: "utf8", timeout: 30000,
     env: {...process.env, PI_CODING_AGENT_DIR: config, PI_OFFLINE: "1", PI_TELEMETRY: "0", PI_ORCHESTRATOR_LANG: "zh", TERM: "xterm-256color", ORCHESTRATOR_TEST: "terminal"}});
   assert.equal(run.status, 0, run.stderr || run.error?.message);
   const roles = JSON.parse(readFileSync(join(config, "orchestrator.json"), "utf8"));
   assert.equal(roles.planner.provider + "/" + roles.planner.id, "fixture-p/p");
   assert.equal(roles.executor.provider + "/" + roles.executor.id, "fixture-e/e");
+  if (script === "interactive-compact.exp") assert.equal(roles.planner.thinkingLevel, "medium");
 });
 
 test("Pi terminal picker: zero-match filter blocks Enter save until cleared", t => {
@@ -941,12 +994,17 @@ test("RPC PlannerThread keeps prefix cache hit across turns and detects modified
   }));
   writeFileSync(join(cwd, "note.txt"), "v1");
 
-  const env = {...process.env, PI_CODING_AGENT_DIR: configDir, PI_OFFLINE: "1", PI_TELEMETRY: "0", ORCHESTRATOR_TEST: "planner-thread"};
-  const {promptAndSettle, events} = startRpc(t, cwd, env, [
+  const env = {...process.env, PI_CODING_AGENT_DIR: configDir, PI_OFFLINE: "1", PI_TELEMETRY: "0", PI_ORCHESTRATOR_LANG: "en", ORCHESTRATOR_TEST: "planner-thread"};
+  const {command, promptAndSettle, events} = startRpc(t, cwd, env, [
     "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session", "-e", root, "-e", join(root, "test/models.ts"),
     "--model", "orchestrator",
   ]);
 
+  const stats = async () => {
+    await command("prompt", {message: "/orchestrator stats"});
+    return events.findLast(e => e.type === "extension_ui_request" && e.method === "notify")?.message;
+  };
+  assert.match(await stats(), /No completed orchestration records/);
   const a1 = await promptAndSettle("Inspect note.txt");
   assert.equal(a1.at(-1).content[0].text, "note.txt says v1");
 
@@ -966,4 +1024,89 @@ test("RPC PlannerThread keeps prefix cache hit across turns and detects modified
   assert.equal(runResults[1].callMetrics[0].stage, "plan");
   assert.ok(runResults[1].callMetrics[0].cacheRead > 0, "Turn 2 plan#1 should hit prompt cache from Turn 1 prefix");
   assert.equal(runResults[2].operations.map(o => o.id).join(","), "E2");
+  const summary = await stats();
+  assert.match(summary, /Current branch · 3 tasks/);
+  assert.match(summary, /Direct replies 3 · Accepted 0/);
+  assert.match(summary, /2 tool calls · 0 repair rounds/);
+  assert.match(summary, /Executor · No calls/);
+  assert.match(summary, /Input cache hit rate/);
+  writeFileSync(join(configDir, "orchestrator.json"), JSON.stringify({ version: 999 }));
+  await command("prompt", {message: "/orchestrator status"});
+  const status = events.findLast(e => e.type === "extension_ui_request" && e.method === "notify")?.message;
+  assert.match(status, /Pairing unavailable/);
+  assert.match(status, /Unrecognized profile version/);
+  assert.match(status, /Last task: Answered/);
+  assert.match(await stats(), /Current branch · 3 tasks/);
+  assert.equal(events.filter(e => e.type === "agent_start").length, 3);
+});
+
+test("RPC swaps saved roles without persisting temporary overrides, and explains the effective language", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-overrides-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const dir = join(cwd, "config");
+  mkdirSync(dir);
+  const path = join(dir, "orchestrator.json");
+  const saved = {
+    version: 1, locale: "zh", maxRepairRounds: 2, deadlineSeconds: 12,
+    planner: { provider: "fixture-e", id: "e", thinkingLevel: "off" },
+    executor: { provider: "fixture-p", id: "p", thinkingLevel: "off" },
+  };
+  const original = JSON.stringify(saved);
+  writeFileSync(path, original);
+  const env = { ...process.env, PI_CODING_AGENT_DIR: dir, PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    PI_ORCHESTRATOR_LANG: "en", ORCHESTRATOR_TEST: "direct" };
+  const { command, events } = startRpc(t, cwd, env, [
+    "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session",
+    "-e", root, "-e", join(root, "test/models.ts"), "--model", "orchestrator",
+    "--orchestrator-planner", "fixture-p/p",
+  ]);
+  async function run(args) {
+    await command("prompt", { message: "/orchestrator " + args });
+    return events.findLast(e => e.type === "extension_ui_request" && e.method === "notify")?.message;
+  }
+  const swap = await run("swap");
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { ...saved, planner: saved.executor, executor: saved.planner });
+  assert.match(swap, /Effective pair · fixture-p\/p → fixture-e\/e/);
+  const unchanged = "\uFEFF" + original;
+  writeFileSync(path, unchanged);
+  const status = await run("status");
+  assert.match(status, /PI_ORCHESTRATOR_LANG=en/);
+  assert.match(status, /Shared window: 96K/);
+  assert.match(await run("swap extra"), /Usage/);
+  const help = await run("help");
+  for (const command of ["status", "stats", "config", "swap"]) assert.ok(help.includes("/orchestrator " + command));
+  assert.equal(readFileSync(path, "utf8"), unchanged);
+  assert.match(await run("config lang zh"), /PI_ORCHESTRATOR_LANG=en/);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), saved);
+  assert.equal(events.filter(e => e.type === "agent_start").length, 0);
+});
+
+test("RPC status shows ongoing work, then the completed stage timings without making another model call", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-status-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const env = { ...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"), PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    PI_ORCHESTRATOR_LANG: "en", ORCHESTRATOR_TEST: "deadline" };
+  const {command, notifications, events} = startRpc(t, cwd, env, [
+    "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session",
+    "-e", root, "-e", join(root, "test/models.ts"), "--model", "orchestrator",
+    "--orchestrator-planner", "fixture-p/p", "--orchestrator-executor", "fixture-e/e",
+  ]);
+  const active = waitForRpcEvent(notifications, e =>
+    e.type === "tool_execution_update" && e.partialResult?.details?.operation === "bash sleep 2");
+  const settled = once(notifications, "settled", {signal: AbortSignal.timeout(8000)});
+  const prompt = command("prompt", {message: "Run the check."});
+  await active;
+  const lastStatus = () => events.findLast(event => event.type === "extension_ui_request" && event.method === "notify")?.message;
+  await command("prompt", {message: "/orchestrator status"});
+  assert.match(lastStatus(), /Current task.*Executor is working.*bash sleep 2/);
+  assert.match(lastStatus(), /ctx [0-9.]+K?\/32K/);
+  assert.match(lastStatus(), /CLI flags override .*--orchestrator-planner --orchestrator-executor/);
+  await Promise.all([settled, prompt]);
+  await command("prompt", {message: "/orchestrator status"});
+  assert.match(lastStatus(), /Last task: Not accepted/);
+  assert.match(lastStatus(), /Plan .* · Execute .* · Review /);
+  await command("prompt", {message: "/orchestrator fixture-e/e fixture-p/p"});
+  assert.match(lastStatus(), /Saved pairing · fixture-e\/e → fixture-p\/p/);
+  assert.match(lastStatus(), /Effective pair · fixture-p\/p → fixture-e\/e/);
+  assert.equal(events.filter(e => e.type === "agent_start").length, 1);
 });

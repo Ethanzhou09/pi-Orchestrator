@@ -1,6 +1,6 @@
 import { createInitialSystemMessage, type Api, type Context, type Message, type Model, type Tool } from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
-import { clipOneLine } from "./format.ts";
+import { clipOneLine, sliceText } from "./format.ts";
 import { t } from "./i18n.ts";
 import { modelName } from "./profile.ts";
 
@@ -39,12 +39,40 @@ function outputEnvelope(message: Message): { evidenceId: string; output: string;
   } catch { /* Completion corrections are not evidence envelopes. */ }
 }
 
+function fitExcerpt<T extends Message>(raw: string, original: number, target: number, wrap: (excerpt: string) => T): T {
+  const shortened = (half: number) =>
+    wrap(sliceText(raw, 0, half) + "\n[… abbreviated to fit context …]\n" + sliceText(raw, raw.length - half));
+  // Measure the serialized envelope, including multibyte text and JSON escapes.
+  // Start with a proportional estimate, then refine for mixed-density output.
+  let low = 48;
+  let high = Math.floor(raw.length / 2);
+  let best = shortened(low);
+  const minimum = size(best);
+  if (target <= minimum) return best;
+  let half = low + Math.floor((high - low) * (target - minimum) / (original - minimum + 16));
+  while (high - low > 1) {
+    half = Math.max(low + 1, half);
+    const candidate = shortened(half);
+    const cost = size(candidate);
+    if (cost > target) high = half;
+    else {
+      best = candidate;
+      low = half;
+      if (target - cost <= 16) break;
+    }
+    half = Math.floor((low + high) / 2);
+  }
+  return best;
+}
+
 function shortenToolOutput(message: Message, excessTokens: number): Message {
   const record = outputEnvelope(message);
   if (!record || message.role !== "toolResult" || record.output.length <= 192) return message;
-  const half = Math.floor(Math.max(96, record.output.length - (excessTokens + 32) * 4) / 2);
-  const output = record.output.slice(0, half) + "\n[… abbreviated to fit context …]\n" + record.output.slice(-half);
-  return { ...message, content: [{ type: "text", text: JSON.stringify({ ...record, output, outputReduced: true }) }, ...message.content.slice(1)] };
+  const original = size(message);
+  return fitExcerpt<Message>(record.output, original, original - excessTokens, output => {
+    const text = JSON.stringify({ ...record, output, outputReduced: true });
+    return { ...message, content: [{ type: "text", text }, ...message.content.slice(1)] };
+  });
 }
 
 function omitToolImages(message: Message): Message {
@@ -56,16 +84,19 @@ function omitToolImages(message: Message): Message {
 }
 
 /** Only complete, successful outputs in the actual outgoing request can count as visible. */
-function exchangeEvidence(messages: readonly Message[]) {
+function exchangeEvidence(messages: readonly Message[], folded?: ReadonlyMap<string, string>) {
   const evidenceIds = new Set<string>();
   const intactEvidenceIds = new Set<string>();
+  let shortened = false;
   for (const msg of messages) {
     const record = outputEnvelope(msg);
     if (!record) continue;
     evidenceIds.add(record.evidenceId);
+    // A duplicate still has an intact source. Only actual omissions warrant a notice.
+    if (record.outputReduced && !folded?.has(record.evidenceId)) shortened = true;
     if (!record.isError && !record.outputReduced) intactEvidenceIds.add(record.evidenceId);
   }
-  return { evidenceIds, intactEvidenceIds };
+  return { evidenceIds, intactEvidenceIds, shortened };
 }
 
 export function collectIntactEvidenceIds(messages: readonly Message[]): Set<string> {
@@ -91,11 +122,14 @@ export function collectStateEvidenceIds(state: StageContextState): Set<string> {
 type Exchange = {
   messages: Message[];
   cost: number;
+  shortened: boolean;
   evidenceIds: Set<string>;
   intactEvidenceIds: Set<string>;
   recheck: string[];
+  /** New evidence ID → original intact read. Never keep a second copy of the output. */
+  folded?: ReadonlyMap<string, string>;
 };
-type PinnedPrefix = { key: string; older: Message[]; anchor: Message; packet: Message; used: number; minimumUsed: number };
+type PinnedPrefix = { key: string; older: Message[]; anchor: Message; packet: Message; used: number; minimumUsed: number; shortened: boolean };
 
 export type StageContextState = {
   /** Only retained messages, never a parallel copy of the original transcript. */
@@ -113,12 +147,15 @@ export function createStageContextState(): StageContextState {
 }
 
 /** Append one assistant response together with its tool results and any correction. */
-export function appendStageExchange(state: StageContextState, messages: Message[], evidence: string[] = []): void {
+export function appendStageExchange(
+  state: StageContextState, messages: Message[], evidence: string[] = [], folded?: ReadonlyMap<string, string>,
+): void {
   state.groups.push({
     messages,
     cost: messages.reduce((n, m) => n + size(m), 0),
-    ...exchangeEvidence(messages),
+    ...exchangeEvidence(messages, folded),
     recheck: evidence.slice(-8).map(line => clipOneLine(line, 120)),
+    ...(folded?.size ? { folded } : {}),
   });
 }
 
@@ -140,12 +177,12 @@ function discardEarlier(state: StageContextState, count: number): void {
 
 function fitExchange(group: Exchange, budget: number): Exchange {
   if (group.cost <= budget) return group;
-  const messages = [...group.messages];
+  let messages = [...group.messages];
   let cost = group.cost;
-  for (const reduce of [shortenToolOutput, omitToolImages]) {
+  function shortenText() {
     for (let i = 0; i < messages.length && cost > budget; i++) {
       const prior = messages[i];
-      const small = reduce(prior, cost - budget);
+      const small = shortenToolOutput(prior, cost - budget);
       if (small !== prior) {
         const savings = size(prior) - size(small);
         if (savings > 0) {
@@ -155,7 +192,26 @@ function fitExchange(group: Exchange, budget: number): Exchange {
       }
     }
   }
-  return cost < group.cost ? { ...group, messages, cost, intactEvidenceIds: collectIntactEvidenceIds(messages) } : group;
+  shortenText();
+  if (cost > budget) {
+    // If even the shortest captions cannot fit alongside the images, drop just
+    // enough images, then refit the original text with the recovered space.
+    const omitted = new Set<number>();
+    for (let i = 0; i < messages.length && cost > budget; i++) {
+      const small = omitToolImages(messages[i]);
+      if (small === messages[i]) continue;
+      const savings = size(messages[i]) - size(small);
+      if (savings <= 0) continue;
+      cost -= savings;
+      omitted.add(i);
+    }
+    if (omitted.size) {
+      messages = group.messages.map((message, i) => omitted.has(i) ? omitToolImages(message) : message);
+      cost = messages.reduce((sum, m) => sum + size(m), 0);
+      shortenText();
+    }
+  }
+  return cost < group.cost ? { ...group, messages, cost, shortened: true, intactEvidenceIds: collectIntactEvidenceIds(messages) } : group;
 }
 
 function packValidEvidenceIndex(evidenceIndex: string[], used: number, reserve: number, usable: number) {
@@ -175,13 +231,31 @@ function packValidEvidenceIndex(evidenceIndex: string[], used: number, reserve: 
   return { validIndexLine, droppedIndex, used: used + size({ role: "user", content: validIndexLine, timestamp: 0 }) };
 }
 
+/** Keep the ID, revision and outcome (or the worker-report label) outside the excerpt. */
+function fitObservation(text: string, available: number) {
+  const original = size({ role: "user", content: text, timestamp: 0 });
+  if (original <= available) return { content: text, cost: original, shortened: false };
+  const headerEnd = text.indexOf("\n") + 1;
+  if (!headerEnd || text.length - headerEnd <= 192 || available < 64) return;
+  const header = text.slice(0, headerEnd);
+  const excerpt = fitExcerpt(text.slice(headerEnd), original, available, body =>
+    ({ role: "user", content: header + body, timestamp: 0 } as const));
+  const cost = size(excerpt);
+  if (cost <= available) return { content: excerpt.content, cost, shortened: true };
+}
+
 function packObservations(observations: string[], used: number, reserve: number, usable: number) {
   const evidence: string[] = [];
+  let abbreviated = false;
   for (let i = observations.length - 1; i >= 0; i--) {
-    const cost = size({ role: "user", content: observations[i], timestamp: 0 });
-    if (used + cost + reserve > usable) break;
-    evidence.push(observations[i]);
-    used += cost;
+    const entry = fitObservation(observations[i], usable - used - reserve);
+    if (!entry) break;
+    evidence.push(entry.content);
+    used += entry.cost;
+    if (entry.shortened) {
+      abbreviated = true;
+      break;
+    }
   }
   const dropped = observations.length - evidence.length;
   if (dropped) {
@@ -193,25 +267,27 @@ function packObservations(observations: string[], used: number, reserve: number,
       used += cost;
     }
   }
-  return { evidence: evidence.reverse(), dropped, used };
+  return { evidence: evidence.reverse(), shortened: dropped > 0 || abbreviated, used };
 }
 
 function packOlderHistory(history: Message[], supportsImages: boolean, used: number, reserve: number, usable: number) {
   const older: Message[] = [];
+  let omittedImages = false;
   for (let i = history.length - 2; i >= 0; i--) {
     const sanitized = sanitizeImagesForModel(history[i], supportsImages);
     const cost = size(sanitized);
     if (used + cost + reserve > usable) break;
     older.push(sanitized);
+    if (sanitized !== history[i]) omittedImages = true;
     used += cost;
   }
-  return { older: older.reverse(), used };
+  return { older: older.reverse(), used, omittedImages };
 }
 
 function packFreshPrefix(params: {
   model: Model<Api>; system: Message; history: Message[]; current: Message; handoff: string;
-  observations: string[]; evidenceIndex: string[]; usable: number; reserve: number; key: string;
-  state: StageContextState;
+  observations: string[]; evidenceIndex: string[]; window: number; usable: number; reserve: number; key: string;
+  state: StageContextState; workerReport?: string;
 }): PinnedPrefix {
   const { model, system, history, current, handoff, observations, evidenceIndex, usable, reserve, key, state } = params;
   const { groups } = state;
@@ -224,15 +300,32 @@ function packFreshPrefix(params: {
   }
   const packet: Message = { role: "user", content: state.turnNotice ? handoff + "\n" + state.turnNotice : handoff, timestamp: current.timestamp };
   const notice = "\n[Earlier context was shortened for this model. Re-check any missing evidence.]";
-  const noticeTokens = Math.ceil(notice.length / 4);
+  const hasOptionalContent = history.length > 1 || groups.length > 1 || state.droppedGroups ||
+    observations.length || evidenceIndex.length || params.workerReport;
+  const noticeTokens = hasOptionalContent ? Math.ceil(notice.length / 4) : 0;
   const base = noticeTokens + size(system) + size(current) + size(packet);
   const latestIndex = groups.length - 1;
   const latest = latestIndex >= 0 ? fitExchange(groups[latestIndex], usable - reserve - base) : undefined;
   let trailUsed = latest?.cost ?? 0;
   let used = base + trailUsed;
-  if (used + reserve > usable) throw new Error(t().context.windowTooSmall(modelName(model), model.contextWindow, used));
+  if (used + reserve > usable) throw new Error(t().context.windowTooSmall({
+    model: modelName(model), window: params.window, modelWindow: model.contextWindow, used, inputLimit: usable - reserve, reserve,
+  }));
   if (latest) groups[latestIndex] = latest;
 
+  // A prior worker report is a claim. Preserve the request, instructions and
+  // exact repair requirements first, then leave room for observed tool data.
+  let reportShortened = false;
+  if (params.workerReport) {
+    const free = usable - used - reserve;
+    const allowance = observations.length ? Math.floor(free / 3) : free;
+    const report = fitObservation("Worker report (unverified):\n" + params.workerReport, allowance);
+    if (report) {
+      packet.content += "\n" + report.content;
+      used += report.cost;
+    }
+    reportShortened = !report || report.shortened;
+  }
   const index = packValidEvidenceIndex(evidenceIndex, used, reserve, usable);
   const obs = packObservations(observations, index.used, reserve, usable);
   used = obs.used;
@@ -248,11 +341,13 @@ function packFreshPrefix(params: {
   discardEarlier(state, first);
   const older = packOlderHistory(history, model.input.includes("image"), used, reserve, usable);
   used = older.used;
-  if (older.older.length < history.length - 1 || state.droppedGroups || obs.dropped || index.droppedIndex) packet.content += notice;
+  const shortened = older.older.length < history.length - 1 || state.droppedGroups > 0 || obs.shortened || index.droppedIndex > 0 || reportShortened;
+  if (shortened) packet.content += notice;
   else used -= noticeTokens;
   if (index.validIndexLine) packet.content += "\n" + index.validIndexLine;
   if (obs.evidence.length) packet.content += "\n" + obs.evidence.join("\n");
-  return { key, older: older.older, anchor: current, packet, used: used - trailUsed, minimumUsed: base };
+  return { key, older: older.older, anchor: current, packet, used: used - trailUsed, minimumUsed: base,
+    shortened: shortened || older.omittedImages };
 }
 
 function reusePrefix(state: StageContextState, prefix: PinnedPrefix, usable: number, reserve: number): boolean {
@@ -262,7 +357,7 @@ function reusePrefix(state: StageContextState, prefix: PinnedPrefix, usable: num
   const available = usable - reserve - prefix.used;
   const newest = groups[last];
   // Don't abbreviate a fresh result just to retain optional public history or observations.
-  if (newest.cost > available && newest.cost + prefix.minimumUsed + reserve <= usable) return false;
+  if (newest.cost > available && prefix.used > prefix.minimumUsed) return false;
   const latest = fitExchange(newest, available);
   const minimum = prefix.used + latest.cost;
   if (minimum + reserve > usable) return false; // Repack the prefix rather than dropping the latest exchange.
@@ -284,6 +379,37 @@ function reusePrefix(state: StageContextState, prefix: PinnedPrefix, usable: num
   return true;
 }
 
+/** When a fresh reference loses its source during packing, restore the batch
+ * together so restoring one result cannot silently evict another one's source. */
+function restoreFoldedReads(state: StageContextState, before: Exchange[], visible: ReadonlySet<string>) {
+  const latest = state.groups.at(-1);
+  const folded = latest?.folded;
+  if (!latest || !folded) return false;
+  const sources = new Set(folded.values());
+  if ([...sources].every(id => visible.has(id))) return false;
+  const originals = new Map<string, string>();
+  for (const group of before) {
+    if (![...group.intactEvidenceIds].some(id => sources.has(id))) continue;
+    for (const message of group.messages) {
+      const record = outputEnvelope(message);
+      if (record && sources.has(record.evidenceId)) originals.set(record.evidenceId, record.output);
+    }
+  }
+  const messages = latest.messages.map(message => {
+    if (message.role !== "toolResult") return message;
+    const record = outputEnvelope(message);
+    const source = record && folded.get(record.evidenceId);
+    if (!record || !source) return message;
+    const output = originals.get(source);
+    if (output === undefined) return message;
+    const text = JSON.stringify({ evidenceId: record.evidenceId, isError: false, output });
+    return { ...message, content: [{ type: "text" as const, text }] };
+  });
+  state.groups.pop();
+  appendStageExchange(state, messages, latest.recheck);
+  return true;
+}
+
 export function prepareRoleRequest(
   model: Model<Api>,
   systemPrompt: string,
@@ -294,16 +420,19 @@ export function prepareRoleRequest(
   state: StageContextState,
   window = model.contextWindow,
   evidenceIndex: string[] = [],
+  workerReport?: string,
 ) {
   const usable = window - Math.max(32, Math.ceil(window * 0.05));
   const reserve = Math.min(model.maxTokens, Math.max(1, Math.floor(usable / 8)));
   const current = history.at(-1);
   if (current?.role !== "user") throw new Error(t().context.missingRequest);
-  const key = `${window}\0${tools.map(tool => tool.name).join(",")}\0${handoff}`;
+  // Compaction replaces whole exchanges. Hold references only during this pack.
+  const before = state.groups.at(-1)?.folded ? state.groups.slice(0, -1) : undefined;
+  const key = `${window}\0${tools.map(tool => tool.name).join(",")}\0${handoff}\0${workerReport ?? ""}`;
   let prefix = state.pinned;
   if (!prefix || prefix.key !== key || !reusePrefix(state, prefix, usable, reserve)) {
     const system = createInitialSystemMessage(systemPrompt, tools)!;
-    prefix = state.pinned = packFreshPrefix({ model, system, history, current, handoff, observations, evidenceIndex, usable, reserve, key, state });
+    prefix = state.pinned = packFreshPrefix({ model, system, history, current, handoff, observations, evidenceIndex, window, usable, reserve, key, state, workerReport });
   }
 
   let used = prefix.used + state.groups.reduce((n, group) => n + group.cost, 0);
@@ -321,14 +450,21 @@ export function prepareRoleRequest(
     }
   }
   const intactEvidenceIds = new Set<string>();
+  let contextReduced = prefix.shortened || state.droppedGroups > 0;
   for (const group of state.groups) {
+    if (group.shortened) contextReduced = true;
     for (const message of group.messages) messages.push(message);
     for (const id of group.intactEvidenceIds) intactEvidenceIds.add(id);
+  }
+  if (before && restoreFoldedReads(state, before, intactEvidenceIds)) {
+    // The replacement has no folded references, so this repacks at most once.
+    return prepareRoleRequest(model, systemPrompt, tools, history, handoff, observations, state, window, evidenceIndex, workerReport);
   }
   return {
     context: { systemPrompt, tools, messages } as Context,
     maxTokens: Math.min(model.maxTokens, usable - used),
     estimatedInput: used,
+    contextReduced,
     intactEvidenceIds,
   };
 }

@@ -1,5 +1,6 @@
 export type LocaleSetting = "auto" | "zh" | "en";
 export type Language = "zh" | "en";
+type ContextLimit = { model: string; window: number; modelWindow: number; used: number; inputLimit: number; reserve: number };
 
 let configuredLocale: LocaleSetting = "en";
 
@@ -80,6 +81,7 @@ const zh = {
   },
   workflow: {
     aborted: "× 编排已中止",
+    invalidReceipt: "编排记录不完整，已跳过详情。",
     waiting: "等待编排启动…",
     working: { plan: "正在规划", execute: "执行者正在工作", review: "正在验收" },
     earlierStages: (n: number) => `… 已折叠前 ${n} 个阶段`,
@@ -90,7 +92,21 @@ const zh = {
     repairBadge: (n: number) => `返工×${n}`,
     callsCount: (n: number) => `${n} 次调用`,
     contextBudget: (used: string, total: string) => `上下文 ${used}/${total}`,
+    contextReduced: "已裁剪上下文",
+    costSoFar: (cost: string) => `累计 ${cost}`,
     toolCallsCount: (n: number) => `${n} 次工具调用`,
+    exitCode: (code: number) => `退出码 ${code}`,
+    unknownOutcome: "结果未知",
+    batchCount: (done: number, total: number) => `已完成 ${done}/${total}`,
+    criteriaPassed: (n: number) => `${n}/${n} 项通过`,
+    failures: (n: number) => `${n} 次工具失败`,
+    retries: (n: number) => `${n} 次模型重试`,
+    firstEvent: (time: string) => `最慢首包 ${time}`,
+    blocked: "! 验收受阻",
+    repairsExhausted: "! 返工次数已用完",
+    currentTask: "当前任务",
+    unused: "未调用",
+    earlierOperations: (n: number) => `… 另有 ${n} 条工具记录，任务结束后可查看`,
     omittedItems: (n: number) => `… 另 ${n} 项`,
     retrying: (attempt: number, max: number, reason: string) =>
       `临时错误，正在第 ${attempt}/${max} 次重试 (${reason})`,
@@ -133,9 +149,17 @@ const zh = {
     actionFailed: "（失败）",
     actionDone: "（已执行）",
     actionInterrupted: "（已中断，结果未知）",
+    actionSeparator: "、",
+    checkLogin: "请检查供应商密钥，或用 /login 重新登录。",
+    checkAccess: "请确认账号有权使用该模型，或用 /orchestrator 切换模型。",
+    checkQuota: "请检查供应商账户的可用额度，或用 /orchestrator 切换模型。",
+    rateLimited: "供应商限制了请求频率。请稍后重试，或用 /orchestrator 切换模型。",
+    checkNetwork: "请检查网络连接和供应商服务状态。",
+    outputCutShort: "模型达到输出上限，回复不完整。请缩小本次任务范围，或选择输出上限更高的模型。",
+    contextFull: "压缩后仍然超过上下文上限。请缩短输入，或用 /orchestrator 选择上下文窗口更大的模型。",
     verifyInterrupted: "中断的操作可能已经产生副作用。请先核对目标和工作区，再决定是否重试。",
     repeatedFailure: (target: string, reason: string) => `${target} 在没有观察到进展时反复失败：${reason}`,
-    commandPageRepeat: "该命令片段已完整保存在当前上下文中。请换一个偏移量继续，或先核对已恢复的目标；不要重复读取同一片段。",
+    commandPageRepeat: "当前上下文已包含这次中断操作的完整片段。请换一个偏移量继续，或先核对已恢复的目标。",
     notAcceptedPrefix: "未通过验收。",
     recentActionsLabel: "最近的工具记录：",
     steeredActionsLabel: "中断前已记录的操作：",
@@ -152,9 +176,9 @@ const zh = {
     timedOut: "任务超时。",
   },
   ext: {
-    commandDescription: "选择并启用规划与执行模型；status 查看用量；swap 互换角色；config 调整语言/返工/超时",
+    commandDescription: "选择双模型组合 · status 任务状态 · stats 分支统计 · swap 互换角色 · config 配置",
     noAvailableModels: "没有可用的实体对话模型。请检查 /login 和 /scoped-models。",
-    usageError: "用法：/orchestrator [规划供应商/模型 执行供应商/模型 | status | swap | config]",
+    usageError: "用法：/orchestrator [规划供应商/模型 执行供应商/模型 | status | stats | swap | config | help]",
     rolePlanner: "规划与验收",
     roleExecutor: "执行",
     selectModelTitle: (label: string) => `选择${label}模型`,
@@ -183,6 +207,12 @@ const zh = {
     timeoutLabel: (n: number) => n === 0 ? "超时=不限时" : `超时=${n}s`,
     langLabel: (l: string) => `语言=${l}`,
     statusActive: "已启用",
+    statusNeedsSetup: "模型组合尚未就绪",
+    statusAvailable: (n: number) => `当前范围内有 ${n} 个可用模型。`,
+    savedPair: (planner: string, executor: string) => `已保存组合 · ${planner} → ${executor}`,
+    roleOverrides: (flags: string) => `本次启动参数优先于已保存的角色配置 · ${flags}`,
+    languageOverride: (lang: Language) => `当前进程使用 PI_ORCHESTRATOR_LANG=${lang}。移除该环境变量后，保存的语言设置才会生效。`,
+    effectivePair: (planner: string, executor: string) => `实际使用 · ${planner} → ${executor}`,
     statusInactive: "未启用（请用 /model orchestrator 切换）",
     statusHeader: (state: string) => `状态：${state}`,
     statusPlanner: (info: string) => `规划与验收：${info}`,
@@ -191,6 +221,13 @@ const zh = {
       `共享窗口：${win} tokens · 返工上限 ${repairs} 次 · 超时 ${timeout === 0 ? "不限时" : timeout + "s"} · 语言 ${locale} (${lang})`,
     statusLastTask: (statusText: string, dur: string) => `最近任务：${statusText}${dur}`,
     statusUnknownCost: "费用未知",
+    knownCost: (amount: string) => `已知费用 ${amount}（部分缺失）`,
+    emptyStats: "当前分支还没有可统计的编排记录。",
+    statsTotal: "合计",
+    statsHeader: (n: number, duration: string) => `当前分支 · ${n} 次任务 · 累计 ${duration}`,
+    statsOutcomes: (answers: number, accepted: number, partial: number, steered: number) =>
+      `直接回复 ${answers} · 已验收 ${accepted} · 未通过 ${partial} · 中途转向 ${steered}`,
+    statsRepairs: (n: number) => `返工 ${n} 轮`,
     statusRoleRow: (label: string, model: string, calls: number, total: number, inp: number, out: number, cache: number, cost: string) =>
       `  ${label} ${model} · ${calls} 次 · ${total} tokens (in ${inp}/out ${out}${cache ? `/cache ${cache}` : ""}) · ${cost}`,
     statusNames: {
@@ -202,8 +239,10 @@ const zh = {
     statusRolePlanner: "规划",
     statusRoleExecutor: "执行",
     autocomplete: {
-      status: "查看当前模型组合、窗口容量与最近任务用量",
-      swap: "互换规划与执行模型角色",
+      help: "查看命令和参数说明",
+      status: "查看模型组合和当前或最近任务的用量",
+      stats: "汇总当前分支的任务结果、返工、耗时和用量",
+      swap: "互换已保存的规划与执行模型",
       config: "调整语言 (lang)、返工次数 (repair) 与超时 (timeout)",
       repair: "最大验收返工次数",
       timeout: "单次任务超时秒数（0 表示不限时）",
@@ -228,8 +267,10 @@ const zh = {
   },
   context: {
     missingRequest: "缺少本轮用户请求。",
-    windowTooSmall: (modelId: string, win: number, used: number) =>
-      `${modelId} 的上下文窗口为 ${win} tokens，本轮请求、指令、交接内容及最近工具结果预计需要 ${used} tokens，无法为回复留出空间。`,
+    windowTooSmall: ({ model, window, modelWindow, used, inputLimit, reserve }: ContextLimit) =>
+      `${model} 预计输入约 ${used} token，超过本次输入上限 ${inputLimit}。` +
+      (window < modelWindow ? `溢出重试时，窗口从 ${modelWindow} 缩小到 ${window} token。` : `窗口为 ${window} token。`) +
+      `已为回复预留 ${reserve} token。请缩短请求、减少附件，或用 /orchestrator 选择窗口更大的模型。`,
   },
   provider: {
     missingResult: "找不到当前任务对应的工具结果。",
@@ -267,6 +308,7 @@ const en: typeof zh = {
   },
   workflow: {
     aborted: "× Orchestration aborted",
+    invalidReceipt: "Incomplete orchestration record. Details unavailable.",
     waiting: "Waiting for orchestrator…",
     working: { plan: "Orchestrator is planning", execute: "Executor is working", review: "Orchestrator is reviewing" },
     earlierStages: (n: number) => `… ${n} earlier stages`,
@@ -275,9 +317,23 @@ const en: typeof zh = {
     stageExecute: "Execute",
     stageReview: "Review",
     repairBadge: (n: number) => `Repair×${n}`,
-    callsCount: (n: number) => `${n} calls`,
+    callsCount: (n: number) => `${n} call${n === 1 ? "" : "s"}`,
     contextBudget: (used: string, total: string) => `ctx ${used}/${total}`,
-    toolCallsCount: (n: number) => `${n} tool calls`,
+    contextReduced: "Context trimmed",
+    costSoFar: (cost: string) => `${cost} so far`,
+    toolCallsCount: (n: number) => `${n} tool call${n === 1 ? "" : "s"}`,
+    exitCode: (code: number) => `exit ${code}`,
+    unknownOutcome: "unknown",
+    batchCount: (done: number, total: number) => `${done}/${total} completed`,
+    criteriaPassed: (n: number) => `${n}/${n} passed`,
+    failures: (n: number) => `${n} failed tool call${n === 1 ? "" : "s"}`,
+    retries: (n: number) => `${n} model retr${n === 1 ? "y" : "ies"}`,
+    firstEvent: (time: string) => `Slowest first event ${time}`,
+    blocked: "! Review blocked",
+    repairsExhausted: "! Repair limit reached",
+    currentTask: "Current task",
+    unused: "No calls",
+    earlierOperations: (n: number) => `… ${n} earlier tool records available after completion`,
     omittedItems: (n: number) => `… +${n} more`,
     retrying: (attempt: number, max: number, reason: string) =>
       `Transient error, retry ${attempt}/${max} (${reason})`,
@@ -288,7 +344,7 @@ const en: typeof zh = {
     criteriaHeader: "Acceptance Criteria",
     usageHeader: "Role Usage",
     usageRow: (label: string, model: string, calls: number, inp: string, out: string, cache: string, cost: string) =>
-      `${label}  ${model} · ${calls} calls · ${inp}/${out} tok${cache ? ` · cache ${cache}` : ""}${cost ? ` · ${cost}` : ""}`,
+      `${label}  ${model} · ${calls} call${calls === 1 ? "" : "s"} · ${inp}/${out} tok${cache ? ` · cache ${cache}` : ""}${cost ? ` · ${cost}` : ""}`,
     cacheHitRate: (percent: number, hit: string, total: string) =>
       `Input cache hit rate ${percent}% (${hit} / ${total} tok)`,
     transportDiagnostics: (count: number, fallbacks: number, fallbackTransport?: string, firstEvent?: string, reason?: string) => {
@@ -320,9 +376,17 @@ const en: typeof zh = {
     actionFailed: " (failed)",
     actionDone: " (done)",
     actionInterrupted: " (interrupted; outcome unknown)",
+    actionSeparator: ", ",
+    checkLogin: "Check the provider key or sign in again with /login.",
+    checkAccess: "Check your access to this model or switch models with /orchestrator.",
+    checkQuota: "Check the provider account quota or switch models with /orchestrator.",
+    rateLimited: "The provider is rate limiting requests. Try again later or switch models with /orchestrator.",
+    checkNetwork: "Check your network connection and the provider's service status.",
+    outputCutShort: "The reply hit the output limit. Narrow the task or choose a model with a higher output limit.",
+    contextFull: "The request still exceeds the context window after compression. Shorten the input or choose a larger window with /orchestrator.",
     verifyInterrupted: "Interrupted operations may have taken effect. Check their targets and the workspace before retrying.",
     repeatedFailure: (target: string, reason: string) => `${target} failed repeatedly without observed progress: ${reason}`,
-    commandPageRepeat: "That interrupted-command slice is already fully present in this context. Read a different offset, or check the recovered target; do not fetch the same slice again.",
+    commandPageRepeat: "That slice of the interrupted operation is already present in this context. Read a different offset or check the recovered target.",
     notAcceptedPrefix: "Not accepted. ",
     recentActionsLabel: "Recent tool records: ",
     steeredActionsLabel: "Operations recorded before interruption: ",
@@ -339,9 +403,9 @@ const en: typeof zh = {
     timedOut: "Task timed out.",
   },
   ext: {
-    commandDescription: "Configure planner & executor models; status; swap roles; config lang/repair/timeout",
+    commandDescription: "Choose models · status · stats for this branch · swap roles · config",
     noAvailableModels: "No usable chat models available. Check /login and /scoped-models.",
-    usageError: "Usage: /orchestrator [planner/model executor/model | status | swap | config]",
+    usageError: "Usage: /orchestrator [planner/model executor/model | status | stats | swap | config | help]",
     rolePlanner: "Planner & Reviewer",
     roleExecutor: "Executor",
     selectModelTitle: (label: string) => `Select ${label} model`,
@@ -370,6 +434,12 @@ const en: typeof zh = {
     timeoutLabel: (n: number) => n === 0 ? "timeout=unlimited" : `timeout=${n}s`,
     langLabel: (l: string) => `lang=${l}`,
     statusActive: "Active",
+    statusNeedsSetup: "Pairing unavailable",
+    statusAvailable: (n: number) => `${n} model${n === 1 ? "" : "s"} available in the current scope.`,
+    savedPair: (planner: string, executor: string) => `Saved pairing · ${planner} → ${executor}`,
+    roleOverrides: (flags: string) => `CLI flags override the saved pairing for this process · ${flags}`,
+    languageOverride: (lang: Language) => `PI_ORCHESTRATOR_LANG=${lang} overrides the saved language for this process. Unset it to use the saved setting.`,
+    effectivePair: (planner: string, executor: string) => `Effective pair · ${planner} → ${executor}`,
     statusInactive: "Inactive (switch via /model orchestrator)",
     statusHeader: (state: string) => `Status: ${state}`,
     statusPlanner: (info: string) => `Planner & Reviewer: ${info}`,
@@ -378,8 +448,15 @@ const en: typeof zh = {
       `Shared window: ${win} tokens · maxRepairRounds ${repairs} · timeout ${timeout === 0 ? "unlimited" : timeout + "s"} · lang ${locale} (${lang})`,
     statusLastTask: (statusText: string, dur: string) => `Last task: ${statusText}${dur}`,
     statusUnknownCost: "cost unknown",
+    knownCost: (amount: string) => `${amount} known (some costs missing)`,
+    emptyStats: "No completed orchestration records on this branch yet.",
+    statsTotal: "Total",
+    statsHeader: (n: number, duration: string) => `Current branch · ${n} task${n === 1 ? "" : "s"} · ${duration} total`,
+    statsOutcomes: (answers: number, accepted: number, partial: number, steered: number) =>
+      `Direct replies ${answers} · Accepted ${accepted} · Not accepted ${partial} · Steered ${steered}`,
+    statsRepairs: (n: number) => `${n} repair round${n === 1 ? "" : "s"}`,
     statusRoleRow: (label: string, model: string, calls: number, total: number, inp: number, out: number, cache: number, cost: string) =>
-      `  ${label} ${model} · ${calls} calls · ${total} tokens (in ${inp}/out ${out}${cache ? `/cache ${cache}` : ""}) · ${cost}`,
+      `  ${label} ${model} · ${calls} call${calls === 1 ? "" : "s"} · ${total} tokens (in ${inp}/out ${out}${cache ? `/cache ${cache}` : ""}) · ${cost}`,
     statusNames: {
       answered: "Answered by planner",
       accepted: "Accepted",
@@ -389,8 +466,10 @@ const en: typeof zh = {
     statusRolePlanner: "Planner ",
     statusRoleExecutor: "Executor",
     autocomplete: {
-      status: "Show active pairing, context windows, and last task usage",
-      swap: "Swap Planner and Executor models",
+      help: "Show commands and available settings",
+      status: "Show active pairing and current or last task usage",
+      stats: "Summarize outcomes, repairs, time and usage on this branch",
+      swap: "Swap the saved Planner and Executor models",
       config: "Configure UI language (lang), repair rounds (repair), and timeout",
       repair: "Max repair rounds",
       timeout: "Task timeout in seconds (0 disables)",
@@ -415,8 +494,10 @@ const en: typeof zh = {
   },
   context: {
     missingRequest: "Missing current user request.",
-    windowTooSmall: (modelId: string, win: number, used: number) =>
-      `${modelId} has a context window of ${win} tokens, and this request, instructions, handoff, and latest tool output require ~${used} tokens with no room left for a reply.`,
+    windowTooSmall: ({ model, window, modelWindow, used, inputLimit, reserve }: ContextLimit) =>
+      `${model} needs about ${used} input tokens, above the current input limit of ${inputLimit}. ` +
+      (window < modelWindow ? `The overflow retry reduced the window from ${modelWindow} to ${window} tokens. ` : `The window is ${window} tokens. `) +
+      `${reserve} tokens are reserved for the reply. Shorten the request, remove attachments or use /orchestrator to choose a larger window.`,
   },
   provider: {
     missingResult: "Could not match the tool result to the active orchestration task.",

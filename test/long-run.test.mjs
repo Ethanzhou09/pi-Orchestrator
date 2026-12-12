@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,8 +8,12 @@ import { test } from "node:test";
 import { appendStageExchange, collectIntactEvidenceIds, createStageContextState, prepareRoleRequest } from "../src/context.ts";
 import { requiredCommandsForPlan } from "../src/criteria.ts";
 import { checkReview, DEDUP_READ_MIN_CHARS, EvidenceLedger, READ_TOOLS, ReadLoopTracker } from "../src/evidence.ts";
+import { t as messages } from "../src/i18n.ts";
 import { PlannerThread } from "../src/planner-thread.ts";
 import { runTask } from "../src/run.ts";
+import { buildStageConfig } from "../src/stage-config.ts";
+import { steeringHandoff } from "../src/steering.ts";
+import { captureTaskSnapshot } from "../src/task-input.ts";
 import { formatRoleSessionId, RoleSessionPool } from "../src/transport.ts";
 import { emptyUsage, SteerAbortError } from "../src/workflow-state.ts";
 
@@ -73,6 +79,18 @@ function visibleTools(request) {
   return request.tools.map(tool => tool.name);
 }
 
+test("malformed tool arguments report the actual failing tool without exposing credentials or dispatching", async t => {
+  const steps = Array.from({ length: 3 }, () => ({
+    ...call("bash", { command: "check" }),
+    argumentsError: "Invalid input --client-secret 'PRIVATE VALUE' --token=HIDDEN\nInternal trace",
+  }));
+  const { result, dispatched } = await drive(t, steps, () => assert.fail("invalid call was dispatched"));
+  assert.equal(result.details.status, "partial");
+  assert.deepEqual(dispatched, []);
+  assert.match(result.content[0].text, /bash.*Invalid input.*\[redacted\]/);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|HIDDEN|Internal trace|submit_work/);
+});
+
 for (const batch of [false, true]) {
   for (const thrown of [false, true]) {
     test(`C1: ${thrown ? "thrown" : "returned"} identical errors close a ${batch ? "read batch" : "single-tool"} loop`, async t => {
@@ -121,8 +139,8 @@ test("C1: successes and verified changes reset failure streaks without a global 
   assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /Change approach/);
 });
 
-/** Drive only the plan stage with an interrupted shell dispatch and scripted planner calls. */
-async function commandLookupRun(t, respond, command, window = 8000) {
+/** Drive the plan stage with an interrupted dispatch and scripted recovery calls. */
+async function recoveryRun(t, respond, snapshot, window = 8000) {
   const cwd = tempDir(t);
   const models = { planner: model("planner", window), executor: model("executor", 32000) };
   const requests = [];
@@ -145,11 +163,88 @@ async function commandLookupRun(t, respond, command, window = 8000) {
     executeTool: async (name, args) => toolOutcome(name, args, "ok"),
   };
   const profile = { planner: models.planner, executor: models.executor, maxRepairRounds: 0, deadlineSeconds: 0 };
-  const result = await runTask(ctx, profile,
-    { system: "Fixture", history, interruptedCommand: { evidenceId: "E1", tool: "bash", command } },
+  const result = await runTask(ctx, profile, { ...snapshot, system: "Fixture" },
     new AbortController().signal, () => {}, () => {});
   return { result, requests, calls };
 }
+
+function commandLookupRun(t, respond, command, window) {
+  return recoveryRun(t, respond, { history, interruptedCommand: { evidenceId: "E1", tool: "bash", command } }, window);
+}
+
+function interruptedWrite(target) {
+  return {
+    role: "toolResult", toolName: "orchestrate_run", toolCallId: "previous", timestamp: 0,
+    content: [{ type: "text", text: "Optional public summary" }],
+    details: { status: "steered", operations: [
+      { id: "E1", tool: "custom_write", state: "interrupted", interruptedTarget: target },
+    ] },
+  };
+}
+
+test("consecutive steers preserve individual targets across history eviction without replay or false evidence", async t => {
+  const targets = ["x".repeat(1023) + "👩‍💻目录/测试.json", "https://example.invalid/" + "报告".repeat(820)];
+  const prior = [interruptedWrite(targets[0]), ...history, interruptedWrite(targets[1]),
+    { role: "user", content: "PADDING " + "earlier ".repeat(8000), timestamp: 1 }, ...history];
+  const snapshot = captureTaskSnapshot(prior);
+  const recovered = ["", ""];
+  let index = 0;
+  let offset = 0;
+  const { result, requests } = await recoveryRun(t, (i, context) => {
+    assert.ok(i < 6);
+    assert.ok(visibleTools(context).includes("read_interrupted_target"));
+    assert.ok(!context.messages.some(m => m.content === messages().run.commandPageRepeat));
+    if (i === 0) {
+      const packed = JSON.stringify(context.messages);
+      assert.match(packed, /outcome unknown.*read_interrupted_target for 2 targets/);
+      assert.doesNotMatch(packed, /PADDING|Optional public summary|example\.invalid|目录/);
+    } else {
+      const page = JSON.parse(context.messages.at(-1).content[0].text);
+      assert.equal(page.outcome, "unknown");
+      assert.equal(page.previousEvidenceId, "E1");
+      assert.equal(page.offset, offset);
+      assert.ok(page.chunk.isWellFormed() && page.chunk.length > 0 && page.chunk.length <= 1024);
+      recovered[index] += page.chunk;
+      if (page.nextOffset === null) {
+        index++;
+        offset = 0;
+      } else {
+        offset = page.nextOffset;
+        assert.equal(offset, recovered[index].length);
+      }
+    }
+    return index === targets.length ? call("answer_directly", { answer: "Recovered." })
+      : call("read_interrupted_target", { index, offset, limit: 1024 });
+  }, snapshot);
+  assert.equal(result.details.status, "answered", result.content[0].text);
+  assert.equal(requests.length, 5);
+  assert.deepEqual(recovered, targets);
+  assert.deepEqual(result.details.operations, []);
+  assert.doesNotMatch(JSON.stringify(result), /example\.invalid|目录/);
+  const settled = { ...interruptedWrite(""), details: result.details };
+  assert.equal(captureTaskSnapshot([...prior, settled, ...history]).interruptedTargets, undefined);
+});
+
+test("recovery pages reject invalid offsets and keep shell and custom targets separate from host tools", () => {
+  const interruptedCommand = { evidenceId: "E2", tool: "bash", command: "a😀b" };
+  const interruptedTargets = [{ evidenceId: "E1", tool: "write", target: "长".repeat(1025) }];
+  const { lookups } = steeringHandoff(interruptedCommand, interruptedTargets);
+  const shell = args => lookups.get("read_interrupted_command").read(call("read_interrupted_command", args));
+  assert.equal(JSON.parse(shell({ limit: 2 }).text).nextOffset, 1);
+  assert.equal(JSON.parse(shell({ offset: 1, limit: 2 }).text).chunk, "😀");
+  assert.throws(() => shell({ offset: 1, limit: 1 }), /Increase limit/);
+  assert.throws(() => shell({ offset: 2 }), /splitting a character/);
+  assert.throws(() => shell({ offset: 5 }), /beyond/);
+  assert.throws(() => lookups.get("read_interrupted_target").read(call("read_interrupted_target", { index: 1 })), /target index/);
+  const role = model("role", 8000);
+  const ctx = { tools: [...lookups.values()].map(l => l.tool), modelRegistry: { find: () => role } };
+  for (const kind of ["plan", "execute", "review"]) {
+    const config = buildStageConfig(ctx, { planner: role, executor: role },
+      { system: "Fixture", history, interruptedCommand, interruptedTargets }, new Set(lookups.keys()), kind);
+    assert.equal(config.allowedHostToolNames.size, 0);
+    assert.equal(config.tools.filter(t => lookups.has(t.name)).length, kind === "plan" ? 2 : 0);
+  }
+});
 
 const commandPage = offset => call("read_interrupted_command", { offset, limit: 1024 });
 
@@ -166,8 +261,8 @@ for (const windows of [8000, 96000]) {
     assert.equal(requests.length, 4);
     // The actual outbound requests show one delivered copy, then a warning, then a collapsed tool set.
     assert.equal(JSON.stringify(requests[1].messages).split("previousEvidenceId").length - 1, 1);
-    assert.doesNotMatch(JSON.stringify(requests[1].messages), /already fully present/);
-    assert.match(JSON.stringify(requests[2].messages), /already fully present in this context/);
+    assert.ok(!requests[1].messages.some(m => m.content === messages().run.commandPageRepeat));
+    assert.ok(requests[2].messages.some(m => m.content === messages().run.commandPageRepeat));
     assert.ok(visibleTools(requests[0]).includes("read_interrupted_command"));
     assert.ok(visibleTools(requests[2]).includes("read_interrupted_command"), "one warning keeps the lookup usable");
     assert.deepEqual(visibleTools(requests[3]), ["submit_plan", "answer_directly"]);
@@ -185,7 +280,7 @@ test("C2: successive different pages stay available and never stall the stage", 
   assert.equal(calls, 5);
   assert.equal(requests.length, 5);
   // Re-reading page 0 after a different page is one warned repeat, not a stall.
-  assert.match(JSON.stringify(requests[3].messages), /already fully present in this context/);
+  assert.ok(requests[3].messages.some(m => m.content === messages().run.commandPageRepeat));
   assert.ok(requests.every(request => visibleTools(request).includes("read_interrupted_command")));
   assert.doesNotMatch(JSON.stringify(requests), /Conclude now/);
 });
@@ -210,7 +305,7 @@ test("C2: re-reading a page that packing already dropped counts as necessary pro
   assert.equal(calls, requests.length);
   // The request that asks again really has no copy left, so it must not be treated as an idle repeat.
   assert.equal(JSON.stringify(requests[evictedAt].messages).includes("MARK_PAGE_ZERO"), false);
-  assert.doesNotMatch(JSON.stringify(requests), /already fully present in this context/);
+  assert.ok(!requests.some(request => request.messages.some(m => m.content === messages().run.commandPageRepeat)));
   assert.ok(requests.every(request => visibleTools(request).includes("read_interrupted_command")));
   assert.deepEqual(result.details.operations, []);
 });
@@ -221,6 +316,37 @@ function ledgerCall(ledger, options) {
     readTracker: new ReadLoopTracker(), signal: new AbortController().signal, onStart: () => {}, ...options,
   });
 }
+
+test("masked command previews preserve exact dispatch, receipt validation and steering recovery", async t => {
+  const command = "check --api-key PRIVATE_FIXTURE";
+  const ledger = new EvidenceLedger();
+  const controller = new AbortController();
+  const ctx = {
+    cwd: tempDir(t),
+    async executeTool(name, args) {
+      assert.equal(args.command, command);
+      if (ledger.entries.length) controller.abort(new SteerAbortError());
+      return toolOutcome(name, args, "passed", { metadata: { exit_code: 0 } });
+    },
+  };
+  const execute = () => ledgerCall(ledger, { ctx, toolCall: call("bash", { command }), signal: controller.signal,
+    onStart: label => assert.doesNotMatch(label, /PRIVATE/) });
+  await execute();
+  const review = { verdict: "accept", message: "OK", checks: [{ criterion: "C1", evidence: ["E1"] }] };
+  const verify = command => ledger.validateReview(review, { ...plan, criteria: ["Checks pass"],
+    requiredCommands: [{ criterion: "C1", tool: "bash", command }] });
+  verify(command);
+  assert.throws(() => verify("check --api-key [redacted]"));
+  assert.doesNotMatch(JSON.stringify(ledger.operations), /PRIVATE/);
+  await assert.rejects(execute(), err => err === controller.signal.reason);
+  assert.doesNotMatch(ledger.formatRecentActions(messages().run), /PRIVATE/);
+  assert.equal(ledger.operations[1].interruptedCommand, command);
+  const previous = interruptedWrite("ok.txt");
+  previous.details.operations.push(null, ...ledger.operations, null);
+  const snapshot = captureTaskSnapshot([previous]);
+  assert.equal(snapshot.interruptedTargets[0].target, "ok.txt");
+  assert.equal(snapshot.interruptedCommand.command, command);
+});
 
 for (const phase of ["before dispatch", "during tool", "during post-tool fingerprint"]) {
   test(`C2: cancellation ${phase} settles only dispatched side effects`, async t => {
@@ -366,10 +492,62 @@ test("C4: repeated read batches still converge when both original outputs are vi
   const steps = [...Array.from({ length: 3 }, () => [read("a"), read("b")]), report()];
   const { result, requests } = await drive(t, steps, (name, args) => toolOutcome(name, args, `${args.path}\n`.repeat(900)));
   assert.equal(result.details.status, "accepted", result.content[0].text);
+  assert.equal(result.details.contextReduced, undefined);
   assert.ok(visibleTools(requests[2]).includes("read"));
   assert.deepEqual(visibleTools(requests[3]), ["submit_work"]);
   const folded = requests[2].messages.map(resultEnvelope).filter(e => e?.outputReduced).map(e => e.output);
   assert.deepEqual(folded, ["[Unchanged content already shown in E1]", "[Unchanged content already shown in E2]"]);
+});
+
+test("a new large read cannot leave other results in its batch pointing to shortened copies", async t => {
+  const text = name => "BEGIN_" + name + " " + "x".repeat(name === "large" ? 6300 : 2300) + " END_" + name;
+  const steps = [[read("a"), read("b")], [read("a"), read("b"), read("large")], report()];
+  const { result, requests } = await drive(t, steps, (name, args) => toolOutcome(name, args, text(args.path)), 3000);
+  assert.equal(result.details.status, "accepted", result.content[0].text);
+  assert.deepEqual([...collectIntactEvidenceIds(requests[1].messages)], ["E1", "E2"]);
+  const final = requests[2].messages;
+  assertPaired(final);
+  const latest = final.map(resultEnvelope).filter(Boolean).slice(-3);
+  assert.deepEqual(latest.map(record => record.evidenceId), ["E3", "E4", "E5"]);
+  assert.match(latest[0].output, /^BEGIN_a .* END_a$/s);
+  assert.match(latest[1].output, /^BEGIN_b .* END_b$/s);
+  assert.equal(latest[2].output, text("large"));
+  assert.equal(latest[0].outputReduced, true);
+  assert.ok(collectIntactEvidenceIds(final).has("E5"));
+  assert.ok(visibleTools(requests[2]).includes("read"));
+});
+
+test("overflow repacking recovers folded text under the new ID without reviving dropped source messages", () => {
+  const state = createStageContextState();
+  const current = model("executor", 12000);
+  const first = "AAA " + "文档📚".repeat(820) + " ZZZ";
+  function add(id, output, prior) {
+    const tool = read("doc.txt");
+    const envelope = { evidenceId: id, output, isError: false, ...(prior ? { outputReduced: true } : {}) };
+    appendStageExchange(state, [reply(current, tool), {
+      role: "toolResult", toolName: "read", toolCallId: tool.id, timestamp: 0, isError: false,
+      content: [{ type: "text", text: JSON.stringify(envelope) }],
+    }], [id], prior && new Map([[id, prior]]));
+  }
+  const pack = window => prepareRoleRequest(current, "SYS", [], history, "Plan", [], state, window);
+  add("E1", first);
+  add("E2", "[Unchanged content already shown in E1]", "E1");
+  const before = pack(12000);
+  assert.equal(resultEnvelope(before.context.messages.at(-1)).outputReduced, true);
+  assert.deepEqual([...before.intactEvidenceIds], ["E1"]);
+  const after = pack(1600);
+  assertPaired(after.context.messages);
+  assert.ok(after.estimatedInput + after.maxTokens <= 1600);
+  const latest = resultEnvelope(after.context.messages.at(-1));
+  assert.equal(latest.evidenceId, "E2");
+  assert.match(latest.output, /^AAA .*abbreviated.* ZZZ$/s);
+  assert.equal(latest.outputReduced, true);
+  assert.equal(after.intactEvidenceIds.size, 0);
+  assert.doesNotMatch(JSON.stringify(after.context.messages), /Unchanged content/);
+  assert.equal(state.groups.at(-1).folded, undefined);
+  assert.ok(!JSON.stringify(state).includes(first));
+  assert.ok(!JSON.stringify(pack(12000)).includes(first));
+  assert.equal(resultEnvelope(before.context.messages.at(-1)).outputReduced, true);
 });
 
 const shortReadPath = "short.txt";
@@ -448,6 +626,24 @@ test("C5: quoted UI labels are qualitative unless explicitly bound to a shell co
   assert.doesNotThrow(() => checkReview(review, qualitative, evidence, 0));
   const bound = { ...qualitative, requiredCommands: [{ criterion: "C1", tool: "bash", command: "node --test" }] };
   assert.throws(() => checkReview(review, bound, evidence, 0), /Missing successful bash command evidence for C1/);
+});
+
+test("a nonzero structured shell exit code is a failure even if a host omits its error flag", async t => {
+  for (const name of ["bash", "powershell", "read"]) {
+    const ledger = new EvidenceLedger();
+    const ctx = { cwd: tempDir(t), executeTool: async (name, args) =>
+      toolOutcome(name, args, "output that looks successful", { metadata: { exit_code: 17 } }) };
+    const result = await ledgerCall(ledger, { ctx, toolCall: call(name, name === "read" ? { path: "a" } : { command: "probe" }) });
+    assert.equal(result.isError, name !== "read");
+    assert.equal(result.record.error, name !== "read");
+    assert.equal(ledger.operations[0].error, name !== "read");
+    assert.equal(ledger.operations[0].exitCode, name === "read" ? undefined : 17);
+    if (name !== "read") {
+      assert.match(result.record.result, /exit_code=17/);
+      assert.equal(result.record.commandDigest, undefined);
+      assert.throws(() => ledger.validateReview({ verdict: "accept", message: "OK", checks: [{ criterion: "C1", evidence: ["E1"] }] }, plan));
+    }
+  }
 });
 
 test("C5: exact successful shell receipts must be current and cited under every bound criterion", async t => {
@@ -767,7 +963,8 @@ test("C3: a rejected draft is never shown when a valid-looking answer gains anot
     const profile = { planner: models.planner, executor: models.executor, maxRepairRounds: 0, deadlineSeconds: 0 };
     const res = await runTask(ctx, profile, { system: "Fixture", history }, new AbortController().signal, () => {}, a => activities.push(a));
     assert.equal(res.details.status, "partial");
-    assert.match(res.content[0].text, /Not accepted\./);
+    assert.ok(res.content[0].text.startsWith(messages().run.notAcceptedPrefix));
+    assert.match(res.content[0].text, /STREAM_BOOM/);
     assert.deepEqual(activities.map(a => a.streamingPreview).filter(Boolean), []);
     assert.doesNotMatch(JSON.stringify(activities), /LEAKED_DRAFT/);
     // Status feedback still works: the phase is reported even though no text is exposed.
@@ -945,6 +1142,41 @@ test("PlannerThread persists planner prefix across turns, detects stale files, i
   void origExec;
 });
 
+test("a follow-up hashes each historical image once and checks a replaced attachment before reuse", async t => {
+  const cwd = tempDir(t);
+  const plannerThread = new PlannerThread();
+  const role = model("text-only", 8000);
+  const requests = [];
+  const ctx = {
+    cwd, tools: [],
+    modelRegistry: {
+      find: () => role,
+      streamSimple: (current, context) => ({ result: async () => {
+        requests.push(context);
+        return reply(current, call("answer_directly", { answer: "OK" }));
+      } }),
+    },
+  };
+  const profile = { planner: role, executor: role, deadlineSeconds: 0, maxRepairRounds: 0 };
+  let reads = 0;
+  let data = "YWJj";
+  const image = { type: "image", mimeType: "image/png", get data() { reads++; return data; } };
+  const transcript = [{ role: "user", content: [image], timestamp: 0 }];
+  const previous = () => ({ ...reply(role, { type: "text", text: "OK" }), stopReason: "stop" });
+  async function turn() {
+    transcript.push(previous(), ...history);
+    const result = await runTask(ctx, profile, { system: "Test", history: [...transcript] },
+      new AbortController().signal, () => {}, () => {}, new Set(), { plannerThread, hostSessionId: "host" });
+    assert.equal(result.details.status, "answered", result.content[0].text);
+    assert.equal(reads, requests.length);
+    return requests.at(-1).messages.some(m => m.role === "toolResult" && m.toolName === "answer_directly");
+  }
+  assert.equal(await turn(), false);
+  assert.equal(await turn(), true);
+  data = "ZGVm";
+  assert.equal(await turn(), false, "changed data on the same object invalidates the old private exchanges");
+});
+
 test("follow-ups refresh listings and files changed during the original read", async t => {
   const cwd = tempDir(t);
   writeFileSync(join(cwd, "note"), "old");
@@ -980,6 +1212,42 @@ test("follow-ups refresh listings and files changed during the original read", a
   const next = await run([...history, previous, { role: "user", content: "Check again", timestamp: 1 }]);
   assert.equal(next.content[0].text, "new");
   assert.equal(queries, 6);
+});
+
+test("provider errors preserve the stage, mask credentials and never deliver a truncated answer", async t => {
+  const cwd = tempDir(t);
+  const models = { planner: model("planner", 32000), executor: model("executor", 32000) };
+  const run = async streamSimple => {
+    const updates = [];
+    const ctx = { cwd, tools: [], modelRegistry: { find: (_, id) => models[id], streamSimple } };
+    const result = await runTask(ctx, { ...models, maxRepairRounds: 0, deadlineSeconds: 0 },
+      { system: "Fixture", history }, new AbortController().signal, () => {}, a => updates.push(a),
+      new Set(), { hostStreamOptions: { maxRetries: 1 } });
+    assert.equal(result.details.status, "partial");
+    assert.doesNotMatch(JSON.stringify([updates, result]), /PRIVATE|INCOMPLETE/);
+    return { result, updates };
+  };
+  const thrown = await run((_model, _context, options) => {
+    options.onResponse({ status: 429, headers: { "Retry-After-Ms": "0" } });
+    throw "Bearer PRIVATE";
+  });
+  assert.equal(thrown.updates.filter(update => update.retrying).length, 1);
+  assert.match(thrown.result.content[0].text, /fixture\/planner.*429/);
+  assert.equal(thrown.result.details.callMetrics[1].retryAttempt, 1);
+  const once = await run((_model, _context, options) => {
+    options.onResponse({ status: 503, headers: { "X-Should-Retry": "FaLsE" } });
+    throw new Error("Service unavailable");
+  });
+  assert.equal(once.result.details.totals.planner.calls, 1);
+  const cutoff = await run(model => ({ result: async () => ({
+    ...reply(model, call("answer_directly", { answer: "INCOMPLETE" })), stopReason: "length",
+  }) }));
+  assert.match(cutoff.result.content[0].text, /output limit|输出上限/);
+  const overflow = await run(model => ({ result: async () => ({
+    ...reply(model, []), stopReason: "error", errorMessage: "maximum context length is 8192 tokens",
+  }) }));
+  assert.equal(overflow.result.details.totals.planner.calls, 3);
+  assert.match(overflow.result.content[0].text, /after compression|压缩后/);
 });
 
 test("provider retry waits honor the server delay, record thrown attempts and have one owner", async t => {
@@ -1065,4 +1333,299 @@ test("the default review budget returns the fourth revise verdict after three re
   assert.equal(result.details.verdict, "revise");
   assert.equal(result.details.repairRounds, 3);
   assert.equal(result.details.callMetrics.filter(c => c.stage === "review").length, 4);
+});
+
+for (const [window, length] of [[32000, 60000], [3000, 18000]]) {
+  test(`repeating the same abbreviated read converges without pretending it was complete (${window})`, async t => {
+    const steps = [read("huge.txt"), read("huge.txt"), read("huge.txt"), report()];
+    const { result, requests, dispatched } = await drive(t, steps, (name, args) =>
+      toolOutcome(name, args, "START" + "x".repeat(length) + "END"), window);
+    assert.equal(result.details.status, "accepted", result.content[0].text);
+    assert.equal(dispatched.length, 3);
+    assert.equal(result.details.contextReduced, true);
+    assert.deepEqual([...collectIntactEvidenceIds(requests[1].messages)], []);
+    assert.match(JSON.stringify(requests[2].messages), /narrower|offset/);
+    assert.ok(visibleTools(requests[2]).includes("read"));
+    assert.deepEqual(visibleTools(requests[3]), ["submit_work"]);
+    assert.doesNotMatch(JSON.stringify(requests), /Unchanged content already shown/);
+  });
+}
+
+test("changing the range or content of a large read allows continued exploration", async t => {
+  const steps = [read("huge.txt"), read("huge.txt"), read("huge.txt"), read("huge.txt"),
+    call("read", { path: "huge.txt", offset: 42, limit: 1 }), read("marker"), report()];
+  const { result, requests, dispatched } = await drive(t, steps, (name, args, _cwd, n) =>
+    toolOutcome(name, args, n <= 4 ? "x".repeat(18000) + (n > 2 ? "new" : "old") : "ok"), 3000);
+  assert.equal(result.details.status, "accepted", result.content[0].text);
+  assert.equal(dispatched.length, 6);
+  assert.ok(requests.every(req => visibleTools(req).includes("read")));
+});
+
+test("budget errors use the active retry window and reserve no notice for a single intact request", () => {
+  const current = model("small", 4096);
+  const prepare = (length, window) => prepareRoleRequest(current, "Fixture", [],
+    [{ role: "user", content: "x".repeat(length), timestamp: 0 }], "Answer", [], createStageContextState(), window);
+  const request = prepare(4000, 4096);
+  const capacity = 4096 - Math.ceil(4096 * 0.05) - current.maxTokens;
+  const atLimit = prepare(4000 + (capacity - request.estimatedInput) * 4, 4096);
+  assert.equal(atLimit.contextReduced, false);
+  assert.equal(atLimit.estimatedInput, capacity);
+  assert.equal(atLimit.maxTokens, current.maxTokens);
+  for (const window of [4096, 2252]) {
+    const usable = window - Math.ceil(window * 0.05);
+    const reserve = Math.min(current.maxTokens, Math.floor(usable / 8));
+    assert.throws(() => prepare(20000, window), error => {
+      for (const value of ["fixture/small", "4096", window, reserve, usable - reserve, "/orchestrator"]) {
+        assert.ok(error.message.includes(String(value)), error.message);
+      }
+      assert.equal(/overflow retry|溢出重试/i.test(error.message), window < current.contextWindow);
+      return true;
+    });
+  }
+});
+
+test("context packing uses the available space for CJK, JSON escapes and emoji without splitting surrogate pairs", () => {
+  const current = { ...model("p", 4096), maxTokens: 512 };
+  for (const raw of [
+    "中文设计说明".repeat(2000), "x" + "🐱".repeat(10000) + "y", "\"\\\n".repeat(10000),
+    "标题".repeat(2000) + "x".repeat(19000) + "中文".repeat(2000),
+  ]) {
+    const state = createStageContextState();
+    const tc = read("note.md");
+    const output = "START" + raw + "END";
+    appendStageExchange(state, [reply(current, tc), {
+      role: "toolResult", toolName: "read", toolCallId: tc.id, timestamp: 0, isError: false,
+      content: [{ type: "text", text: JSON.stringify({ evidenceId: "E1", isError: false, output }) }],
+    }]);
+    const request = prepareRoleRequest(current, "Fixture", [], history, "Read", [], state);
+    const envelope = resultEnvelope(request.context.messages.at(-1));
+    assert.equal(envelope.outputReduced, true);
+    assert.equal(envelope.output.isWellFormed(), true);
+    assert.match(envelope.output, /^START.+abbreviated.+END$/s);
+    assert.ok(envelope.output.length > 3000);
+    assert.ok(request.estimatedInput > 3200);
+    assert.ok(request.estimatedInput + request.maxTokens <= Math.floor(4096 * 0.95));
+    assert.equal(request.intactEvidenceIds.size, 0);
+    assertPaired(request.context.messages);
+  }
+});
+
+test("oversize fresh reads displace optional history, and omitting oversized tool images restores useful text", () => {
+  const current = { ...model("p", 4096), input: ["text", "image"], maxTokens: 512 };
+  const previous = { role: "user", content: "a".repeat(10240), timestamp: 1 };
+  for (const withImage of [true, false]) {
+    const state = createStageContextState();
+    const prepare = () => prepareRoleRequest(current, "Fixture", [], [previous, ...history], "Read", [], state);
+    assert.ok(prepare().context.messages.includes(previous));
+    const tc = read("note.md");
+    const output = withImage ? "REPORT.".repeat(500) : "中文设计说明".repeat(2000);
+    const content = [{ type: "text", text: JSON.stringify({ evidenceId: "E1", isError: false, output }) }];
+    if (withImage) content.push({ type: "image", mimeType: "image/png", data: "A".repeat(2_000_000) });
+    appendStageExchange(state, [reply(current, tc), {
+      role: "toolResult", toolName: "read", toolCallId: tc.id, timestamp: 0, isError: false, content,
+    }]);
+    const request = prepare();
+    const last = request.context.messages.at(-1);
+    const envelope = resultEnvelope(last);
+    assert.equal(last.content.length, 1);
+    assert.equal(envelope.outputReduced, true);
+    if (withImage) {
+      assert.ok(envelope.output.startsWith(output));
+      assert.match(envelope.output, /images omitted/);
+    } else assert.ok(envelope.output.length > 3000);
+    assert.ok(request.estimatedInput + request.maxTokens <= Math.floor(4096 * 0.95));
+    assert.equal(request.intactEvidenceIds.size, 0);
+    assertPaired(request.context.messages);
+  }
+});
+
+test("a whitespace work report needs correction before review and does not repeat the tool", async t => {
+  const { result, requests, dispatched } = await drive(t, [read("a"), call("submit_work", { summary: " \n  " }), report()],
+    (name, args) => toolOutcome(name, args, "Checked"));
+  assert.equal(result.details.status, "accepted", result.content[0].text);
+  assert.equal(dispatched.length, 1);
+  assert.equal(requests.length, 3);
+  assert.match(JSON.stringify(requests[2].messages), /non-empty work summary/);
+});
+
+test("slow read batches report completed counts, keep a single clock, and publish operations in call order", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 5000 });
+  const models = { planner: model("planner", 32000), executor: model("executor", 32000) };
+  const updates = [];
+  const script = [[read("slow"), read("fast"), read("middle")], call("answer_directly", {
+    answer: "Read three files.", evidence: ["E1", "E2", "E3"],
+  })];
+  const ready = Promise.withResolvers();
+  const unblock = Promise.withResolvers();
+  const ctx = {
+    cwd: tempDir(t),
+    tools: [{ name: "read", description: "read", parameters: { type: "object" } }],
+    modelRegistry: { find: (_, id) => models[id], streamSimple: current => ({ result: async () => reply(current, script.shift()) }) },
+    executeTool: async (name, args) => {
+      if (args.path === "slow") await unblock.promise;
+      if (args.path === "middle") await ready.promise;
+      t.mock.timers.tick(450);
+      return toolOutcome(name, args, args.path);
+    },
+  };
+  const result = await runTask(ctx, { ...models, deadlineSeconds: 0, maxRepairRounds: 0 }, { system: "SYS", history },
+    new AbortController().signal, () => {}, activity => {
+      updates.push(activity);
+      if (activity.batchProgress?.completed === 1) ready.resolve();
+      if (activity.batchProgress?.completed === 2) unblock.resolve();
+    });
+  const running = updates.filter(activity => activity.batchProgress);
+  assert.deepEqual(running.map(a => a.batchProgress.completed), [0, 1, 2]);
+  assert.ok(running.every(a => a.batchProgress.total === 3 && a.operationStartedAt === 5000));
+  assert.ok(running.every(a => !a.operations.length));
+  assert.equal(result.details.status, "answered", result.content[0].text);
+  assert.equal(result.details.durationMs, 1350);
+  assert.deepEqual(result.details.operations.map(op => op.target), ["slow", "fast", "middle"]);
+  assert.equal(updates.at(-1).batchProgress, undefined);
+  assert.equal(updates[0].totals.planner.calls, 0);
+});
+
+test("headless Node delivers its timeout even when a stalled model is the only pending work", () => {
+  const proc = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { runTask } from ${JSON.stringify(new URL("../src/run.ts", import.meta.url))};
+    import { taskSignal } from ${JSON.stringify(new URL("../src/deadline.ts", import.meta.url))};
+    const model = ${JSON.stringify(model("planner", 32000))};
+    const ctx = { mode: "print", cwd: process.cwd(), tools: [], modelRegistry: {
+      find: () => model, streamSimple: () => ({ result: () => new Promise(() => {}) }),
+    } };
+    const profile = { planner: model, executor: model, deadlineSeconds: 0.05, maxRepairRounds: 0 };
+    const signal = taskSignal(new AbortController().signal, profile.deadlineSeconds);
+    const result = await runTask(ctx, profile, { system: "SYS", history: ${JSON.stringify(history)} }, signal, () => {}, () => {});
+    console.log(result.details.status, result.content[0].text);
+  `], { encoding: "utf8", timeout: 6000 });
+  assert.equal(proc.status, 0, proc.stderr);
+  assert.match(proc.stdout, /^partial .*?(timed out|任务超时)/);
+});
+
+for (const n of [1, 8]) {
+  test(`a deadline releases ${n} unresponsive built-in read(s) and ignores later completions`, async t => {
+    const control = new AbortController();
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const updates = [];
+    const models = { planner: model("planner", 32000), executor: model("executor", 32000) };
+    let dispatched = 0;
+    const ctx = {
+      cwd: tempDir(t), tools: [{ name: "read", description: "read", parameters: { type: "object" } }],
+      modelRegistry: {
+        find: (_, id) => models[id],
+        streamSimple: current => ({ result: async () => reply(current, Array.from({ length: n }, (_, i) => read("file-" + i))) }),
+      },
+      executeTool: async (name, args) => {
+        dispatched++;
+        started.resolve();
+        await release.promise;
+        return toolOutcome(name, args, "LATE_READ");
+      },
+    };
+    const run = runTask(ctx, { ...models, maxRepairRounds: 0, deadlineSeconds: 0 }, { system: "SYS", history },
+      control.signal, () => {}, update => updates.push(update));
+    await started.promise;
+    assert.equal(getEventListeners(control.signal, "abort").length, 1);
+    control.abort(new DOMException("Expired", "TimeoutError"));
+    const first = await Promise.race([run, new Promise(resolve => setImmediate(resolve, "stuck"))]);
+    const count = updates.length;
+    release.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.notEqual(first, "stuck");
+    assert.equal(first.details.status, "partial");
+    assert.match(first.content[0].text, /timed out|任务超时/);
+    assert.equal(dispatched, Math.min(4, n));
+    assert.equal(getEventListeners(control.signal, "abort").length, 0);
+    assert.equal(updates.length, count);
+    assert.deepEqual(first.details.operations, []);
+    assert.doesNotMatch(JSON.stringify([first, updates]), /LATE_READ/);
+  });
+}
+
+for (const stuckAt of ["iterator", "result"]) {
+  test(`steering does not wait for an unresponsive model ${stuckAt} and ignores late output`, async t => {
+    const control = new AbortController();
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const updates = [];
+    const models = { planner: model("planner", 32000), executor: model("executor", 32000) };
+    const ctx = {
+      cwd: tempDir(t), tools: [],
+      modelRegistry: {
+        find: (_, id) => models[id],
+        streamSimple: current => ({
+          async *[Symbol.asyncIterator]() {
+            if (stuckAt === "iterator") {
+              started.resolve();
+              await release.promise;
+              yield { type: "text_delta", delta: "PRIVATE_LATE_DRAFT" };
+            }
+          },
+          async result() {
+            started.resolve();
+            await release.promise;
+            return reply(current, call("answer_directly", { answer: "LATE_ANSWER" }));
+          },
+        }),
+      },
+    };
+    const run = runTask(ctx, { ...models, maxRepairRounds: 0, deadlineSeconds: 0 }, { system: "SYS", history },
+      control.signal, () => {}, update => updates.push(update));
+    await started.promise;
+    control.abort(new SteerAbortError());
+    // Even if the provider keeps its promise pending, the caller must regain control.
+    const first = await Promise.race([run, new Promise(resolve => setImmediate(resolve, "stuck"))]);
+    const length = updates.length;
+    release.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.notEqual(first, "stuck");
+    assert.equal(first.details.status, "steered");
+    assert.deepEqual(first.details.callMetrics.map(metric => metric.stopReason), ["aborted"]);
+    assert.equal(first.details.totals.planner.calls, 1);
+    assert.equal(updates.length, length);
+    assert.doesNotMatch(JSON.stringify([first, updates]), /PRIVATE_LATE_DRAFT|LATE_ANSWER/);
+  });
+}
+
+test("very long worker reports cannot crowd out current evidence or required repairs on a small window", async t => {
+  const models = { planner: model("planner", 3600), executor: model("executor", 3000) };
+  const largeReport = "BEGIN " + "工作报告".repeat(3900) + " END";
+  const scripts = [
+    call("submit_plan", plan), read("first"), call("submit_work", { summary: largeReport }),
+    call("finish_review", { verdict: "revise", message: "Also check second.", checks: [] }),
+    read("second"), report(),
+    call("finish_review", { verdict: "accept", message: "All done.", checks: [{ criterion: "C1", evidence: ["E2"] }] }),
+  ];
+  const requests = [];
+  const updates = [];
+  const ctx = {
+    cwd: tempDir(t), mode: "tui", tools: [{ name: "read", description: "read", parameters: { type: "object" } }],
+    modelRegistry: {
+      find: (_, id) => models[id],
+      streamSimple: (current, context) => {
+        requests.push(context.messages.map(m => m.content).join("\n"));
+        return { result: async () => reply(current, scripts.shift()) };
+      },
+    },
+    executeTool: async (name, args) => toolOutcome(name, args, "OBSERVED_" + args.path),
+  };
+  const result = await runTask(ctx, { ...models, deadlineSeconds: 0, maxRepairRounds: 1 }, { system: "SYS", history },
+    new AbortController().signal, () => {}, update => updates.push(update));
+  assert.equal(result.details.status, "accepted", result.content[0].text);
+  assert.equal(result.details.repairRounds, 1);
+  assert.equal(result.details.timeline[2].messages[0], largeReport);
+  const afterReport = updates.filter(update => update.timeline.length >= 3);
+  assert.ok(afterReport.length > 4);
+  assert.ok(afterReport.every(update => !update.handoffReduced && update.timeline[2].messages[0] === largeReport));
+  assert.ok(afterReport.some(update => update.currentBudget?.contextReduced));
+  assert.equal(result.details.contextReduced, true);
+  assert.ok(updates.filter(update => update.stage === "plan").every(update => !update.currentBudget?.contextReduced));
+  for (const i of [3, 4]) {
+    assert.match(requests[i], /BEGIN .*abbreviated.* END/s);
+    assert.match(requests[i], /OBSERVED_first/);
+    assert.match(requests[i], /C1: Probe result checked/);
+  }
+  assert.match(requests[4], /Required repairs:\nAlso check second/);
+  assert.match(requests[6], /OBSERVED_second/);
 });

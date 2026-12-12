@@ -1,6 +1,6 @@
 import type { Usage } from "@earendil-works/pi-ai";
 import type { RetryInfo } from "./workflow-state.ts";
-import { clipOneLine } from "./format.ts";
+import { diagnosticText } from "./diagnostics.ts";
 
 export const MAX_TRANSIENT_RETRIES = 2;
 export const RETRY_DELAYS_MS = [1500, 4000];
@@ -98,7 +98,7 @@ export async function callModelWithRetry<TResponse extends { stopReason: string;
 
     const nextAttempt = attempt + 1;
     const delay = delayMs(nextAttempt);
-    params.onRetry({ retryAt: Date.now() + delay, attempt: nextAttempt, maxAttempts: maxRetries, reason: clipOneLine(retryReason, 80) });
+    params.onRetry({ retryAt: Date.now() + delay, attempt: nextAttempt, maxAttempts: maxRetries, reason: diagnosticText(retryReason, 80) });
     await sleep(delay, params.signal);
     params.onRetryDone();
   }

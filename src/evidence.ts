@@ -4,14 +4,15 @@ import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { mapConcurrent } from "./concurrency.ts";
 import type { Plan, Review } from "./contracts.ts";
 import type { CommandRequirement } from "./criteria.ts";
+import { waitForReadOnly } from "./deadline.ts";
 import {
   checkReview, commandDigest, formatEvidenceObservation, formatRequiredCommandEvidence, prioritizeReviewEvidence,
   validateDirectAnswerEvidence, type Evidence,
 } from "./evidence-checks.ts";
 import { clip, clipOneLine } from "./format.ts";
-import { WRITE_TOOLS, describeToolCall, extractWriteTargetPath, isShellTool, targetArgument } from "./host-tools.ts";
-import type { Operation, Stage } from "./workflow-state.ts";
-import { targetFileFingerprint, workspaceFingerprint } from "./workspace.ts";
+import { READ_TOOLS, WRITE_TOOLS, describeToolCall, extractWriteTargetPath, isShellTool, targetArgument } from "./host-tools.ts";
+import type { BatchProgress, Operation, Stage } from "./workflow-state.ts";
+import { targetFileFingerprint, workspaceFingerprint, type WorkspaceFileCache } from "./workspace.ts";
 
 export { extractCriterionKeywords, findCriterionCheck } from "./criteria.ts";
 export {
@@ -35,6 +36,7 @@ function callKey(name: string, args: Record<string, unknown>): string {
 
 export type ReadCheckResult = {
   repeated: boolean;
+  key?: string;
   digest?: string;
   /** A matching copy that was intact in the request that produced this call. */
   previousEvidenceId?: string;
@@ -72,14 +74,17 @@ export class ReadLoopTracker {
     const repeated = this.#lastDigests.get(key) === hash;
     if (repeated && intactEvidenceIds) {
       for (const id of this.#fullCopies.get(key) ?? []) {
-        if (intactEvidenceIds.has(id)) return { repeated, digest: hash, previousEvidenceId: id };
+        if (intactEvidenceIds.has(id)) return { repeated, key, digest: hash, previousEvidenceId: id };
       }
     }
-    return { repeated, digest: hash };
+    return { repeated, key, digest: hash };
   }
 
   remember(toolName: string, args: Record<string, unknown>, digest: string, evidenceId?: string): void {
-    const key = callKey(toolName, args);
+    this.rememberRead(callKey(toolName, args), digest, evidenceId);
+  }
+
+  rememberRead(key: string, digest: string, evidenceId?: string): void {
     if (this.#lastDigests.get(key) !== digest) {
       this.#lastDigests.set(key, digest);
       this.#fullCopies.delete(key);
@@ -108,7 +113,7 @@ type ToolExecutionOptions = {
   acceptsImages: boolean;
   readTracker: ReadLoopTracker;
   signal: AbortSignal;
-  onStart: (label: string, detail?: string) => void;
+  onStart: (label: string, detail?: string, batch?: BatchProgress) => void;
   visibleEvidenceIds?: ReadonlySet<string>;
   dedupMinChars?: number;
 };
@@ -122,15 +127,27 @@ export type RecordedResult = {
   repeated: boolean;
   alreadyVisible: boolean;
   folded: boolean;
+  foldedFrom?: string;
   record: Evidence;
   /** Actual fingerprint change; a conservative revision bump alone doesn't prove progress. */
   workspaceChanged: boolean;
+  /** Hash of the exact read arguments, including offset/range. Never derived from clipped display text. */
+  readKey?: string;
   failureKey?: string;
   error?: Error;
 };
 
 function hostError(result: HostResult): boolean {
   return Boolean(result.error || result.outcome?.isError || result.outcome?.result.isError);
+}
+
+function shellExitCode(call: ToolCall, outcome?: ToolOutcome): number | undefined {
+  const metadata = outcome?.result.structuredContent;
+  if (isShellTool(call.name) && outcome?.toolCall?.name === call.name &&
+    metadata && typeof metadata === "object" && "exit_code" in metadata &&
+    typeof metadata.exit_code === "number" && Number.isInteger(metadata.exit_code)) {
+    return metadata.exit_code;
+  }
 }
 
 async function dispatch(ctx: ToolHost, call: ToolCall, signal: AbortSignal): Promise<HostResult> {
@@ -143,10 +160,8 @@ async function dispatch(ctx: ToolHost, call: ToolCall, signal: AbortSignal): Pro
 
 function successfulCommand(call: ToolCall, command: unknown, outcome?: ToolOutcome): string | undefined {
   // Pi provides exit_code as structured host metadata, separate from stdout/stderr.
-  const metadata = outcome?.result.structuredContent;
-  if (isShellTool(call.name) && typeof command === "string" && outcome?.durationMs !== undefined &&
-    outcome.toolCall.name === call.name && outcome.toolCall.arguments.command === command &&
-    metadata && typeof metadata === "object" && "exit_code" in metadata && metadata.exit_code === 0) {
+  if (typeof command === "string" && outcome?.durationMs !== undefined &&
+    shellExitCode(call, outcome) === 0 && outcome.toolCall.arguments.command === command) {
     return commandDigest(command);
   }
 }
@@ -158,6 +173,7 @@ export class EvidenceLedger {
   readonly #entries: Evidence[] = [];
   readonly #operations: Operation[] = [];
   readonly #nodeOpCounts: number[] = [];
+  readonly #workspaceCache: WorkspaceFileCache = new Map();
   #opsSnapshot?: readonly Operation[];
   #countsSnapshot?: readonly number[];
 
@@ -181,8 +197,11 @@ export class EvidenceLedger {
     return this.#operations;
   }
 
-  operationsSnapshot(): readonly Operation[] {
-    if (!this.#opsSnapshot) this.#opsSnapshot = [...this.#operations];
+  operationsSnapshot(limit = this.#operations.length): readonly Operation[] {
+    const length = Math.min(limit, this.#operations.length);
+    if (this.#opsSnapshot?.length !== length) {
+      this.#opsSnapshot = this.#operations.slice(this.#operations.length - length);
+    }
     return this.#opsSnapshot;
   }
 
@@ -213,6 +232,7 @@ export class EvidenceLedger {
     interruptedTarget?: string;
     interruptedCommand?: string;
     commandDigest?: string;
+    exitCode?: number;
   }): Evidence {
     const {
       toolCall, output, isError, advanceRevision, durationMs, fingerprintMs, interrupted, interruptedTarget, interruptedCommand, commandDigest,
@@ -238,6 +258,7 @@ export class EvidenceLedger {
       ...op,
       error: isError,
       durationMs,
+      ...(params.exitCode !== undefined ? { exitCode: params.exitCode } : {}),
       ...(fingerprintMs !== undefined ? { fingerprintMs } : {}),
       ...(interrupted ? { state: "interrupted" } : {}),
       ...(interrupted && interruptedTarget !== undefined ? { interruptedTarget } : {}),
@@ -268,9 +289,11 @@ export class EvidenceLedger {
       acceptsImages, readTracker, visibleEvidenceIds, dedupMinChars,
     } = params;
     const { outcome, error } = host;
-    const isError = hostError(host);
+    const exitCode = shellExitCode(toolCall, outcome);
+    const isError = hostError(host) || (exitCode !== undefined && exitCode !== 0);
     const raw = outcome?.result.content ?? [];
-    const output = error?.message ?? raw.filter(b => b.type === "text").map(b => b.text).join("\n");
+    const text = error?.message ?? raw.filter(b => b.type === "text").map(b => b.text).join("\n");
+    const output = exitCode !== undefined && exitCode !== 0 ? `[exit_code=${exitCode}]\n${text}` : text;
     const images = raw.filter(b => b.type === "image");
     const readCheck = mayMutate
       ? { repeated: false }
@@ -281,23 +304,28 @@ export class EvidenceLedger {
     const diff = outcome?.result.details?.diff;
     const record = this.#settleOperation(operation, {
       toolCall, output: output + (typeof diff === "string" ? "\n" + diff : ""),
-      isError, advanceRevision, durationMs, fingerprintMs,
+      isError, advanceRevision, durationMs, fingerprintMs, exitCode,
       commandDigest: isError ? undefined : successfulCommand(toolCall, command, outcome),
     });
     const envelopeOutput = folded
       ? `[Unchanged content already shown in ${readCheck.previousEvidenceId}]`
       : clip(output, 48000);
     const outputReduced = folded || output.length > 48000 || (!acceptsImages && images.length > 0);
-    // Even an unchanged short result is a new full copy. It can outlive the older one after packing.
-    if (readCheck.digest) {
-      readTracker.remember(toolCall.name, toolCall.arguments, readCheck.digest, outputReduced ? undefined : record.id);
+    // A folded result may need to be restored if packing displaces its source.
+    // Only an intact ID in the outbound request qualifies as a visible copy.
+    if (readCheck.key && readCheck.digest) {
+      readTracker.rememberRead(readCheck.key, readCheck.digest, !outputReduced || folded ? record.id : undefined);
     }
     const content: (TextContent | ImageContent)[] = [
       { type: "text", text: JSON.stringify({ evidenceId: record.id, isError, output: envelopeOutput, ...(outputReduced ? { outputReduced } : {}) }) },
     ];
     if (acceptsImages) content.push(...images);
     const failureKey = isError ? digest(JSON.stringify([callKey(toolCall.name, toolCall.arguments), output, beforeFingerprint])) : undefined;
-    return { content, isError, repeated: readCheck.repeated, alreadyVisible, folded, record, workspaceChanged, failureKey, error };
+    return {
+      content, isError, repeated: readCheck.repeated, readKey: readCheck.key, alreadyVisible, folded,
+      ...(folded ? { foldedFrom: readCheck.previousEvidenceId } : {}),
+      record, workspaceChanged, failureKey, error,
+    };
   }
 
   async executeAndRecordTool(params: ToolExecutionOptions & {
@@ -325,7 +353,9 @@ export class EvidenceLedger {
     const captureFingerprint = async () => {
       const start = performance.now();
       try {
-        return await (writeTarget ? targetFileFingerprint(ctx.cwd, writeTarget, signal) : workspaceFingerprint(ctx.cwd, signal));
+        return await (writeTarget
+          ? targetFileFingerprint(ctx.cwd, writeTarget, signal)
+          : workspaceFingerprint(ctx.cwd, signal, this.#workspaceCache));
       } finally {
         fingerprintTotalMs += performance.now() - start;
       }
@@ -336,7 +366,9 @@ export class EvidenceLedger {
     // Reserve an ID only at dispatch. A still-running write may have changed disk before it returns.
     const operation = mayMutate ? this.#beginOperation(toolCall.name, nodeIndex, desc) : undefined;
     const toolStart = performance.now();
-    const host = await dispatch(ctx, toolCall, signal);
+    const host = !mayMutate && READ_TOOLS.has(toolCall.name)
+      ? await waitForReadOnly(signal, () => dispatch(ctx, toolCall, signal))
+      : await dispatch(ctx, toolCall, signal);
     const durationMs = Math.round(performance.now() - toolStart);
     let advanceRevision = false;
     let workspaceChanged = false;
@@ -390,13 +422,27 @@ export class EvidenceLedger {
 
     const firstDesc = describeToolCall(toolCalls[0].name, toolCalls[0].arguments);
     const labelBase = [toolCalls[0].name, firstDesc.target].filter(Boolean).join(" ");
-    onStart(toolCalls.length > 1 ? `${labelBase} (+${toolCalls.length - 1})` : labelBase, firstDesc.detail);
+    const total = toolCalls.length;
+    const label = total > 1 ? `${labelBase} (+${total - 1})` : labelBase;
+    let completed = 0;
+    let lastUpdate = Date.now();
+    onStart(label, firstDesc.detail, total > 1 ? { completed, total } : undefined);
 
-    const rawResults = await mapConcurrent(toolCalls, concurrency, signal, async toolCall => {
+    const read = async (toolCall: ToolCall) => {
       const start = performance.now();
       const host = await dispatch(ctx, toolCall, signal);
-      return { host, durationMs: Math.round(performance.now() - start) };
-    });
+      const durationMs = Math.round(performance.now() - start);
+      completed++;
+      const now = Date.now();
+      // Show progress on a slow batch without publishing every fast completion.
+      // Evidence IDs remain invisible until all results can be committed in order.
+      if (!signal.aborted && completed < total && now - lastUpdate >= 250) {
+        lastUpdate = now;
+        onStart(label, firstDesc.detail, { completed, total });
+      }
+      return { host, durationMs };
+    };
+    const rawResults = await waitForReadOnly(signal, () => mapConcurrent(toolCalls, concurrency, signal, read));
 
     return rawResults.map((raw, idx) => {
       const toolCall = toolCalls[idx];
@@ -419,18 +465,16 @@ export class EvidenceLedger {
     return this.#entries.some(e => e.interrupted);
   }
 
-  formatRecentActions(labels: { actionFailed: string; actionDone: string; actionInterrupted: string }): string {
+  formatRecentActions(labels: { actionFailed: string; actionDone: string; actionInterrupted: string; actionSeparator: string }): string {
     const recent = this.#entries.slice(-6);
     // Prioritize uncertain dispatches in the summary. Exact destinations are handed off separately.
     return [...recent.filter(e => e.interrupted), ...recent.filter(e => !e.interrupted)]
       .map(e => {
-        const target = e.interrupted
-          ? (e.target && !isShellTool(e.tool) ? clipOneLine(e.target, 300) : clipOneLine(clip(e.args, 300), 340))
-          : e.target;
+        const target = e.interrupted && e.target ? clipOneLine(e.target, 300) : e.target;
         const status = e.interrupted ? labels.actionInterrupted : e.error ? labels.actionFailed : labels.actionDone;
         return [e.id, e.tool, target].filter(Boolean).join(" ") + status;
       })
-      .join("、");
+      .join(labels.actionSeparator);
   }
 
   requiredCommandEvidence(bindings: readonly CommandRequirement[]): string {

@@ -1,0 +1,25 @@
+# Recover the earlier pairing from a saved receipt after switching both active roles.
+set timeout 8
+set stty_init "rows 42 columns 108"
+log_user 0
+proc see {pattern} {
+    expect {
+        -re $pattern {return}
+        timeout {puts stderr "Timed out waiting for $pattern"; exit 1}
+        eof {puts stderr "Pi exited while waiting for $pattern"; exit 1}
+    }
+}
+set root [lindex $argv 0]
+set args [list -na -ne -ns -np -nc --no-mcp --session [file join [pwd] recorded.jsonl] -e $root -e [file join $root test models.ts] --model orchestrator]
+set reply [exec pi {*}$args --orchestrator-planner fixture-p/p --orchestrator-executor fixture-e/e -p "Update sample.txt to OK and verify it."]
+if {$reply ne "Reviewed fixture."} {puts stderr "Unexpected reply: $reply"; exit 1}
+spawn -noecho pi {*}$args --orchestrator-planner fixture-e/e --orchestrator-executor fixture-p/p
+see {p ⟶ e}
+send -- "\017"
+see {E2 read sample.txt}
+send -- "/orchestrator stats"
+after 100
+send -- "\r"
+see {Current branch · 1 task}
+see {Total · 5 calls}
+send -- "\004"

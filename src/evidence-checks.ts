@@ -62,15 +62,22 @@ export function checkReview(review: Review, plan: Plan, evidence: readonly Evide
   const currentSuccessfulEvidence = evidence.filter(e => !e.error && !e.interrupted && e.revision === revision);
   const requiredCommands = requiredCommandsForPlan(plan);
   const needsEvidence = plan.kind === "work" || evidence.length > 0;
-  if (revision > 0 && !currentSuccessfulEvidence.some(e => !e.mutated)) {
+  const verifications = currentSuccessfulEvidence.filter(e => !e.mutated);
+  if (revision > 0 && !verifications.length) {
     throw new Error("Re-read or test the final change before acceptance.");
   }
+  const used = new Set<Review["checks"][number]>();
+  let citedVerification = false;
+  const checkFormat = "Submit exactly one check per criterion, using distinct IDs " +
+    plan.criteria.map((_, i) => "C" + (i + 1)).join(", ") + ".";
+  if (review.checks.length !== plan.criteria.length) throw new Error(checkFormat);
   for (const [index, criterionText] of plan.criteria.entries()) {
     const id = "C" + (index + 1);
     const required = requiredCommands.filter(binding => binding.criterion === id);
     const check = required.length
       ? review.checks.find(c => criterionIdMatches(c.criterion, index))
       : findCriterionCheck(review.checks, index, criterionText);
+    if (check && used.has(check)) throw new Error(checkFormat);
     const cited = check?.evidence.flatMap(ref => {
       const entry = evidenceById.get(ref);
       return entry && !entry.error && !entry.interrupted ? [entry] : [];
@@ -91,6 +98,12 @@ export function checkReview(review: Review, plan: Plan, evidence: readonly Evide
         ". Recent current successful IDs: " + currentSuccessfulEvidence.slice(-20).map(e => e.id).join(", ") + ". Otherwise revise or block.",
       );
     }
+    used.add(check);
+    if (cited.some(e => e.revision === revision && !e.mutated)) citedVerification = true;
+  }
+  if (revision > 0 && !citedVerification) {
+    throw new Error("Cite a successful check of the final revision under the criterion it verifies. Available IDs: " +
+      verifications.slice(-20).map(e => e.id).join(", ") + ".");
   }
 }
 

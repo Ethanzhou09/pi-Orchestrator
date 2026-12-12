@@ -15,6 +15,8 @@ export const MAX_TRACKED_PATHS = 2000;
 const HASH_CONCURRENCY = 16;
 
 export type PorcelainEntry = { path: string; untracked: boolean };
+/** Local to one task. No file contents or directory listing is cached. */
+export type WorkspaceFileCache = Map<string, { version: string; digest: string }>;
 
 function sliceAfterFields(entry: string, fieldCount: number): string | undefined {
   let pos = 0;
@@ -56,7 +58,9 @@ export function parsePorcelainV2Paths(statusOut: string): string[] {
 }
 
 /** Include the link itself, file permissions, and either small contents or a stat token. */
-async function computeFileOrStatToken(fullPath: string, hashSmallContent: boolean, signal?: AbortSignal): Promise<string> {
+async function computeFileOrStatToken(
+  fullPath: string, hashSmallContent: boolean, signal?: AbortSignal, cache?: WorkspaceFileCache,
+): Promise<string> {
   let link = "";
   try {
     let st = await lstat(fullPath, { bigint: true });
@@ -65,8 +69,22 @@ async function computeFileOrStatToken(fullPath: string, hashSmallContent: boolea
       st = await stat(fullPath, { bigint: true });
     }
     if (st.isFile() && hashSmallContent && st.size <= BigInt(SMALL_FILE_BYTES)) {
+      // Re-stat on every scan. Never reuse a hash for a symlink, coarse ctime,
+      // or a file still near the filesystem clock tick of its last change.
+      const reusable = cache && !link && st.ctimeNs % 1_000_000n !== 0n &&
+        st.ctimeNs < BigInt(Date.now() - 50) * 1_000_000n;
+      const version = reusable ? [st.dev, st.ino, st.mode, st.size, st.mtimeNs, st.ctimeNs].join(":") : undefined;
+      if (cache && version) {
+        const cached = cache.get(fullPath);
+        if (cached?.version === version) return cached.digest;
+      }
       const data = await readFile(fullPath, { signal });
-      return link + st.mode + ":" + createHash("sha256").update(data).digest("hex");
+      const digest = link + st.mode + ":" + createHash("sha256").update(data).digest("hex");
+      if (cache && version) {
+        if (!cache.has(fullPath) && cache.size >= MAX_HASHED_FILES) cache.delete(cache.keys().next().value!);
+        cache.set(fullPath, { version, digest });
+      }
+      return digest;
     }
     return link + [st.dev, st.ino, st.mode, st.size, st.mtimeNs, st.ctimeNs].join(":");
   } catch (err) {
@@ -81,9 +99,10 @@ async function hashEntriesConcurrently(
   hashSmallContent: boolean,
   hash: ReturnType<typeof createHash>,
   signal?: AbortSignal,
+  cache?: WorkspaceFileCache,
 ): Promise<void> {
   const results = await mapConcurrent(items, HASH_CONCURRENCY, signal, item =>
-    computeFileOrStatToken(item.fullPath, hashSmallContent, signal));
+    computeFileOrStatToken(item.fullPath, hashSmallContent, signal, cache));
   for (let i = 0; i < items.length; i++) {
     hash.update(items[i].key + "\0");
     hash.update(results[i]);
@@ -154,7 +173,7 @@ async function resolveGitTopLevel(cwd: string, signal?: AbortSignal): Promise<st
 }
 
 /** Compute a bounded, abortable SHA-256 fingerprint of workspace state to detect mutations by arbitrary tools. */
-export async function workspaceFingerprint(cwd: string, signal?: AbortSignal): Promise<string | null> {
+export async function workspaceFingerprint(cwd: string, signal?: AbortSignal, cache?: WorkspaceFileCache): Promise<string | null> {
   signal?.throwIfAborted();
   const hash = createHash("sha256");
   try {
@@ -169,8 +188,8 @@ export async function workspaceFingerprint(cwd: string, signal?: AbortSignal): P
       const gitRoot = await resolveGitTopLevel(cwd, signal);
       const tracked = entries.filter(e => !e.untracked).map(e => ({ key: e.path, fullPath: join(gitRoot, e.path) }));
       const untracked = entries.filter(e => e.untracked).map(e => ({ key: e.path, fullPath: join(gitRoot, e.path) }));
-      await hashEntriesConcurrently(tracked, tracked.length <= MAX_HASHED_FILES, hash, signal);
-      await hashEntriesConcurrently(untracked, entries.length <= MAX_HASHED_FILES, hash, signal);
+      await hashEntriesConcurrently(tracked, tracked.length <= MAX_HASHED_FILES, hash, signal, cache);
+      await hashEntriesConcurrently(untracked, entries.length <= MAX_HASHED_FILES, hash, signal, cache);
     }
     return hash.digest("hex");
   } catch (err) {
@@ -201,7 +220,7 @@ export async function workspaceFingerprint(cwd: string, signal?: AbortSignal): P
     hash.update(JSON.stringify(directories.sort()) + "\0");
     files.sort();
     const items = files.map(fullPath => ({ key: relative(cwd, fullPath), fullPath }));
-    await hashEntriesConcurrently(items, files.length <= MAX_HASHED_FILES, hash, signal);
+    await hashEntriesConcurrently(items, files.length <= MAX_HASHED_FILES, hash, signal, cache);
     return hash.digest("hex");
   } catch (err) {
     if (signal?.aborted) throw err;

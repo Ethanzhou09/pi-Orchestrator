@@ -1,5 +1,5 @@
 import type { Plan } from "./contracts.ts";
-import { clipOneLine } from "./format.ts";
+import { diagnosticText } from "./diagnostics.ts";
 
 export const READ_TOOLS = new Set(["read", "find", "grep", "ls"]);
 export const WRITE_TOOLS = new Set(["edit", "write"]);
@@ -40,7 +40,7 @@ export function describeToolCall(name: string, args: Record<string, unknown>): {
   if (name === "write" || name === "edit") return { target: path };
   if (name === "grep" || name === "find") {
     const pattern = typeof args.pattern === "string" ? args.pattern : undefined;
-    const label = pattern ? clipOneLine(pattern, 40) : undefined;
+    const label = pattern ? diagnosticText(pattern, 40) : undefined;
     return {
       target: path ?? label,
       detail: path && pattern ? (name === "grep" ? `"${label}"` : label) : undefined,
@@ -48,11 +48,11 @@ export function describeToolCall(name: string, args: Record<string, unknown>): {
   }
   if (name === "ls") return { target: path ?? "." };
   if (isShellTool(name)) {
-    const command = typeof args.command === "string" ? clipOneLine(args.command, 60) : undefined;
+    const command = typeof args.command === "string" ? diagnosticText(args.command, 60) : undefined;
     return { target: command };
   }
   const target = targetArgument(args, ["path", "file_path", "url", "query", "name", "target"]);
-  return target ? { target: clipOneLine(target, 60) } : {};
+  return target ? { target: diagnosticText(target, 60) } : {};
 }
 
 export function extractWriteTargetPath(name: string, args: Record<string, unknown>): string | undefined {

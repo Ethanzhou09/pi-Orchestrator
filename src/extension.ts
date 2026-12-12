@@ -2,7 +2,6 @@ import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { chooseRoles, registerOrchestratorCommand } from "./commands.ts";
 import { taskSignal } from "./deadline.ts";
-import { shortModelId } from "./format.ts";
 import { setLocaleSetting, t } from "./i18n.ts";
 import { PlannerThread } from "./planner-thread.ts";
 import {
@@ -13,8 +12,8 @@ import { localProvider, type ModelLimits } from "./provider.ts";
 import { runTask } from "./run.ts";
 import { RUN_TOOL, type TaskSnapshot } from "./task-input.ts";
 import { resolveHostStreamOptionsForContext, RoleSessionPool } from "./transport.ts";
-import { workingMessage, workflowCallView, workflowView, type WorkflowDetails } from "./workflow.ts";
-import { SteerAbortError } from "./workflow-state.ts";
+import { modelPairLabels, workingMessage, workflowCallView, workflowView, type WorkflowDetails } from "./workflow.ts";
+import { SteerAbortError, type Activity } from "./workflow-state.ts";
 
 const selected = (model?: { provider: string; id: string }) => model?.provider === ENTRY && model.id === ENTRY;
 function needsMigration(model?: { provider: string; id: string }) {
@@ -33,6 +32,7 @@ export default function orchestrator(pi: ExtensionAPI) {
   const roleSessions = new RoleSessionPool();
   const plannerThread = new PlannerThread();
   let active: AbortController | undefined;
+  let currentActivity: Activity | undefined;
   let limits: ModelLimits = { contextWindow: 0, maxTokens: 0 };
   let lastConfig: Profile | undefined;
   let cachedCandidates: string[] = [];
@@ -69,7 +69,8 @@ export default function orchestrator(pi: ExtensionAPI) {
   function syncIdleStatus(ctx: ExtensionContext, config?: Profile) {
     if (selected(ctx.model) && config) {
       lastConfig = config;
-      const label = `Orchestrator · ${shortModelId(modelName(config.planner))} (${config.planner.thinkingLevel}) → ${shortModelId(modelName(config.executor))} (${config.executor.thinkingLevel})`;
+      const pair = modelPairLabels({ planner: modelName(config.planner), executor: modelName(config.executor) });
+      const label = `Orchestrator · ${pair.planner} (${config.planner.thinkingLevel}) → ${pair.executor} (${config.executor.thinkingLevel})`;
       ctx.ui.setStatus(ENTRY, label);
     } else {
       if (config) lastConfig = config;
@@ -196,6 +197,7 @@ export default function orchestrator(pi: ExtensionAPI) {
   });
   pi.on("session_shutdown", () => {
     active?.abort();
+    currentActivity = undefined;
     pending.clear();
     roleSessions.cleanup();
     plannerThread.invalidate();
@@ -214,6 +216,9 @@ export default function orchestrator(pi: ExtensionAPI) {
     updateLimits,
     syncIdleStatus,
     setLastConfig: config => { lastConfig = config; },
+    getActivity: () => currentActivity,
+    getRoleOverrides: () => ["orchestrator-planner", "orchestrator-executor"]
+      .filter(name => pi.getFlag(name)).map(name => "--" + name),
     getCachedCandidates: () => cachedCandidates,
     setCachedCandidates: names => { cachedCandidates = names; },
   });
@@ -263,6 +268,7 @@ export default function orchestrator(pi: ExtensionAPI) {
           signal,
           s => ctx.ui.setStatus(ENTRY, s),
           activity => {
+            currentActivity = activity;
             const nextWorking = workingMessage(activity, m);
             if (nextWorking !== lastWorking) ctx.ui.setWorkingMessage(nextWorking);
             lastWorking = nextWorking;
@@ -278,6 +284,7 @@ export default function orchestrator(pi: ExtensionAPI) {
         );
       } finally {
         active = undefined;
+        currentActivity = undefined;
         ctx.ui.setWorkingMessage();
         syncIdleStatus(ctx, lastConfig);
       }

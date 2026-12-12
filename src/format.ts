@@ -23,6 +23,7 @@ export function formatDuration(ms: number): string {
   const totalSeconds = Math.floor(ms / 1000);
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m ${seconds}s`;
   return `${minutes}m ${seconds}s`;
 }
 
@@ -31,15 +32,24 @@ export function shortModelId(full: string): string {
   return slash >= 0 ? full.slice(slash + 1) : full;
 }
 
+/** Slice at UTF-16 offsets without leaving half a surrogate pair at either edge. */
+export function sliceText(s: string, start: number, end = s.length): string {
+  const first = s.charCodeAt(start);
+  const last = s.charCodeAt(end - 1);
+  if (first >= 0xdc00 && first <= 0xdfff) start++;
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return s.slice(start, end);
+}
+
 export function clip(s: string, max: number): string {
   if (s.length <= max) return s;
   const half = Math.floor(max / 2);
-  const summary = s.slice(0, half) + "\n[… truncated …]\n" + s.slice(-half);
+  const summary = sliceText(s, 0, half) + "\n[… truncated …]\n" + sliceText(s, s.length - half);
   // Copy the small summary instead of retaining large backing strings through slices/ropes.
   return Buffer.from(summary, "utf16le").toString("utf16le");
 }
 
 export function clipOneLine(s: string, max: number): string {
   const single = s.replace(/\s+/g, " ").trim();
-  return single.length <= max ? single : Buffer.from(single.slice(0, max - 1) + "…", "utf16le").toString("utf16le");
+  return single.length <= max ? single : Buffer.from(sliceText(single, 0, max - 1) + "…", "utf16le").toString("utf16le");
 }

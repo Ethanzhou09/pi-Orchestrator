@@ -14,7 +14,8 @@ function accept(evidence: string, message = "Reviewed fixture.") {
 export default function(pi: ExtensionAPI) {
   const scenario = process.env.ORCHESTRATOR_TEST;
   const speed = scenario === "terminal" ? 90 : 100000;
-  const smallPlanner = scenario === "many-evidence-review" || scenario === "steer-after-long-shell-write";
+  const squeezeHistory = scenario === "steer-after-long-shell-write" || scenario === "steer-after-custom-write";
+  const smallPlanner = scenario === "many-evidence-review" || squeezeHistory;
   const plannerWindow = smallPlanner ? 8000 : 96000;
   const plannerMax = smallPlanner ? 2048 : 32000;
   const plannerModel = {id: "p", reasoning: scenario === "terminal", contextWindow: plannerWindow, maxTokens: plannerMax};
@@ -264,11 +265,7 @@ export default function(pi: ExtensionAPI) {
     pi.on("context", event => ({messages: event.messages.map(m => m.role === "user"
       ? {...m, content: "这是必须保留的当前请求。".repeat(4800)} : m)}));
   }
-  if (scenario === "steer-after-long-shell-write") {
-    const path = process.env.ORCHESTRATOR_STEER_PATH;
-    if (!path || !/^shell-mid-[a-f0-9-]+\.txt$/.test(path)) throw Error("missing isolated shell target fixture");
-    const command = `#${" head-padding".repeat(1450)}\nprintf 'written\\n' >> '${path}'\n` +
-      `#${" tail-padding".repeat(1450)}\nprintf SIDE_EFFECT_READY; sleep 30`;
+  if (squeezeHistory) {
     // Make the optional public history too large to pack, including the old steering summary.
     pi.on("context", event => {
       const last = event.messages.at(-1);
@@ -277,6 +274,12 @@ export default function(pi: ExtensionAPI) {
         role: "user", content: "OMIT_OLDER_HISTORY " + "padding ".repeat(5000), timestamp: last.timestamp,
       }, last]};
     });
+  }
+  if (scenario === "steer-after-long-shell-write") {
+    const path = process.env.ORCHESTRATOR_STEER_PATH;
+    if (!path || !/^shell-mid-[a-f0-9-]+\.txt$/.test(path)) throw Error("missing isolated shell target fixture");
+    const command = `#${" head-padding".repeat(1450)}\nprintf 'written\\n' >> '${path}'\n` +
+      `#${" tail-padding".repeat(1450)}\nprintf SIDE_EFFECT_READY; sleep 30`;
     const pageSize = 1024;
     let offset = 0;
     let recovered = "";
@@ -349,6 +352,9 @@ export default function(pi: ExtensionAPI) {
         const text = JSON.stringify(context.messages);
         if (!text.includes("STEER_OVERRIDE") || !text.includes("interrupted by user steering")) {
           throw Error("missing steered handoff context");
+        }
+        if (customPath && /OMIT_OLDER_HISTORY|Operations recorded before interruption/.test(text)) {
+          throw Error("optional history should have been dropped before checking the exact custom target");
         }
         if (expectedTarget && (!text.includes(expectedTarget) || !text.includes("outcome unknown") || !text.includes("Check their targets"))) {
           throw Error("missing the exact uncertain target and re-check instruction in the next planner context");
@@ -429,7 +435,9 @@ export default function(pi: ExtensionAPI) {
     ...(scenario === "long-task" || scenario === "legacy-call-limit" || scenario === "many-evidence-review"
       ? Array.from({length: scenario === "many-evidence-review" ? 35 : 18}, (_, i) => call("read", {path: "checklist.txt", offset: i + 1, limit: 1}))
       : []),
-    reply([fauxText("PRIVATE_REPORT"), fauxToolCall("submit_work", {summary: "Updated sample.txt."})], {stopReason: "toolUse"}),
+    reply([fauxText("PRIVATE_REPORT"), fauxToolCall("submit_work", {
+      summary: scenario === "long-review" ? "Updated. " + "交接明细🎨".repeat(1200) + " Report end." : "Updated sample.txt.",
+    })], {stopReason: "toolUse"}),
     ...scenario === "repair" ? [
       (context: any) => {
         if (!JSON.stringify(context.messages).includes("Fix sample.txt")) throw Error("missing repair handoff");

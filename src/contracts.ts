@@ -32,7 +32,7 @@ export const reportTool = {
 };
 export const reviewTool = {
   name: "finish_review",
-  description: "Decide whether to accept, request repairs or report a blocker. For accept, cite successful observed evidence for every work criterion; criterion numbering starts at C1. For revise or blocked give specific gaps. Write message in the user's language.",
+  description: "Decide whether to accept, request repairs or report a blocker. To accept, submit one check per criterion (C1, C2, ...). Cite current successful evidence for each work criterion and at least one verification after the last change. For revise or blocked give specific gaps. Write message in the user's language.",
   parameters: Type.Object({
     verdict: Type.Union([Type.Literal("accept"), Type.Literal("revise"), Type.Literal("blocked")]),
     checks: Type.Array(Type.Object({

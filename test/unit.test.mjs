@@ -8,11 +8,13 @@ import { parseConfigArgs, parseInteractiveNumber } from "../src/settings.ts";
 import { resolveCriterionDisplay } from "../src/criteria.ts";
 import { appendStageExchange, appendStageUserTurn, createStageContextState, prepareRoleRequest } from "../src/context.ts";
 import { deadlineSignal, taskSignal } from "../src/deadline.ts";
+import { diagnosticText, modelFailure } from "../src/diagnostics.ts";
 import {
   checkReview, DEDUP_READ_MIN_CHARS, EvidenceLedger, findCriterionCheck, prioritizeReviewEvidence,
   ReadLoopTracker, validateDirectAnswerEvidence,
 } from "../src/evidence.ts";
 import { clip, clipOneLine, formatCost, formatDuration, formatTokens, shortModelId } from "../src/format.ts";
+import { describeToolCall } from "../src/host-tools.ts";
 import { t } from "../src/i18n.ts";
 import {
   hashPublicAssistantText, hashPublicMessage, hashText, hashTools, MAX_TRACKED_FILES, PlannerThread,
@@ -25,12 +27,12 @@ import {
   parseHostStreamSettings, parseTimeoutSettingMs, RoleSessionPool,
 } from "../src/transport.ts";
 import {
-  capStreamPreview, emptyUsage, MAX_STREAM_PREVIEW_CHARS, resolveStageStates,
+  capStreamPreview, emptyUsage, LIVE_HANDOFF_CHARS, MAX_STREAM_PREVIEW_CHARS, previewHandoff, resolveStageStates,
   resolveStoppedStage, summarizeCallDiagnostics, summarizeDiagnostics,
-  summarizeInputCacheHit, summarizeTotalsCacheHit,
+  summarizeInputCacheHit, summarizeTotalsCacheHit, usageCostText,
 } from "../src/workflow-state.ts";
 import { parsePorcelainV2Paths, readFileVersion, targetFileFingerprint, workspaceFingerprint } from "../src/workspace.ts";
-import { workflowView } from "../src/workflow.ts";
+import { liveUsage, workflowCallView, workflowView } from "../src/workflow.ts";
 
 function totals() {
   return {
@@ -44,7 +46,182 @@ test("workflowView renders Pi's empty error details in collapsed and expanded vi
   for (const expanded of [false, true]) {
     const view = workflowView({}, { expanded, isPartial: false }, theme, { isError: true });
     assert.deepEqual(view.render(80), [t().workflow.aborted]);
+    const incomplete = workflowView({ status: "accepted", operations: {} }, { expanded, isPartial: false }, theme, { isError: false });
+    assert.deepEqual(incomplete.render(80), [t().workflow.invalidReceipt]);
+    const waiting = workflowView({}, { expanded, isPartial: true }, theme, { isError: false });
+    assert.deepEqual(waiting.render(80), [t().workflow.waiting]);
   }
+});
+
+test("historical tool titles follow the recorded models after a switch and stay isolated by row", () => {
+  const theme = { fg: (_, text) => text, bold: text => text };
+  const current = { planner: "fresh/now", executor: "fresh/new" };
+  const state = {};
+  const call = workflowCallView(theme, { isPartial: false, durationMs: 123, state }, current);
+  const roles = totals();
+  roles.planner.model = "old/\x1b[31myesterday\x1b[0m";
+  roles.executor.model = "old/worker";
+  workflowView({ status: "answered", totals: roles, operations: [] }, { expanded: false }, theme, { state });
+  assert.deepEqual(call.render(90), ["Orchestrator · yesterday ⟶ worker"]);
+  assert.deepEqual(workflowCallView(theme, { state: {}, isPartial: false }, current).render(90), ["Orchestrator"]);
+  assert.match(workflowCallView(theme, { state: {}, isPartial: true }, current).render(90)[0], /now ⟶ new/);
+  const sameId = { planner: "local/model-1", executor: "cloud/\x1b[33mmodel-1\x1b[0m" };
+  assert.deepEqual(workflowCallView(theme, { isPartial: true }, sameId).render(90),
+    ["Orchestrator · local/model-1 ⟶ cloud/model-1"]);
+});
+
+test("cost labels distinguish billed zero, partial pricing, unpriced roles, and unused models", () => {
+  const { planner, executor } = totals();
+  const m = t("en");
+  assert.equal(usageCostText([planner], m), m.ext.statusUnknownCost);
+  planner.usage.cost.totalFromProvider = true;
+  assert.equal(usageCostText([planner], m), "$0");
+  planner.usage.cost.total = 0.123;
+  assert.equal(usageCostText([planner, executor], m), m.ext.knownCost("$0.123"));
+  executor.calls = 0;
+  assert.equal(usageCostText([planner, executor], m), "$0.123");
+  planner.unknownCost = true;
+  assert.equal(usageCostText([planner], m), m.ext.knownCost("$0.123"));
+});
+
+test("handoff previews share one text budget while preserving short items, order and complete original reports", () => {
+  const long = "BEGIN " + "🧩说明".repeat(1700) + " END";
+  const plan = { stage: "execute", model: "f/e", title: "Tasks", messages: ["Keep me", ...Array(23).fill(long)] };
+  const criteria = ["Check me", ...Array(23).fill(long)];
+  const timeline = [plan, ...Array.from({ length: 11 }, () => ({ ...plan, messages: [long] }))];
+  const preview = previewHandoff(timeline, criteria);
+  assert.equal(preview.timeline.length, timeline.length);
+  assert.equal(preview.criteria.length, criteria.length);
+  assert.equal(preview.timeline[0].messages[0], "Keep me");
+  assert.equal(preview.criteria[0], "Check me");
+  const entries = [...preview.timeline.flatMap(n => n.messages), ...preview.criteria];
+  assert.equal(entries.length, 59);
+  assert.ok(entries.every(text => text.isWellFormed()));
+  assert.ok(entries.join("").length <= LIVE_HANDOFF_CHARS);
+  assert.ok(entries.filter(text => text.includes("…")).every(text => /^BEGIN .+….+ END$/.test(text)));
+  assert.equal(timeline.at(-1).messages[0], long);
+  assert.equal(criteria.at(-1), long);
+  assert.equal(previewHandoff(preview.timeline, preview.criteria), undefined);
+});
+
+test("live usage reflects returned costs while a second role is still waiting", () => {
+  const activity = { totals: totals(), currentBudget: { estimatedInput: 3500, contextWindow: 8000 } };
+  const { planner, executor } = activity.totals;
+  const summary = () => liveUsage(activity, t("en")).join(" · ");
+  assert.equal(summary(), "2 calls · ctx 3.5K/8K");
+  planner.usage.totalTokens = 512;
+  planner.usage.cost.total = 0.03;
+  assert.match(summary(), /512 tok · \$0.030 so far/);
+  executor.usage.totalTokens = 222;
+  assert.match(summary(), /734 tok · \$0.030 known \(some costs missing\)/);
+  assert.match(liveUsage(activity, t("zh")).join(" "), /部分缺失/);
+  executor.usage.cost.totalFromProvider = true;
+  assert.match(summary(), /\$0.030 so far/);
+  planner.usage.cost.total = 0;
+  assert.doesNotMatch(summary(), /\$/);
+  planner.usage.cost.totalFromProvider = true;
+  assert.match(summary(), /\$0 so far/);
+  activity.currentBudget.contextReduced = true;
+  assert.match(summary(), /Context trimmed/);
+  assert.match(liveUsage(activity, t("zh")).join(" "), /已裁剪上下文/);
+});
+
+test("narrow tool rows retain paths, ranges, unknown dispatches and shell exit codes", async () => {
+  const { visibleWidth, stripTerminalSequences } = await import("@earendil-works/pi-tui");
+  const theme = { fg: (_, text) => "\x1b[37m" + text + "\x1b[39m", bold: text => text };
+  const ctx = { state: {}, isError: false, keyHint: () => "" };
+  const target = "/Users/fixture/项目/src/server/lib/名字👩‍💻/core.ts";
+  const operations = [
+    { id: "E11", tool: "read", target, detail: "L10-20" },
+    { id: "E12", tool: "bash", target: "npm test -w @app/feature --silent", error: true, exitCode: 17 },
+    { id: "E13", tool: "edit", target, state: "interrupted" },
+    { id: "E14", tool: "grep", target, detail: "long pattern ".repeat(3) },
+  ].map(op => ({ ...op, node: 0, durationMs: 357, fingerprintMs: 7 }));
+  const activity = {
+    status: "running", stage: "execute", operations, repairRound: 0, startedAt: 0,
+    timeline: [{ stage: "execute", title: "Work", model: "f/e", messages: [] }],
+    operation: "read " + target, operationDetail: "L11-24", operationStartedAt: Date.now() - 4600,
+  };
+  const view = workflowView(activity, { expanded: true }, theme, ctx);
+  for (const width of [31, 44, 60, 95]) {
+    const lines = view.render(width).map(stripTerminalSequences);
+    const text = lines.join("\n");
+    assert.ok(lines.every(line => visibleWidth(line) <= width && line.isWellFormed()), text);
+    assert.match(text, /E11 read .*core\.ts L10-20/);
+    assert.match(text, /E12 bash .*(?:exit|退出码) 17/);
+    assert.match(text, /\? E13 edit .*core\.ts .*(?:unknown|结果未知)/);
+    assert.match(text, /E14 grep .*core\.ts/);
+    assert.match(text, /→ read .*core\.ts L11-24 · \d/);
+  }
+});
+
+test("workflow redraws reuse immutable operation lines and refresh on settlement, resize, theme, language or invalidation", () => {
+  let count = 0;
+  const theme = { fg: (_, text) => { if (text.includes("unique.ts")) count++; return text; }, bold: text => text };
+  const ctx = { state: {}, keyHint: (_, label) => label };
+  const view = (operations, status = "running", style = theme) => workflowView({
+    status, stage: "plan", timeline: [{ stage: "plan", title: "Inspect", model: "f/p", messages: [] }],
+    operations, repairRound: 0, repairRounds: 0, startedAt: 0,
+  }, { expanded: true }, style, ctx);
+  const pending = { node: 0, id: "E1", tool: "read", target: "unique.ts", state: "running" };
+  const ok = { ...pending, state: undefined, durationMs: 7 };
+  assert.match(view([pending]).render(80).join("\n"), /… E1 read unique\.ts/);
+  view([pending]).render(80);
+  assert.equal(count, 1);
+  assert.match(view([ok]).render(80).join("\n"), /✓ E1 read unique\.ts.*7ms/);
+  assert.equal(count, 2);
+  view([ok]).render(70);
+  view([ok], "running", { ...theme }).render(70);
+  assert.equal(count, 4);
+  const completed = view([ok], "answered");
+  const first = completed.render(80);
+  assert.deepEqual(completed.render(80), first);
+  assert.equal(count, 5);
+  completed.invalidate();
+  completed.render(80);
+  assert.equal(count, 6);
+  const initialLang = process.env.PI_ORCHESTRATOR_LANG;
+  try {
+    process.env.PI_ORCHESTRATOR_LANG = "zh";
+    assert.match(completed.render(80).join("\n"), /规划者已回复/);
+    process.env.PI_ORCHESTRATOR_LANG = "en";
+    assert.match(completed.render(80).join("\n"), /Answered by planner/);
+  } finally {
+    if (initialLang === undefined) delete process.env.PI_ORCHESTRATOR_LANG;
+    else process.env.PI_ORCHESTRATOR_LANG = initialLang;
+  }
+});
+
+test("live handoffs wrap once per layout while counts, stage changes and new reports stay current", () => {
+  const theme = { fg: (_, text) => text, bold: text => text };
+  const ctx = { state: {}, keyHint: (_, label) => label };
+  let reads = 0;
+  const messages = ["报告内容\n下一步", "second", "third", "fourth"];
+  const observed = new Proxy(messages, {
+    get(target, key) {
+      if (key === "0") reads++;
+      return Reflect.get(target, key);
+    },
+  });
+  const node = { stage: "review", title: "Review", model: "f/p", messages: observed };
+  const view = (count, expanded, nodes = [node]) => workflowView({
+    status: "running", stage: nodes.at(-1).stage, timeline: nodes,
+    operations: [], nodeOperationCounts: [count], repairRound: 0, startedAt: 0,
+  }, { expanded }, theme, ctx);
+  assert.match(view(1, true).render(80).join("\n"), /下一步/);
+  const update = view(2, true, [node, { ...node, stage: "execute", title: "Repair", messages: ["new work"] }]);
+  const changed = update.render(80).join("\n");
+  assert.ok(changed.includes(t().workflow.toolCallsCount(2)));
+  assert.match(changed, /✓ Review[^]*● Repair[^]*new work/);
+  assert.equal(reads, 1);
+  assert.doesNotMatch(view(3, false).render(80).join("\n"), /fourth/);
+  assert.equal(reads, 2);
+  const reopened = view(3, true);
+  assert.match(reopened.render(80).join("\n"), /fourth/);
+  reopened.render(60);
+  reopened.invalidate();
+  reopened.render(60);
+  assert.equal(reads, 5);
 });
 
 test("resolveStageStates handles running, terminal, repair, and legacy states", () => {
@@ -895,6 +1072,7 @@ test("format helpers format numbers, costs, durations, and clipped strings", () 
   assert.equal(formatDuration(500), "500ms");
   assert.equal(formatDuration(2500), "2.5s");
   assert.equal(formatDuration(125000), "2m 5s");
+  assert.equal(formatDuration(7384000), "2h 3m 4s");
   assert.equal(shortModelId("anthropic/claude-sonnet"), "claude-sonnet");
   assert.equal(clip("abcdefghij", 6), "abc\n[… truncated …]\nhij");
   assert.equal(clipOneLine("  hello\n   world  ", 20), "hello world");
@@ -958,7 +1136,11 @@ test("deadlineSignal starts a timer only for positive seconds and taskSignal sti
   const timer = deadlineSignal(0.03);
   assert.ok(timer);
   assert.equal(timer.aborted, false);
-  await new Promise(resolve => timer.addEventListener("abort", resolve, { once: true }));
+  // AbortSignal.timeout uses an unreferenced timer, so keep this test alive until it fires.
+  await new Promise((resolve, reject) => {
+    const guard = setTimeout(() => reject(Error("deadline did not fire")), 2000);
+    timer.addEventListener("abort", () => { clearTimeout(guard); resolve(); }, { once: true });
+  });
   assert.equal(timer.reason?.name, "TimeoutError");
 
   const interrupt = new AbortController();
@@ -1119,6 +1301,54 @@ test("role sessions are scoped to a host and physical model, bounded, and cleane
   assert.ok(eph1.sessionId.length <= MAX_SESSION_ID_LENGTH);
   assert.notEqual(eph1.sessionId, eph2.sessionId);
   assert.deepEqual(pool.activeSessionIds(), []);
+});
+
+test("provider messages are single-line, bounded, localized, and scrub common credentials in old and new records", () => {
+  const raw = "\x1b[31m401\x1b[0m\nBearer HIDDEN1 https://user:HIDDEN2@example.org?key=HIDDEN3&x=4 " +
+    '{"api_key":"HIDDEN4"} x-api-key: HIDDEN5 sk-HIDDEN6ABCDEFGH';
+  const clean = diagnosticText(raw, 500);
+  assert.match(clean, /401 Bearer \[redacted\]/);
+  assert.match(clean, /example\.org\?key=\[redacted\]&x=4/);
+  assert.doesNotMatch(clean, /HIDDEN|\n|\x1b/);
+  assert.ok(diagnosticText(raw, 50).length <= 50);
+  const stored = summarizeDiagnostics([{ type: "provider_error", error: { message: raw, code: "API_KEY=HIDDEN" } }]);
+  assert.doesNotMatch(JSON.stringify(stored), /HIDDEN/);
+  const older = summarizeCallDiagnostics([{ diagnostics: [{ type: "provider_error", message: raw }] }]);
+  assert.doesNotMatch(older.latestMessage, /HIDDEN/);
+  assert.match(modelFailure("m", "execute", "error", raw, 401, t("zh")).message, /执行 · m · 401.*\/login/);
+  assert.match(modelFailure("m", "review", "error", "rate limit", 429, t("en")).message, /Review · m · HTTP 429.*Try again/);
+  assert.match(modelFailure("m", "review", "error", "insufficient_quota", 429, t("zh")).message, /可用额度/);
+  assert.match(modelFailure("m", "plan", "error", "", 403, t("en")).message, /HTTP 403.*access/);
+});
+
+test("diagnostics and old tool labels mask quoted, incomplete, header, query and CLI credentials before truncation", () => {
+  const raw = JSON.stringify({ client_secret: "a HIDDEN1", password: 'quote", HIDDEN2', apiKey: "demo, HIDDEN3", refreshToken: "HIDDEN4" })
+    + " https://example.invalid?token=HIDDEN5&limit=1 Authorization: Token HIDDEN6 --api-key 'abc HIDDEN7' "
+    + 'access_token="before HIDDEN8' + "z".repeat(9000);
+  const masked = diagnosticText(raw, 500);
+  assert.doesNotMatch(masked, /HIDDEN|quote|zzz/);
+  assert.equal(masked.match(/\[redacted\]/g).length, 8);
+  assert.match(masked, /&limit=1/);
+  assert.equal(diagnosticText(masked, 500), masked);
+  assert.equal(diagnosticText("missing key in config, token counts unavailable", 100), "missing key in config, token counts unavailable");
+  const command = "check --api-key HIDDEN9 --mode test";
+  assert.equal(describeToolCall("bash", { command }).target, "check --api-key [redacted] --mode test");
+  assert.doesNotMatch(describeToolCall("fetch", { url: "https://example.org?token=HIDDEN" }).target, /HIDDEN/);
+  const theme = { fg: (_, text) => text, bold: text => text };
+  const legacy = { status: "answered", operations: [{ id: "E1", tool: "bash", target: command }] };
+  const text = workflowView(legacy, { expanded: true }, theme, { state: {}, keyHint: () => "" }).render(90).join("\n");
+  assert.doesNotMatch(text, /HIDDEN/);
+  assert.match(text, /check --api-key \[redacted\]/);
+  assert.equal(legacy.operations[0].target, command);
+});
+
+test("malformed provider diagnostics leave usable diagnostic messages intact", () => {
+  assert.equal(summarizeDiagnostics([null, false]), undefined);
+  assert.equal(summarizeDiagnostics("old"), undefined);
+  assert.deepEqual(summarizeDiagnostics([null, { type: "error", error: { message: 42 } }]), [{ type: "error" }]);
+  assert.deepEqual(summarizeCallDiagnostics([null, { diagnostics: "old" }, { diagnostics: [null], firstEventMs: 3000 },
+    { diagnostics: [null, { message: "retry", fallbackTransport: true }], firstEventMs: 50 }]),
+  { count: 1, fallbacks: 0, latestMessage: "retry", slowestFirstEventMs: 50 });
 });
 
 test("summarizeDiagnostics and summarizeCallDiagnostics compact transport diagnostics without stacks", () => {
@@ -1450,4 +1680,187 @@ test("workspace checks see empty directories, permission changes and retargeted 
   await unlink(link);
   await symlink("missing-B", link);
   assert.notEqual(await workspaceFingerprint(dir), oldLink);
+});
+
+test("clipping and progress previews preserve complete Unicode characters at both edges", () => {
+  assert.equal(clip("a🐱hello🐱b", 4), "a\n[… truncated …]\nb");
+  assert.equal(clipOneLine("a🐱hello", 3), "a…");
+  assert.equal(capStreamPreview("🐱" + "x".repeat(MAX_STREAM_PREVIEW_CHARS - 1)).isWellFormed(), true);
+});
+
+test("performance summaries aggregate repair rounds, failures and provider retries without double counting waits", async () => {
+  const { summarizePerformance } = await import("../src/workflow-state.ts");
+  const { performanceLines, workingMessage } = await import("../src/workflow.ts");
+  const details = {
+    startedAt: 100, durationMs: 10000,
+    timeline: [
+      { stage: "plan", startedAt: 100 }, { stage: "execute", startedAt: 1100 },
+      { stage: "review", startedAt: 4100 }, { stage: "execute", startedAt: 6100 },
+      { stage: "review", startedAt: 9100 },
+    ],
+    operations: [{ error: true }, { error: false }, { error: true, state: "interrupted" }],
+    callMetrics: [
+      { firstEventMs: 10, durationMs: 16 }, { stopReason: "error" }, { firstEventMs: 1500, retryAttempt: 1 },
+    ],
+  };
+  assert.deepEqual(summarizePerformance(details), {
+    stages: { plan: 1000, execute: 6000, review: 3000 }, retries: 1, failures: 1, slowestFirstEventMs: 1500,
+  });
+  const en = performanceLines(details, t("en")).join("\n");
+  assert.match(en, /Plan 1.0s · Execute 6.0s · Review 3.0s/);
+  assert.match(en, /1 failed tool call · 1 model retry · Slowest first event 1.5s/);
+  assert.match(performanceLines(details, t("zh")).join("\n"), /执行 6.0s.*验收 3.0s/);
+  assert.doesNotMatch(en, /Context trimmed/);
+  assert.match(performanceLines({ ...details, contextReduced: true }, t("en")).join("\n"), /Context trimmed/);
+  assert.deepEqual(performanceLines({ timeline: [{ stage: "plan" }] }), []);
+  const batch = { stage: "execute", operation: "read index.ts", batchProgress: { completed: 3, total: 12 } };
+  assert.match(workingMessage(batch, t("zh")), /已完成 3\/12/);
+  assert.match(workingMessage(batch, t("en")), /3\/12 completed/);
+});
+
+for (const git of [false, true]) {
+  test(`workspace digest cache validates unchanged files and catches same-size rewrites (${git ? "git" : "directory"})`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-orch-digest-cache-"));
+    t.after(() => rmSync(dir, {recursive: true, force: true}));
+    if (git && spawnSync("git", ["init", "-q"], {cwd: dir}).status !== 0) return t.skip("requires Git");
+    const file = join(dir, "note.txt");
+    writeFileSync(file, "first", {mode: 0o600});
+    const initial = statSync(file, {bigint: true});
+    const cache = new Map();
+    const fingerprint = () => workspaceFingerprint(dir, undefined, cache);
+    t.mock.timers.enable({ apis: ["Date"], now: Number(initial.ctimeNs / 1_000_000n) });
+    const first = await fingerprint();
+    assert.ok(first);
+    assert.equal(cache.size, 0, "a freshly changed file cannot populate the cache yet");
+    t.mock.timers.tick(1000);
+    assert.equal(await fingerprint(), first);
+    const cached = cache.get(file);
+    if (initial.ctimeNs % 1_000_000n !== 0n) {
+      assert.ok(cached);
+      assert.ok(!JSON.stringify(cached).includes("first"));
+    } else assert.equal(cache.size, 0);
+    assert.equal(await fingerprint(), first);
+    assert.equal(cache.get(file), cached);
+    writeFileSync(file, "other");
+    utimesSync(file, initial.atime, initial.mtime);
+    const changed = await fingerprint();
+    assert.notEqual(changed, first);
+    assert.equal(changed, await workspaceFingerprint(dir));
+    if (process.platform !== "win32") {
+      const { chmod, symlink, unlink } = await import("node:fs/promises");
+      await chmod(file, 0o700);
+      const mode = await fingerprint();
+      assert.notEqual(mode, changed);
+      assert.equal(mode, await workspaceFingerprint(dir));
+      writeFileSync(join(dir, "second.txt"), "other");
+      const link = join(dir, "alias");
+      await symlink("note.txt", link);
+      const before = await fingerprint();
+      await unlink(link);
+      await symlink("second.txt", link);
+      assert.notEqual(await fingerprint(), before);
+      assert.equal(cache.has(link), false);
+    }
+    rmSync(file);
+    assert.equal(await fingerprint(), await workspaceFingerprint(dir));
+  });
+}
+
+test("acceptance requires unambiguous checks, with at least one cited post-change verification", () => {
+  const plan = { kind: "work", criteria: ["Confirmed", "Confirmed"], steps: ["Update"] };
+  const evidence = [
+    { id: "E1", tool: "write", args: "{}", result: "done", revision: 1, error: false, mutated: true },
+    { id: "E2", tool: "read", args: "{}", result: "checked", revision: 1, error: false, mutated: false },
+  ];
+  const check = (criterion, ...evidence) => ({ criterion, evidence });
+  const accept = (...checks) => checkReview({ verdict: "accept", message: "Done", checks }, plan, evidence, 1);
+  assert.throws(() => accept(check("Confirmed", "E2")), /one check|distinct/i);
+  assert.throws(() => accept(check("C1", "E2"), check("C2", "E2"), check("C1", "E99")), /one check|extra/i);
+  assert.throws(() => accept(check("C1", "E1"), check("C2", "E1")), /cite.*E2/i);
+  assert.doesNotThrow(() => accept(check("C2", "E1"), check("C1", "E2")));
+});
+
+test("small reviewers see a labeled excerpt of top evidence even when the complete output cannot fit", () => {
+  const model = { id: "p", provider: "fixture", input: ["text"], contextWindow: 2048, maxTokens: 256 };
+  const history = [{ role: "user", content: "Verify the change.", timestamp: 0 }];
+  const observations = Array.from({ length: 200 }, (_, i) =>
+    `[E${i + 1}] read sample.txt (rev 2, ok)\nSTART${i + 1} ` + "测试".repeat(1900) + ` END${i + 1}`);
+  const ids = observations.map((_, i) => `E${i + 1} (read sample.txt)`);
+  const req = prepareRoleRequest(model, "SYS", [], history, "Verify", observations, createStageContextState(), 2048, ids);
+  const packet = req.context.messages.at(-1).content;
+  assert.match(packet, /\[E200\] read sample\.txt \(rev 2, ok\)\nSTART200 .*abbreviated.* END200/s);
+  assert.match(packet, /Current-revision valid evidence: .*E200/);
+  assert.ok(req.estimatedInput + req.maxTokens <= 2048 * 0.95);
+  assert.deepEqual([...req.intactEvidenceIds], []);
+});
+
+test("branch stats count each completed user request once, retain usage subsets, and mark missing prices", async () => {
+  const { branchStatsText, lastResult, summarizeBranch } = await import("../src/session-stats.ts");
+  const { getOrchestratorCompletions } = await import("../src/commands.ts");
+  const user = id => ({ type: "message", id, message: { role: "user", content: "PRIVATE_TASK" } });
+  const receipt = (id, status, price) => {
+    const roles = totals();
+    roles.planner.usage = {
+      ...emptyUsage(), input: 10, output: 5, imageOutput: 2, reasoning: 1, cacheRead: 85, totalTokens: 100,
+      cost: { ...emptyUsage().cost, total: price },
+    };
+    roles.executor.calls = 0;
+    return { type: "message", message: { role: "toolResult", toolCallId: id, toolName: "orchestrate_run",
+      content: [{ type: "text", text: "PRIVATE_REPORT" }],
+      details: { status, durationMs: 1000, repairRounds: status === "accepted" ? 1 : 0, totals: roles,
+        operations: [{ tool: "read", target: "PRIVATE_PATH", error: status === "partial" }], callMetrics: [{}, { retryAttempt: 1 }] } } };
+  };
+  const entries = [
+    user("u1"), receipt("a", "accepted", 0.1), receipt("replay", "accepted", 0.1),
+    user("u2"), receipt("b", "partial", 0), user("u3"), receipt("c", "steered", 0.1),
+    user("u4"), receipt("d", "answered", 0.1), user("u5"), receipt("e", "running", 2),
+    user("u6"), { type: "message", message: { role: "toolResult", toolName: "orchestrate_run", isError: true, details: {} } },
+    { type: "custom", customType: "ignored" },
+  ];
+  const stats = summarizeBranch(entries);
+  assert.equal(lastResult(entries).status, "answered");
+  assert.equal(stats.tasks, 4);
+  assert.equal(stats.tools, 4);
+  assert.equal(stats.failures, 1);
+  assert.equal(stats.repairs, 1);
+  assert.equal(stats.retries, 4);
+  assert.equal(stats.durationMs, 4000);
+  assert.equal(stats.usage.totalTokens, 400);
+  assert.equal(stats.usage.imageOutput, 8);
+  assert.equal(stats.usage.reasoning, 4);
+  assert.equal(stats.usage.cacheRead, 340);
+  assert.equal(stats.planner.unknownCost, true);
+  const en = branchStatsText(entries, t("en"));
+  assert.match(en, /Direct replies 1 · Accepted 1 · Not accepted 1 · Steered 1/);
+  assert.match(en, /Total · 4 calls · 400 tok/);
+  assert.match(en, /1 failed tool call/);
+  assert.match(en, /\$0.300 known \(some costs missing\)/);
+  assert.doesNotMatch(en, /PRIVATE|NaN/);
+  assert.match(branchStatsText(entries, t("zh")), /当前分支 · 4 次任务/);
+  assert.equal(getOrchestratorCompletions("stats", [])[0].value, "stats");
+  assert.equal(getOrchestratorCompletions("stats ", ["fixture/p"]), null);
+});
+
+test("unusable saved records cannot break the timeline, replace the last result or contaminate branch totals", async () => {
+  const { branchStatsText, lastResult } = await import("../src/session-stats.ts");
+  const wrap = (details, toolCallId) => ({ type: "message", message: { role: "toolResult", toolCallId, toolName: "orchestrate_run", details } });
+  const good = { status: "answered", totals: totals(), operations: [] };
+  const valid = wrap(good, "first");
+  const theme = { fg: (_, text) => text, bold: text => text };
+  const corrupted = [
+    { operations: [null] }, { timeline: [null] }, { timeline: [{ messages: "broken" }] }, { checks: [null] },
+    { durationMs: "bad" }, { repairRounds: -1 }, { callMetrics: [null] }, { criteria: [42] },
+    { totals: { planner: { calls: 1, usage: { cost: {} } }, executor: good.totals.executor } },
+    { totals: { ...good.totals, planner: { ...good.totals.planner, usage: { ...emptyUsage(), input: "7" } } } },
+  ];
+  for (const change of corrupted) {
+    const details = { ...good, status: "accepted", ...change };
+    const entries = [valid, wrap(details, "bad")];
+    assert.equal(lastResult(entries), good);
+    assert.equal(branchStatsText(entries), branchStatsText([valid]));
+    for (const expanded of [false, true]) {
+      const text = workflowView(details, { expanded }, theme, { isError: false, state: {} }).render(100).join("\n");
+      assert.equal(text, t().workflow.invalidReceipt);
+    }
+  }
 });

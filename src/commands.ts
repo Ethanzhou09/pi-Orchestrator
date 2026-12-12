@@ -1,27 +1,20 @@
 import { getSupportedThinkingLevels, type ModelThinkingLevel } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fuzzyFilter } from "@earendil-works/pi-tui";
-import { formatCost, formatDuration, formatTokens } from "./format.ts";
-import { getLocaleSetting, parseLocaleInput, resolveLanguage, setLocaleSetting, t, type LocaleSetting } from "./i18n.ts";
+import { formatDuration, formatTokens } from "./format.ts";
+import { getLocaleSetting, normalizeLanguage, parseLocaleInput, resolveLanguage, setLocaleSetting, t, type LocaleSetting } from "./i18n.ts";
 import { pickRoleModels } from "./picker.ts";
 import {
-  candidates, choice, loadStoredSettings, modelName, readStoredLocale, swapRoleChoices,
+  candidates, choice, loadProfile, loadStoredSettings, modelName, readStoredLocale, swapRoleChoices,
   type Profile, type Roles, type SettingsPatch, type StoredSettings,
 } from "./profile.ts";
 import type { ModelLimits } from "./provider.ts";
+import { branchStatsText, lastResult } from "./session-stats.ts";
 import { parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
-import { RUN_TOOL } from "./task-input.ts";
-import { summarizeCallDiagnostics, summarizeTotalsCacheHit, type FinishedDetails } from "./workflow-state.ts";
+import { summarizeCallDiagnostics, summarizeTotalsCacheHit, usageCostText, type Activity } from "./workflow-state.ts";
+import { liveUsage, performanceLines, workingMessage } from "./workflow.ts";
 
 export { parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
-
-function lastResult(branch: SessionEntry[]) {
-  for (const entry of branch.toReversed()) {
-    if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === RUN_TOOL) {
-      return entry.message.details as FinishedDetails | undefined;
-    }
-  }
-}
 
 export type RolePickSelection = {
   roles: Roles;
@@ -44,11 +37,12 @@ export async function chooseRoles(
 
   const prevLocale = getLocaleSetting();
   if (!ids.length && ctx.mode === "tui") {
-    const previous = await loadCurrentProfile(ctx).catch(() => undefined);
+    // Keep a valid role selected if its partner is no longer in this session's model scope.
+    const previous = await loadCurrentProfile(ctx).catch(() => loadStoredSettings().catch(() => undefined));
+    const initialLang = resolveLanguage(prevLocale);
     let pendingLocale: LocaleSetting | undefined;
     const picked = await pickRoleModels(ctx, options, previous, nextLang => {
-      pendingLocale = nextLang;
-      setLocaleSetting(nextLang);
+      pendingLocale = nextLang === initialLang ? undefined : nextLang;
     });
     if (!picked) {
       setLocaleSetting(prevLocale);
@@ -62,7 +56,7 @@ export async function chooseRoles(
     const label = role === "planner" ? m.ext.rolePlanner : m.ext.roleExecutor;
     const id = ids[i] ?? (ctx.hasUI && await ctx.ui.select(m.ext.selectModelTitle(label), names));
     if (!id) return;
-    const spec = choice(ctx, id, role);
+    const spec = choice(ctx, id, role, undefined, undefined, options);
     if (!ids.length && !ctx.scopedModels.find(s => modelName(s.model) === id)?.thinkingLevel) {
       const levels = getSupportedThinkingLevels(options.find(opt => modelName(opt) === id)!);
       if (levels.length > 1) {
@@ -76,12 +70,16 @@ export async function chooseRoles(
   return { roles, restoreLocale: () => setLocaleSetting(prevLocale) };
 }
 
+const standaloneCommands = new Set(["status", "stats", "swap", "help"]);
+
 export function getOrchestratorCompletions(argumentPrefix: string, cachedCandidates: string[]) {
   const m = t();
   const subcommands = [
     { value: "status", label: "status", description: m.ext.autocomplete.status },
+    { value: "stats", label: "stats", description: m.ext.autocomplete.stats },
     { value: "swap", label: "swap", description: m.ext.autocomplete.swap },
     { value: "config ", label: "config", description: m.ext.autocomplete.config },
+    { value: "help", label: "help", description: m.ext.autocomplete.help },
   ];
   const parts = argumentPrefix.split(/\s+/);
   if (parts.length <= 1) {
@@ -107,7 +105,7 @@ export function getOrchestratorCompletions(argumentPrefix: string, cachedCandida
     }
     return null;
   }
-  if (parts.length === 2 && !["status", "swap"].includes(parts[0])) {
+  if (parts.length === 2 && !standaloneCommands.has(parts[0])) {
     const q = parts[1] ?? "";
     const prefix = parts[0] + " ";
     const items = cachedCandidates.map(name => ({ value: prefix + name, label: name, description: m.ext.autocomplete.pickExecutor }));
@@ -125,35 +123,84 @@ export type OrchestratorCommandDeps = {
   updateLimits: (ctx: ExtensionContext, config: Profile) => ModelLimits;
   syncIdleStatus: (ctx: ExtensionContext, config?: Profile) => void;
   setLastConfig: (config: Profile) => void;
+  getActivity: () => Activity | undefined;
+  getRoleOverrides: () => string[];
   getCachedCandidates: () => string[];
   setCachedCandidates: (names: string[]) => void;
 };
 
+function languageNotice(saved?: LocaleSetting) {
+  const override = normalizeLanguage(process.env.PI_ORCHESTRATOR_LANG);
+  return override && saved && saved !== override ? t().ext.languageOverride(override) : "";
+}
+
+function helpText(m = t()) {
+  const labels = m.ext.autocomplete;
+  return [
+    "/orchestrator · " + m.picker.blockedMessage,
+    "/orchestrator <provider/model> <provider/model> · " + m.picker.plannerRole + " → " + m.picker.executorRole,
+    ...(["status", "stats", "swap", "config"] as const).map(name => "/orchestrator " + name + " · " + labels[name]),
+    m.ext.configUsage,
+  ].join("\n");
+}
+
 async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps) {
-  const current = await deps.loadAndApplyProfile(ctx);
+  let current: Profile | undefined;
+  let issue: string | undefined;
+  try {
+    current = await deps.loadAndApplyProfile(ctx);
+  } catch (error) {
+    issue = error instanceof Error ? error.message : String(error);
+  }
   const m = t();
-  deps.setLastConfig(current);
-  const details = lastResult(ctx.sessionManager.getBranch());
-  const roleInfo = (spec: Profile["planner"]) => {
-    const cw = ctx.modelRegistry.find(spec.provider, spec.id)!.contextWindow;
-    return `${modelName(spec)} (${spec.thinkingLevel}) · ${formatTokens(cw)} tokens`;
-  };
-  const limits = deps.updateLimits(ctx, current);
-  const lines = [
-    m.ext.statusHeader(deps.isEntrySelected(ctx.model) ? m.ext.statusActive : m.ext.statusInactive),
-    m.ext.statusPlanner(roleInfo(current.planner)),
-    m.ext.statusExecutor(roleInfo(current.executor)),
-    m.ext.statusShared(formatTokens(limits.contextWindow), current.maxRepairRounds, current.deadlineSeconds, current.locale, resolveLanguage(current.locale)),
-  ];
+  const activity = deps.getActivity();
+  const details = activity ?? lastResult(ctx.sessionManager.getBranch());
+  const lines: string[] = [];
+  if (current) {
+    deps.setLastConfig(current);
+    const roleInfo = (spec: Profile["planner"]) => {
+      const cw = ctx.modelRegistry.find(spec.provider, spec.id)!.contextWindow;
+      return `${modelName(spec)} (${spec.thinkingLevel}) · ${formatTokens(cw)} tokens`;
+    };
+    const limits = deps.updateLimits(ctx, current);
+    lines.push(
+      m.ext.statusHeader(deps.isEntrySelected(ctx.model) ? m.ext.statusActive : m.ext.statusInactive),
+      m.ext.statusPlanner(roleInfo(current.planner)),
+      m.ext.statusExecutor(roleInfo(current.executor)),
+      m.ext.statusShared(formatTokens(limits.contextWindow), current.maxRepairRounds, current.deadlineSeconds, current.locale, resolveLanguage(current.locale)),
+    );
+  } else {
+    const names = candidates(ctx).map(modelName).sort();
+    deps.setCachedCandidates(names);
+    lines.push(m.ext.statusHeader(m.ext.statusNeedsSetup), issue ?? m.profile.missingProfile);
+    lines.push(names.length ? m.ext.statusAvailable(names.length) : m.ext.noAvailableModels);
+  }
+  const flags = deps.getRoleOverrides();
+  if (flags.length) lines.push(m.ext.roleOverrides(flags.join(" ")));
+  const language = languageNotice(current?.locale);
+  if (language) lines.push(language);
   if (details?.totals) {
-    const statusText = m.ext.statusNames[details.status] ?? details.status;
-    const dur = details.durationMs !== undefined ? " · " + formatDuration(details.durationMs) : "";
-    lines.push(m.ext.statusLastTask(statusText, dur));
+    if (details.status === "running") {
+      lines.push([m.workflow.currentTask, formatDuration(Date.now() - details.startedAt), workingMessage(details, m)].join(" · "));
+      const usage = liveUsage(details, m);
+      const operations = (details.operationOffset ?? 0) + details.operations.length;
+      if (operations) usage.push(m.workflow.toolCallsCount(operations));
+      if (usage.length) lines.push("  " + usage.join(" · "));
+    } else {
+      const statusText = m.ext.statusNames[details.status] ?? details.status;
+      const dur = details.durationMs !== undefined ? " · " + formatDuration(details.durationMs) : "";
+      lines.push(m.ext.statusLastTask(statusText, dur));
+      for (const line of performanceLines(details, m)) lines.push("  " + line);
+    }
     for (const [label, roleTotals] of [
       [m.ext.statusRolePlanner, details.totals.planner],
       [m.ext.statusRoleExecutor, details.totals.executor],
     ] as const) {
-      const cost = formatCost(roleTotals.usage.cost.total) || m.ext.statusUnknownCost;
+      if (!roleTotals.calls) {
+        lines.push("  " + label + " " + roleTotals.model + " · " + m.workflow.unused);
+        continue;
+      }
+      const cost = usageCostText([roleTotals], m);
       lines.push(m.ext.statusRoleRow(
         label,
         roleTotals.model,
@@ -169,26 +216,33 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
     if (overall) {
       lines.push("  " + m.workflow.cacheHitRate(overall.percent, formatTokens(overall.cacheRead), formatTokens(overall.totalInput)));
     }
-    const diag = summarizeCallDiagnostics(details.callMetrics);
+    const diag = details.status !== "running" ? summarizeCallDiagnostics(details.callMetrics) : undefined;
     if (diag) {
       const firstEvent = diag.slowestFirstEventMs !== undefined ? formatDuration(diag.slowestFirstEventMs) : undefined;
       lines.push("  " + m.workflow.transportDiagnostics(diag.count, diag.fallbacks, diag.fallbackTransport, firstEvent, diag.latestMessage));
     }
   }
-  ctx.ui.notify(lines.join("\n"), "info");
+  ctx.ui.notify(lines.join("\n"), current ? "info" : "warning");
+}
+
+function pairingNotice(deps: OrchestratorCommandDeps, updated: Profile, message: string) {
+  const flags = deps.getRoleOverrides();
+  if (!flags.length) return message;
+  const m = t().ext;
+  return [message, m.roleOverrides(flags.join(" ")), m.effectivePair(modelName(updated.planner), modelName(updated.executor))].join("\n");
 }
 
 async function handleSwap(ctx: ExtensionContext, deps: OrchestratorCommandDeps) {
-  let m = t();
+  const m = t();
   if (!ctx.isIdle()) throw new Error(m.ext.waitIdleSwap);
-  const current = await deps.loadAndApplyProfile(ctx);
-  m = t();
+  // /swap updates the saved pair. Process-only overrides must never replace a stored role.
+  const current = await loadProfile(ctx);
   const swapped = swapRoleChoices(ctx, current);
   await deps.saveAndApplyProfile(swapped);
   const updated = await deps.loadAndApplyProfile(ctx);
   deps.updateLimits(ctx, updated);
   deps.syncIdleStatus(ctx, updated);
-  ctx.ui.notify(m.ext.swappedNotify(modelName(updated.planner), modelName(updated.executor)), "info");
+  ctx.ui.notify(pairingNotice(deps, updated, m.ext.swappedNotify(modelName(swapped.planner), modelName(swapped.executor))), "info");
 }
 
 async function promptInteractiveConfig(ctx: ExtensionContext): Promise<SettingsPatch | undefined> {
@@ -233,13 +287,13 @@ async function handleConfig(tokens: string[], ctx: ExtensionContext, deps: Orche
   if (patch.locale !== undefined) parts.push(m.ext.langLabel(patch.locale));
   if (patch.maxRepairRounds !== undefined) parts.push(m.ext.repairLabel(patch.maxRepairRounds));
   if (patch.deadlineSeconds !== undefined) parts.push(m.ext.timeoutLabel(patch.deadlineSeconds));
-  ctx.ui.notify(m.ext.configUpdated(parts), "info");
+  ctx.ui.notify([m.ext.configUpdated(parts), languageNotice(patch.locale)].filter(Boolean).join("\n"), "info");
 }
 
 async function handleSelectRoles(pi: ExtensionAPI, tokens: string[], ctx: ExtensionContext, deps: OrchestratorCommandDeps) {
   let m = t();
   if (!ctx.isIdle()) throw new Error(m.ext.waitIdleChange);
-  const picked = await chooseRoles(ctx, tokens, deps.loadAndApplyProfile, deps.setCachedCandidates);
+  const picked = await chooseRoles(ctx, tokens, loadProfile, deps.setCachedCandidates);
   if (!picked) return;
   try {
     await deps.saveAndApplyProfile(picked.roles, picked.locale ? { locale: picked.locale } : undefined);
@@ -253,7 +307,9 @@ async function handleSelectRoles(pi: ExtensionAPI, tokens: string[], ctx: Extens
   const entry = ctx.modelRegistry.find(deps.entryId, deps.entryId);
   if (!entry || !await pi.setModel(entry)) throw new Error(m.ext.enableFailed);
   deps.syncIdleStatus(ctx, updated);
-  ctx.ui.notify(m.ext.enabledNotify(modelName(picked.roles.planner), modelName(picked.roles.executor)), "info");
+  const label = deps.getRoleOverrides().length ? m.ext.savedPair : m.ext.enabledNotify;
+  const notice = pairingNotice(deps, updated, label(modelName(picked.roles.planner), modelName(picked.roles.executor)));
+  ctx.ui.notify([notice, languageNotice(picked.locale)].filter(Boolean).join("\n"), "info");
 }
 
 export function registerOrchestratorCommand(pi: ExtensionAPI, deps: OrchestratorCommandDeps) {
@@ -267,7 +323,10 @@ export function registerOrchestratorCommand(pi: ExtensionAPI, deps: Orchestrator
         setLocaleSetting(await readStoredLocale());
         const trimmed = args.trim();
         const tokens = trimmed ? trimmed.split(/\s+/) : [];
+        if (tokens.length > 1 && standaloneCommands.has(tokens[0])) throw new Error(t().ext.usageError);
+        if (tokens[0] === "help") return ctx.ui.notify(helpText(), "info");
         if (tokens[0] === "status") return await handleStatus(ctx, deps);
+        if (tokens[0] === "stats") return ctx.ui.notify(branchStatsText(ctx.sessionManager.getBranch()), "info");
         if (tokens[0] === "swap") return await handleSwap(ctx, deps);
         if (tokens[0] === "config") return await handleConfig(tokens, ctx, deps);
         return await handleSelectRoles(pi, tokens, ctx, deps);

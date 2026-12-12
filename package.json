@@ -19,7 +19,7 @@
     "url": "https://github.com/Ethanzhou09/pi-Orchestrator/issues"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.19.0"
   },
   "files": [
     "src",
@@ -34,7 +34,13 @@
     ]
   },
   "scripts": {
-    "test": "node --test test/unit.test.mjs test/long-run.test.mjs test/orchestrator.test.mjs"
+    "benchmark": "node test/benchmark.mjs",
+    "test": "node --test test/*.test.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "~5.9.3"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "^1.6.1",

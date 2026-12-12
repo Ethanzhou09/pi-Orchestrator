@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
-  cleanupSessionResources, isContextOverflow, validateToolArguments,
+  cleanupSessionResources, validateToolArguments,
   type Api, type AssistantMessage, type Message, type Model, type ImageContent, type TextContent, type ToolCall,
 } from "@earendil-works/pi-ai";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { reportTool, reviewTool, type DirectAnswer, type Plan, type Review, type WorkReport } from "./contracts.ts";
 import { appendStageExchange, createStageContextState, prepareRoleRequest, type StageContextState } from "./context.ts";
+import { diagnosticText, modelFailure } from "./diagnostics.ts";
 import { formatEvidenceHeader } from "./evidence-checks.ts";
 import { ReadLoopTracker, type EvidenceLedger, type RecordedResult } from "./evidence.ts";
 import { READ_TOOLS } from "./host-tools.ts";
@@ -14,10 +15,9 @@ import { capturePlanReadVersions, type PlanReadRecord, type PreparedPlanTurn } f
 import { modelName, type Profile, type Role } from "./profile.ts";
 import { buildStageConfig, validatePlanDecision, type PlanStageConfig } from "./stage-config.ts";
 import { StageLoopGuard } from "./stage-loop-guard.ts";
-import { interruptedCommandPageKey, interruptedCommandReminder, readInterruptedCommand, readInterruptedCommandTool } from "./steering.ts";
 import type { TaskSnapshot } from "./task-input.ts";
 import type { HostStreamOptions, ResolvedSessionId } from "./transport.ts";
-import type { BudgetInfo, CallMetric, LiveActivity, Totals } from "./workflow-state.ts";
+import type { BatchProgress, BudgetInfo, CallMetric, LiveActivity, Totals } from "./workflow-state.ts";
 
 export type StageRuntime = {
   ctx: Pick<ExtensionToolContext, "cwd" | "tools" | "modelRegistry" | "executeTool">;
@@ -42,8 +42,8 @@ type PlanStage = {
   config: PlanStageConfig;
   preparedTurn?: Pick<PreparedPlanTurn, "contextState" | "priorValidReadIds">;
 };
-type ExecuteStage = { kind: "execute"; handoff: string };
-type ReviewStage = { kind: "review"; handoff: string; plan: Plan };
+type ExecuteStage = { kind: "execute"; handoff: string; workerReport?: string };
+type ReviewStage = { kind: "review"; handoff: string; plan: Plan; workerReport: string };
 
 export type PlanStageResult = ({ plan: Plan } | DirectAnswer) & {
   response: AssistantMessage;
@@ -66,27 +66,29 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
   const config = stage.kind === "plan" ? stage.config : buildStageConfig(ctx, profile, snapshot, readOnlyTools, stage.kind);
   const preparedTurn = stage.kind === "plan" ? stage.preparedTurn : undefined;
   const {
-    kind, role, thinkingLevel, model, isReadAllowed, interruptedCommand, allowedHostToolNames,
+    kind, role, thinkingLevel, model, isReadAllowed, steering, allowedHostToolNames,
     availableHostToolNames, control, completionTools, tools, systemPrompt, labels,
   } = config;
   let handoff = stage.handoff;
   // The short reference is part of the required packet, not optional history that can be dropped.
-  if (interruptedCommand) handoff += "\n" + interruptedCommandReminder(interruptedCommand);
+  if (steering) handoff += "\n" + steering.reminder;
 
   const { observations, validIndex: evidenceIndex } = ledger.observationsForStage(stage.kind, stage.kind === "review" ? stage.plan.criteria : undefined);
   const phase = labels.phases[kind];
   const readTracker = new ReadLoopTracker();
+  let operationStartedAt: number;
   const toolExecution = {
     ctx, signal, readTracker,
     nodeIndex: runtime.currentNodeIndex(),
     acceptsImages: model.input.includes("image"),
-    onStart: (operation: string, operationDetail?: string) =>
-      runtime.publish({ operation, operationDetail, operationStartedAt: Date.now() }),
+    onStart: (operation: string, operationDetail?: string, batchProgress?: BatchProgress) => {
+      if (!batchProgress?.completed) operationStartedAt = Date.now();
+      runtime.publish({ operation, operationDetail, operationStartedAt, batchProgress });
+    },
   };
   const completionNames = completionTools.map(tool => tool.name);
   const completionChoices = completionNames.join(" or ");
   const isCompletion = (call: ToolCall) => completionNames.includes(call.name);
-  const isCommandLookup = (call: ToolCall) => interruptedCommand && call.name === readInterruptedCommandTool.name;
   const contextState = preparedTurn?.contextState ?? createStageContextState();
   const planReads: PlanReadRecord[] = [];
   const loopGuard = new StageLoopGuard();
@@ -100,7 +102,7 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
   let totalCorrections = 0;
   let attemptedAction = false;
   let stageCallIndex = 0;
-  // Interrupted-command slices are pure lookups: they never enter the evidence ledger or `results`.
+  // Recovery pages never enter the current evidence ledger.
   // Track the delivered page itself so an idle repeat can be told apart from a needed re-read.
   const lookupPages = new Map<string, Message>();
 
@@ -124,10 +126,11 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
         contextState,
         window,
         evidenceIndex,
+        stage.kind === "plan" ? undefined : stage.workerReport,
       );
       const visibleEvidenceIds = request.intactEvidenceIds;
       // Page text stays usable only while the exact message carrying it survives packing.
-      const visibleMessages = interruptedCommand ? new Set<Message>(request.context.messages) : undefined;
+      const visibleMessages = steering?.lookups.size ? new Set<Message>(request.context.messages) : undefined;
       if (visibleMessages) {
         for (const [key, page] of lookupPages) if (!visibleMessages.has(page)) lookupPages.delete(key);
       }
@@ -135,7 +138,10 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
       const activePriorValidReadIds = preparedTurn?.priorValidReadIds.size
         ? new Set([...preparedTurn.priorValidReadIds].filter(id => visibleEvidenceIds.has(id)))
         : undefined;
-      runtime.setBudget({ model: modelName(model), estimatedInput: request.estimatedInput, contextWindow: window });
+      runtime.setBudget({
+        model: modelName(model), estimatedInput: request.estimatedInput, contextWindow: window,
+        ...(request.contextReduced ? { contextReduced: true } : {}),
+      });
       runtime.progress(labels.budgetProgress(phase, modelName(model), request.estimatedInput, window));
 
       const response = await requestStageModel({
@@ -151,25 +157,25 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
       });
 
       // Providers tokenize differently. Shrink window up to twice on a confirmed overflow before running any tool.
-      if (response.stopReason === "error" && overflowRetries < 2 && isContextOverflow(response, window)) {
+      // Only confirmed context overflows return an error response from requestStageModel.
+      if (response.stopReason === "error") {
+        if (overflowRetries >= 2) throw modelFailure(modelName(model), kind, "overflow");
         overflowRetries++;
         window = Math.floor(model.contextWindow * (overflowRetries === 1 ? 0.75 : 0.55));
         continue;
-      }
-      if (response.stopReason !== "stop" && response.stopReason !== "toolUse") {
-        throw new Error(modelName(model) + " (" + kind + "): " + (response.errorMessage || response.stopReason));
       }
 
       const messages: Message[] = [response];
       const batch = response.content.filter((c): c is ToolCall => c.type === "toolCall");
       let validationIssue: string | undefined;
+      let rejectedTool: string = control.name;
       if (!batch.length) {
         validationIssue = labels.plainTextIssue;
         messages.push(userMessage("Submit the required tool call: " + completionChoices + ". Plain text is private and cannot complete this stage."));
       }
 
       const mixedCompletion = batch.length > 1 && batch.some(isCompletion);
-      if (stage.kind === "plan" && batch.some(b => !isCompletion(b) && !isCommandLookup(b) && !allowedHostToolNames.has(b.name) && availableHostToolNames.has(b.name))) {
+      if (stage.kind === "plan" && batch.some(b => !isCompletion(b) && !steering?.lookups.has(b.name) && !allowedHostToolNames.has(b.name) && availableHostToolNames.has(b.name))) {
         attemptedAction = true;
       }
 
@@ -224,12 +230,15 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
                 return review;
               }
               const report: WorkReport = validateToolArguments(reportTool, toolCall);
+              if (!report.summary.trim()) throw new Error("Provide a non-empty work summary with evidence and any blockers.");
               return report;
             }
             if (closeStage) throw new Error("Conclude this stage with " + completionChoices + ".");
-            if (interruptedCommand && isCommandLookup(toolCall)) {
-              content = [{ type: "text", text: readInterruptedCommand(interruptedCommand, toolCall) }];
-              lookupPageKey = interruptedCommandPageKey(toolCall);
+            const lookup = steering?.lookups.get(toolCall.name);
+            if (lookup) {
+              const page = lookup.read(toolCall);
+              content = [{ type: "text", text: page.text }];
+              lookupPageKey = toolCall.name + ":" + page.key;
             } else {
               if (!allowedHostToolNames.has(toolCall.name)) {
                 throw new Error("Tool unavailable for this role: " + toolCall.name);
@@ -246,6 +255,7 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
           } catch (e) {
             signal.throwIfAborted();
             isError = true;
+            rejectedTool = toolCall.name;
             validationIssue = e instanceof Error ? e.message : String(e);
             content = [{ type: "text", text: validationIssue }];
           }
@@ -277,12 +287,16 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
         consecutiveCorrections++;
         totalCorrections++;
         if (consecutiveCorrections > 2 || totalCorrections > 6) {
-          throw new Error(labels.validationFailed(control.name, validationIssue.split("\n")[0].slice(0, 240)));
+          throw new Error(labels.validationFailed(diagnosticText(rejectedTool, 80), diagnosticText(validationIssue.split("\n", 1)[0], 240)));
         }
       } else {
         consecutiveCorrections = 0;
       }
-      appendStageExchange(contextState, messages, results.map(r => formatEvidenceHeader(r.record)));
+      let folded: Map<string, string> | undefined;
+      for (const { foldedFrom, record } of results) {
+        if (foldedFrom) (folded ??= new Map()).set(record.id, foldedFrom);
+      }
+      appendStageExchange(contextState, messages, results.map(r => formatEvidenceHeader(r.record)), folded);
     }
   } finally {
     if (ephemeralSession) cleanupSessionResources(stageSessionId);

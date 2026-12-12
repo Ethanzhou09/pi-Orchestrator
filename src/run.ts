@@ -8,7 +8,7 @@ import { buildStageConfig } from "./stage-config.ts";
 import { runStage, type PlanStageResult, type StageRuntime } from "./stage-runner.ts";
 import type { TaskSnapshot } from "./task-input.ts";
 import {
-  capStreamPreview, cloneTotals, emptyUsage, isSteerAbort, sumUsage,
+  capStreamPreview, cloneTotals, emptyUsage, isSteerAbort, previewHandoff, sumUsage,
   type Activity, type BudgetInfo, type CallMetric, type FinishedDetails, type LiveActivity, type Milestone, type Stage, type Totals,
 } from "./workflow-state.ts";
 
@@ -18,6 +18,10 @@ export type RunTaskOptions = Pick<StageRuntime, "hostStreamOptions" | "resolveSe
   plannerThread?: PlannerThread;
   hostSessionId?: string;
 };
+
+// Serializing the entire ledger on every JSON/RPC event costs O(n²) over a run.
+// The local TUI can expand the full in-memory list while a task is still running.
+export const LIVE_OPERATION_LIMIT = 32;
 
 export async function runTask(
   ctx: ExtensionToolContext,
@@ -31,6 +35,7 @@ export async function runTask(
 ) {
   const m = t();
   const startedAt = Date.now();
+  const liveLimit = ctx.mode === "tui" ? undefined : LIVE_OPERATION_LIMIT;
   const totals: Totals = {
     planner: { model: modelName(profile.planner), calls: 0, usage: emptyUsage() },
     executor: { model: modelName(profile.executor), calls: 0, usage: emptyUsage() },
@@ -38,28 +43,36 @@ export async function runTask(
   let repairRound = 0;
   let currentCriteria: string[] | undefined;
   let currentBudget: BudgetInfo | undefined;
+  let contextReduced = false;
   let ledger = new EvidenceLedger();
   const callMetrics: CallMetric[] = [];
   const timeline: Milestone[] = [];
+  let preview: ReturnType<typeof previewHandoff>;
   let currentStage: Stage = "plan";
   let liveActivity: LiveActivity = {};
   let committed = false;
   let planSignature: PlannerThreadSignatureBase | undefined;
+  let preparedTurn: PreparedPlanTurn | undefined;
   let planDecision: PlanStageResult | undefined;
   let lastReportSummary = "";
 
   function publish(activity: LiveActivity = {}) {
     liveActivity = activity;
+    const operations = ledger.operationsSnapshot(liveLimit);
+    const operationOffset = ledger.operations.length - operations.length;
+    const criteria = preview?.criteria ?? currentCriteria;
     onActivity({
       status: "running",
       stage: currentStage,
-      timeline: [...timeline],
-      operations: ledger.operationsSnapshot(),
+      timeline: [...(preview?.timeline ?? timeline)],
+      ...(preview ? { handoffReduced: true } : {}),
+      operations,
+      ...(operationOffset ? { operationOffset } : {}),
       nodeOperationCounts: ledger.nodeOperationCountsSnapshot(),
       ...activity,
       startedAt,
       totals: cloneTotals(totals),
-      criteria: currentCriteria ? [...currentCriteria] : undefined,
+      criteria: criteria ? [...criteria] : undefined,
       repairRound,
       currentBudget,
     });
@@ -68,8 +81,14 @@ export async function runTask(
   function enter(stage: Stage, title: string, messages: string[] = []) {
     currentStage = stage;
     currentBudget = undefined;
-    timeline.push({ stage, title, model: modelName(stage === "execute" ? profile.executor : profile.planner), messages });
+    timeline.push({
+      stage, title, model: modelName(stage === "execute" ? profile.executor : profile.planner), messages,
+      startedAt: timeline.length ? Date.now() : startedAt,
+    });
+    // Send full handoffs at each transition. Precompute compact copies for subsequent updates.
+    preview = undefined;
     publish();
+    if (liveLimit !== undefined) preview = previewHandoff(timeline, currentCriteria);
   }
 
   function finish(
@@ -91,6 +110,7 @@ export async function runTask(
       durationMs: Math.max(0, Date.now() - startedAt),
       criteria: currentCriteria,
       repairRounds: repairRound,
+      ...(contextReduced ? { contextReduced: true } : {}),
       callMetrics,
       ...extra,
     };
@@ -108,6 +128,7 @@ export async function runTask(
     if (
       !options.plannerThread ||
       !planSignature ||
+      !preparedTurn ||
       !planDecision ||
       !planDecision.reusable ||
       signal.aborted ||
@@ -117,7 +138,7 @@ export async function runTask(
     }
     options.plannerThread.commitTurn({
       signature: planSignature,
-      publicHistory: snapshot.history,
+      historyHashes: preparedTurn.historyHashes,
       finalText,
       contextState: planDecision.contextState,
       nextEvidenceId: ledger.nextEvidenceId,
@@ -155,11 +176,15 @@ export async function runTask(
       publish(liveActivity);
     }
   }, 2000);
-  heartbeat.unref();
+  // AbortSignal.timeout() does not keep Node alive. A headless run with a
+  // pending provider promise still needs to deliver its configured timeout.
+  const stopHeartbeat = () => clearInterval(heartbeat);
+  if (profile.deadlineSeconds > 0 && !signal.aborted) {
+    signal.addEventListener("abort", stopHeartbeat, { once: true });
+  } else heartbeat.unref();
   try {
     enter("plan", m.run.titles.plan);
     const planConfig = buildStageConfig(ctx, profile, snapshot, readOnlyTools, "plan");
-    let preparedTurn: PreparedPlanTurn | undefined;
     if (options.plannerThread) {
       planSignature = {
         hostSessionId: options.hostSessionId,
@@ -190,7 +215,10 @@ export async function runTask(
       recordMetric: metric => callMetrics.push(metric),
       ledger,
       currentNodeIndex: () => timeline.length - 1,
-      setBudget: budget => { currentBudget = budget; },
+      setBudget: budget => {
+        currentBudget = budget;
+        if (budget.contextReduced) contextReduced = true;
+      },
       progress,
       publish,
     };
@@ -214,18 +242,20 @@ export async function runTask(
     enter("execute", m.run.titles.execute, plan.steps);
     for (let round = 0; round <= profile.maxRepairRounds; round++) {
       repairRound = round;
-      const report = await runStage(runtime, { kind: "execute", handoff: planHandoff + feedback });
+      const report = await runStage(runtime, {
+        kind: "execute", handoff: planHandoff + feedback, workerReport: lastReportSummary || undefined,
+      });
       lastReportSummary = report.summary;
       enter("review", m.run.titles.review, [report.summary]);
 
       const review = await runStage(runtime, {
         kind: "review",
         plan,
+        workerReport: report.summary,
         handoff: planHandoff +
-          "\nWorker report:\n" + clip(report.summary, 6000) +
           "\nModified operations: " + ledger.modifiedSummary() +
           (commands ? "\nObserved evidence for required commands (by binding number):\n" + ledger.requiredCommandEvidence(bindings) : "") +
-          "\nObserved tool evidence (current revision " + ledger.revision + "):",
+          "\nCurrent workspace revision: " + ledger.revision,
       });
       if (review.verdict === "accept") {
         commitIfEligible(
@@ -241,11 +271,12 @@ export async function runTask(
         return finish("accepted", review.message, { checks: review.checks, verdict: review.verdict });
       }
       if (review.verdict === "blocked" || round === profile.maxRepairRounds) {
-        return partial(review.message, { checks: review.checks, verdict: review.verdict });
+        const reason = review.verdict === "revise" ? [m.run.maxRepairsReached, review.message].join(" ") : review.message;
+        return partial(reason, { checks: review.checks, verdict: review.verdict });
       }
       repairRound = round + 1;
       enter("execute", m.run.titles.repair, [review.message]);
-      feedback = "\nLast attempt:\n" + report.summary + "\nRequired repairs:\n" + review.message;
+      feedback = "\nRequired repairs:\n" + review.message;
     }
     throw new Error(m.run.maxRepairsReached);
   } catch (e) {
@@ -260,9 +291,10 @@ export async function runTask(
       if ((reason as Error | undefined)?.name !== "TimeoutError") throw e;
       return partial(m.run.timedOut);
     }
-    return partial((e as Error).message);
+    return partial(e instanceof Error ? e.message : String(e));
   } finally {
-    clearInterval(heartbeat);
+    stopHeartbeat();
+    signal.removeEventListener("abort", stopHeartbeat);
     if (!committed) options.plannerThread?.invalidate();
   }
 }

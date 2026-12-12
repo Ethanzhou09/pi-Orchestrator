@@ -48,6 +48,7 @@ export async function capturePlanReadVersions(calls: readonly ToolCall[], cwd: s
 
 export type PreparedPlanTurn = {
   continued: boolean;
+  historyHashes: readonly string[];
   contextState: StageContextState;
   startEvidenceId: number;
   priorValidReadIds: Set<string>;
@@ -56,7 +57,6 @@ export type PreparedPlanTurn = {
 
 export type CommitPlanTurnParams = {
   signature: PlannerThreadSignatureBase;
-  publicHistory: readonly Message[];
   finalText: string;
   contextState: StageContextState;
   nextEvidenceId: number;
@@ -65,7 +65,7 @@ export type CommitPlanTurnParams = {
   completionResult: string;
   planReads: readonly PlanReadRecord[];
   cwd: string;
-};
+} & (Pick<PreparedPlanTurn, "historyHashes"> | { publicHistory: readonly Message[] });
 
 type TrackedFileEntry = {
   fullPath: string;
@@ -113,9 +113,9 @@ export function hashPublicAssistantText(text: string): string {
 function signatureMatches(
   stored: PlannerThreadSignature,
   next: PlannerThreadSignatureBase,
-  publicHistory: readonly Message[],
+  historyHashes: readonly string[],
 ): boolean {
-  if (publicHistory.length < 1) return false;
+  if (historyHashes.length !== stored.expectedPublicHistoryHashes.length + 1) return false;
   if (
     stored.hostSessionId !== next.hostSessionId ||
     stored.cwd !== next.cwd ||
@@ -126,12 +126,7 @@ function signatureMatches(
   ) {
     return false;
   }
-  const actualPrior = publicHistory.slice(0, -1);
-  if (actualPrior.length !== stored.expectedPublicHistoryHashes.length) return false;
-  for (let i = 0; i < actualPrior.length; i++) {
-    if (hashPublicMessage(actualPrior[i]) !== stored.expectedPublicHistoryHashes[i]) return false;
-  }
-  return true;
+  return stored.expectedPublicHistoryHashes.every((hash, i) => hash === historyHashes[i]);
 }
 
 /**
@@ -167,10 +162,15 @@ export class PlannerThread {
     cwd: string;
     signal?: AbortSignal;
   }): Promise<PreparedPlanTurn> {
-    if (!this.#signature || !this.#contextState || !signatureMatches(this.#signature, params.signature, params.publicHistory)) {
+    params.signal?.throwIfAborted();
+    // Verify the actual transcript anew each turn. Commit the same snapshot
+    // without hashing older messages and image payloads a second time.
+    const historyHashes = params.publicHistory.map(hashPublicMessage);
+    if (!this.#signature || !this.#contextState || !signatureMatches(this.#signature, params.signature, historyHashes)) {
       this.invalidate();
       return {
         continued: false,
+        historyHashes,
         contextState: createStageContextState(),
         startEvidenceId: 1,
         priorValidReadIds: new Set(),
@@ -212,6 +212,7 @@ export class PlannerThread {
 
     return {
       continued: true,
+      historyHashes,
       contextState: this.#contextState,
       startEvidenceId: this.#nextEvidenceId,
       priorValidReadIds,
@@ -277,12 +278,10 @@ export class PlannerThread {
 
     this.#contextState = params.contextState;
     this.#nextEvidenceId = params.nextEvidenceId;
+    const hashes = "historyHashes" in params ? params.historyHashes : params.publicHistory.map(hashPublicMessage);
     this.#signature = {
       ...params.signature,
-      expectedPublicHistoryHashes: [
-        ...params.publicHistory.map(hashPublicMessage),
-        hashPublicAssistantText(params.finalText),
-      ],
+      expectedPublicHistoryHashes: [...hashes, hashPublicAssistantText(params.finalText)],
     };
   }
 }

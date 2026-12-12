@@ -1,0 +1,27 @@
+# Split-terminal picker. Pasting the executor ID should not save until Enter.
+set timeout 8
+set stty_init "rows 16 columns 46"
+log_user 0
+proc see {pattern} {
+    expect {
+        -re $pattern {return}
+        timeout {puts stderr "Timed out waiting for $pattern"; exit 1}
+        eof {puts stderr "Pi exited while waiting for $pattern"; exit 1}
+    }
+}
+set root [lindex $argv 0]
+spawn -noecho pi -na -ne -ns -np -nc --no-mcp --no-session -e $root -e [file join $root test models.ts] --model fixture-p/p
+see {fixture-p}
+send -- "/orchestrator"
+after 80
+send -- "\r"
+see {▸ 规划/验收}
+send -- "\033\[Z"
+see {思考 medium}
+send -- "\033\[C"
+see {▸ 执行}
+send -- "\033\[200~fixture-e/e\033\[201~"
+see {→ fixture-e/e}
+send -- "\r"
+see {已启用 Orchestrator}
+send -- "\004"

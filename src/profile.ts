@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { clampThinkingLevel, getSupportedThinkingLevels, type ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, getSupportedThinkingLevels, type Api, type Model, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isLocaleSetting, resolveLanguage, t, type Language, type LocaleSetting } from "./i18n.ts";
 import { defaults, validateSettings, type SettingsPatch, type StoredSettings } from "./settings.ts";
@@ -25,25 +25,33 @@ export function candidates(ctx: ExtensionContext) {
   return models.filter(m => m.api !== "pi-virtual" && m.provider !== ENTRY && m.provider !== LEGACY_PROVIDER);
 }
 
-export function choice(ctx: ExtensionContext, id: string, role: Role, level?: ModelThinkingLevel, lang?: Language): Choice {
-  const m = t(lang);
-  const model = candidates(ctx).find(item => modelName(item) === id);
-  if (!model) throw new Error(m.profile.unavailableModel(role, id));
-  const scoped = ctx.scopedModels.find(s => modelName(s.model) === id)?.thinkingLevel;
-  const selected = scoped ?? level ?? clampThinkingLevel(model, role === "planner" ? "high" : "low");
-  if (!getSupportedThinkingLevels(model).includes(selected)) throw new Error(m.profile.unsupportedThinking(id, selected));
+export function choiceForModel(model: Model<Api>, role: Role, level?: ModelThinkingLevel, lang?: Language): Choice {
+  const selected = level ?? clampThinkingLevel(model, role === "planner" ? "high" : "low");
+  if (!getSupportedThinkingLevels(model).includes(selected)) throw new Error(t(lang).profile.unsupportedThinking(modelName(model), selected));
   return { provider: model.provider, id: model.id, thinkingLevel: selected };
 }
 
+export function choice(
+  ctx: ExtensionContext, id: string, role: Role, level?: ModelThinkingLevel, lang?: Language,
+  available = candidates(ctx),
+): Choice {
+  const model = available.find(item => modelName(item) === id);
+  if (!model) throw new Error(t(lang).profile.unavailableModel(role, id));
+  const scoped = ctx.scopedModels.find(s => modelName(s.model) === id)?.thinkingLevel;
+  return choiceForModel(model, role, scoped ?? level, lang);
+}
+
 export function swapRoleChoices(ctx: ExtensionContext, roles: Roles, lang?: Language): Roles {
+  const available = candidates(ctx);
   return {
-    planner: choice(ctx, modelName(roles.executor), "planner", roles.executor.thinkingLevel, lang),
-    executor: choice(ctx, modelName(roles.planner), "executor", roles.planner.thinkingLevel, lang),
+    planner: choice(ctx, modelName(roles.executor), "planner", roles.executor.thinkingLevel, lang, available),
+    executor: choice(ctx, modelName(roles.planner), "executor", roles.planner.thinkingLevel, lang, available),
   };
 }
 
 async function readStoredProfile(path: string) {
-  const data = JSON.parse(await readFile(path, "utf8"));
+  const raw = await readFile(path, "utf8");
+  const data = JSON.parse(raw.startsWith("\uFEFF") ? raw.slice(1) : raw);
   if (data?.version === 1) delete data.maxModelCalls;
   return data;
 }
@@ -82,11 +90,12 @@ export async function loadStoredSettings(): Promise<StoredSettings & Partial<Rol
 export async function loadProfile(ctx: ExtensionContext, overrides: Partial<Record<Role, string>> = {}): Promise<Profile> {
   const data = await loadStoredSettings();
   const lang = resolveLanguage(isLocaleSetting(data.locale) ? data.locale : defaults.locale);
+  const available = candidates(ctx);
   function resolve(role: Role) {
     const saved = data[role];
     const name = overrides[role] || (saved && modelName(saved));
     if (!name) throw new Error(t(lang).profile.missingProfile);
-    return choice(ctx, name, role, overrides[role] ? undefined : saved?.thinkingLevel, lang);
+    return choice(ctx, name, role, overrides[role] ? undefined : saved?.thinkingLevel, lang, available);
   }
   const profile: Profile = { ...data, planner: resolve("planner"), executor: resolve("executor") };
   validateSettings(profile, lang);
