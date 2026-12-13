@@ -37,6 +37,10 @@ export async function capturePlanReadVersions(calls: readonly ToolCall[], cwd: s
     const path = call.arguments.path ?? call.arguments.file_path;
     if (call.name === "read" && !call.argumentsError && typeof path === "string" && path.trim()) paths.add(path);
   }
+  return versionsForPaths(paths, cwd, signal);
+}
+
+async function versionsForPaths(paths: Set<string>, cwd: string, signal: AbortSignal) {
   const entries = await mapConcurrent([...paths], FRESHNESS_CONCURRENCY, signal, async path => {
     let version: string | undefined;
     try { version = await readFileVersion(resolveToolPath(cwd, path)); }
@@ -44,6 +48,12 @@ export async function capturePlanReadVersions(calls: readonly ToolCall[], cwd: s
     return [path, version] as const;
   });
   return new Map(entries);
+}
+
+/** A user may have edited files while reading the plan. Compare each read with its own dispatch version. */
+export async function currentPlanReadIds(reads: readonly PlanReadRecord[], cwd: string, signal: AbortSignal) {
+  const current = await versionsForPaths(new Set(reads.map(read => read.targetPath)), cwd, signal);
+  return new Set(reads.filter(read => current.get(read.targetPath) === read.version).map(read => read.evidenceId));
 }
 
 export type PreparedPlanTurn = {

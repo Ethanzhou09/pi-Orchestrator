@@ -6,7 +6,7 @@ import {
 import { t } from "./i18n.ts";
 import { DISPATCH, ENTRY, LEGACY_MODEL, LEGACY_PROVIDER } from "./profile.ts";
 import { captureTaskSnapshot, RUN_TOOL, type TaskSnapshot } from "./task-input.ts";
-import { emptyUsage } from "./workflow-state.ts";
+import { emptyUsage, usableReceipt, type FinishedDetails } from "./workflow-state.ts";
 
 export { RUN_TOOL, type TaskSnapshot as Snapshot } from "./task-input.ts";
 
@@ -33,6 +33,9 @@ export function localProvider(pending: Map<string, TaskSnapshot>, limits: ModelL
           }
           const text = last.content.filter(b => b.type === "text").map(b => b.text).join("\n").trim();
           if (last.isError || !text) throw new Error(text || t().provider.emptyResult);
+          // Pi can omit tool metadata from a model context. If it is present, reject contradictory receipts.
+          const details = last.details as FinishedDetails | undefined;
+          if (details != null && !usableReceipt(details)) throw new Error(t().provider.invalidResult);
           msg.content.push({type: "text", text: ""});
           out.push({type: "text_start", contentIndex: 0, partial: structuredClone(msg)});
           msg.content[0] = {type: "text", text};

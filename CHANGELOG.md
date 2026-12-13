@@ -5,12 +5,20 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Inspect the most recent task with `/orchestrator audit` or earlier tasks with `audit 2` and higher numbers. See the original model pairing, mode, approval, acceptance evidence, required command outcomes, key workspace operations and blockers without calling a model.
+- Show first-pass acceptance, results after repairs, average time excluding approval waits and final command outcomes in `/orchestrator stats`.
+- Compare the original Planner and Executor combinations with `/orchestrator stats pairs`. Cost per accepted task includes unsuccessful delegated work and is shown only when pricing is complete.
+- Record `commandChecks`, `failureReason` and `operations[].workspaceEffect` when applicable. Keep masked cancellation labels on the current branch when Pi discards a tool result.
+- Choose when to delegate with `/orchestrator config mode auto|ask|plan` or the process-only `--orchestrator-mode` flag. Existing profiles keep automatic execution. Direct answers skip approval.
+- In `ask` mode, inspect a scrollable plan in the terminal or answer Pi's RPC confirmation. Declining or running without a dialog returns a `planned` receipt with zero Executor calls. Approval covers this task and its repair rounds. File reads are rechecked before handoff.
+- Track approval decisions and wait time separately from task outcomes and model timings in local branch statistics. In `ask` and `plan`, session compaction uses the Planner.
 - Look up commands with `/orchestrator help`, inspect an active task with `/orchestrator status` and summarize completed requests on the current conversation branch with `/orchestrator stats`. All three work locally.
 - Show stage timings, slow read progress, shell exit codes, retries and costs reported so far. Preserve filenames on narrow terminals and the original pairing in historical cards.
 - Indicate when model inputs have been shortened. Explain the active input budget and reply allowance when the request cannot fit, including after overflow retries.
 - Add `npm run typecheck` for strict TypeScript checks and `npm run benchmark` for offline progress serialization, workspace fingerprints, expanded terminal redraws and long conversations.
 
 ### Changed
+- Reuse token totals, message references and intact evidence IDs as a stage grows. Rebuild the index on compaction and keep prior requests independent. Add a 192K-token benchmark.
 - Adapt the picker to narrow terminals. Support exact pasted IDs, Home/End, reverse thinking-level cycling with Shift+Tab, and per-role filters that move with the selected model.
 - Keep the latest 32 operations in live JSON/RPC updates, with `operationOffset` and complete per-stage counts. After a full stage transition, `handoffReduced` marks updates with abbreviated messages and criteria. Final results and the interactive TUI retain all records.
 - Reuse stable file digests within a task and rendered rows during redraws. Align the declared Node.js minimum with Pi’s `22.19.0` requirement.
@@ -19,6 +27,11 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - **Blank interactive input keeps the stored setting (`src/commands.ts`, `src/settings.ts`)**: the interactive `/orchestrator config` prompt now parses numeric answers with `parseInteractiveNumber`, so an empty or whitespace-only timeout answer keeps the current deadline instead of coercing `""` to `0` and silently disabling the limit; only an explicit `0` does. Non-integer input still raises the validation error.
 
 ### Fixed
+- Require the latest exact command attempt to pass on the final revision. Send failed or missing command evidence back to the Executor during repairs.
+- Discard contradictory command summaries from audit and statistics. When delivering a saved result, check the recorded operations and match it to this task’s start marker before replaying it.
+- Preserve interrupted-operation lookups after timeouts and host compaction. Show incomplete or cancelled tasks instead of an older success.
+- Detect mixed idle reads and recovery lookups as well as interleaved tool failures without limiting productive calls.
+- Keep shell separators visible when masking command previews. Close redundant argument suggestions so a fully typed command submits on Enter.
 - Preserve more recent evidence in small windows, including multilingual text and captions from oversized tool images. Keep long worker reports from displacing mandatory instructions and checks.
 - Restore a repeated read when compaction would remove its original text. Validate public history once per turn, including attachments.
 - Keep temporary model overrides out of saved role swaps. Explain active language overrides and accept a UTF-8 byte order mark in the profile.

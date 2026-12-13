@@ -6,7 +6,7 @@ import type { Plan, Review } from "./contracts.ts";
 import type { CommandRequirement } from "./criteria.ts";
 import { waitForReadOnly } from "./deadline.ts";
 import {
-  checkReview, commandDigest, formatEvidenceObservation, formatRequiredCommandEvidence, prioritizeReviewEvidence,
+  checkReview, commandChecks, commandDigest, formatEvidenceObservation, formatRequiredCommandEvidence, prioritizeReviewEvidence,
   validateDirectAnswerEvidence, type Evidence,
 } from "./evidence-checks.ts";
 import { clip, clipOneLine } from "./format.ts";
@@ -158,19 +158,17 @@ async function dispatch(ctx: ToolHost, call: ToolCall, signal: AbortSignal): Pro
   }
 }
 
-function successfulCommand(call: ToolCall, command: unknown, outcome?: ToolOutcome): string | undefined {
+function successfulCommand(call: ToolCall, command: unknown, outcome?: ToolOutcome): boolean {
   // Pi provides exit_code as structured host metadata, separate from stdout/stderr.
-  if (typeof command === "string" && outcome?.durationMs !== undefined &&
-    shellExitCode(call, outcome) === 0 && outcome.toolCall.arguments.command === command) {
-    return commandDigest(command);
-  }
+  return typeof command === "string" && outcome?.durationMs !== undefined &&
+    shellExitCode(call, outcome) === 0 && outcome.toolCall.arguments.command === command;
 }
 
 /** Owns the evidence, revision, and operation ledger so mutations and revision bumps stay atomic. */
 export class EvidenceLedger {
   readonly #startEvidenceId: number;
   #revision = 0;
-  readonly #entries: Evidence[] = [];
+  #entries: Evidence[] = [];
   readonly #operations: Operation[] = [];
   readonly #nodeOpCounts: number[] = [];
   readonly #workspaceCache: WorkspaceFileCache = new Map();
@@ -195,6 +193,13 @@ export class EvidenceLedger {
 
   get operations(): readonly Operation[] {
     return this.#operations;
+  }
+
+  /** Keep the original audit log and ID sequence, but only pass verifiable file reads across an approval wait. */
+  retainPlanningReads(current: ReadonlySet<string>): boolean {
+    const count = this.#entries.length;
+    this.#entries = this.#entries.filter(entry => entry.tool === "read" && current.has(entry.id));
+    return this.#entries.length !== count;
   }
 
   operationsSnapshot(limit = this.#operations.length): readonly Operation[] {
@@ -231,15 +236,18 @@ export class EvidenceLedger {
     interrupted?: true;
     interruptedTarget?: string;
     interruptedCommand?: string;
-    commandDigest?: string;
+    workspaceChanged?: boolean;
+    attemptedCommand?: string;
+    commandSucceeded?: boolean;
     exitCode?: number;
   }): Evidence {
     const {
-      toolCall, output, isError, advanceRevision, durationMs, fingerprintMs, interrupted, interruptedTarget, interruptedCommand, commandDigest,
+      toolCall, output, isError, advanceRevision, durationMs, fingerprintMs, interrupted, interruptedTarget, interruptedCommand, attemptedCommand, commandSucceeded,
     } = params;
     const { state, ...op } = this.#operations[index];
     if (state !== "running") throw new Error(`Operation ${op.id} was already settled.`);
     if (advanceRevision) this.#revision++;
+    const attemptDigest = attemptedCommand === undefined ? undefined : commandDigest(attemptedCommand);
     const record: Evidence = {
       id: op.id,
       tool: op.tool,
@@ -251,13 +259,17 @@ export class EvidenceLedger {
       revision: this.#revision,
       mutated: advanceRevision,
       ...(interrupted ? { interrupted } : {}),
-      ...(commandDigest ? { commandDigest } : {}),
+      ...(attemptDigest ? { attemptDigest } : {}),
+      ...(commandSucceeded ? { commandDigest: attemptDigest } : {}),
     };
     this.#entries.push(record);
+    const effect = !advanceRevision ? undefined : params.workspaceChanged ? "changed" :
+      !isError && WRITE_TOOLS.has(op.tool) ? "write" : "unknown";
     this.#operations[index] = {
       ...op,
       error: isError,
       durationMs,
+      ...(effect ? { workspaceEffect: effect } : {}),
       ...(params.exitCode !== undefined ? { exitCode: params.exitCode } : {}),
       ...(fingerprintMs !== undefined ? { fingerprintMs } : {}),
       ...(interrupted ? { state: "interrupted" } : {}),
@@ -304,8 +316,9 @@ export class EvidenceLedger {
     const diff = outcome?.result.details?.diff;
     const record = this.#settleOperation(operation, {
       toolCall, output: output + (typeof diff === "string" ? "\n" + diff : ""),
-      isError, advanceRevision, durationMs, fingerprintMs, exitCode,
-      commandDigest: isError ? undefined : successfulCommand(toolCall, command, outcome),
+      isError, advanceRevision, workspaceChanged, durationMs, fingerprintMs, exitCode,
+      attemptedCommand: isShellTool(toolCall.name) && typeof command === "string" ? command : undefined,
+      commandSucceeded: !isError && successfulCommand(toolCall, command, outcome),
     });
     const envelopeOutput = folded
       ? `[Unchanged content already shown in ${readCheck.previousEvidenceId}]`
@@ -395,6 +408,7 @@ export class EvidenceLedger {
           interrupted: signal.aborted ? true : undefined,
           interruptedTarget,
           interruptedCommand: shell && typeof command === "string" ? command : undefined,
+          attemptedCommand: shell && typeof command === "string" ? command : undefined,
         });
       }
       throw err;
@@ -475,6 +489,10 @@ export class EvidenceLedger {
         return [e.id, e.tool, target].filter(Boolean).join(" ") + status;
       })
       .join(labels.actionSeparator);
+  }
+
+  commandChecks(bindings: readonly CommandRequirement[]) {
+    return commandChecks(bindings, this.#entries, this.#revision);
   }
 
   requiredCommandEvidence(bindings: readonly CommandRequirement[]): string {

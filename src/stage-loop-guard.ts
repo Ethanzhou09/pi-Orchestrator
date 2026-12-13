@@ -4,14 +4,15 @@ import type { t } from "./i18n.ts";
 
 const WARN_FAILURE_STREAK = 2;
 const CLOSE_FAILURE_STREAK = 3;
+// Retain only digests. Catch interleaved retries without counting an old failure against later work.
+const PREVIOUS_FAILURE_BATCHES = 8;
 type LoopLabels = Pick<ReturnType<typeof t>["run"], "commandPageRepeat" | "repeatedFailure">;
 
 /** Counts consecutive batches without progress. Each stage starts with a fresh guard. */
 export class StageLoopGuard {
-  #repeatedReadBatches = 0;
+  #idleBatches = 0;
   #previousReadKeys = new Set<string>();
-  #repeatedLookupBatches = 0;
-  #previousFailures = new Map<string, number>();
+  readonly #recentFailures: Set<string>[] = [];
   #failureBlocker?: string;
 
   get failureBlocker(): string | undefined {
@@ -19,7 +20,7 @@ export class StageLoopGuard {
   }
 
   get mustConclude(): boolean {
-    return this.#repeatedReadBatches >= 2 || this.#repeatedLookupBatches >= 2 || Boolean(this.#failureBlocker);
+    return this.#idleBatches >= 2 || Boolean(this.#failureBlocker);
   }
 
   observe(batchSize: number, results: readonly RecordedResult[], repeatedLookups: number, labels: LoopLabels): string[] {
@@ -30,19 +31,19 @@ export class StageLoopGuard {
     // intervening work is still useful when the original copy has been evicted.
     const idleRead = (r: RecordedResult) => r.alreadyVisible ||
       (r.repeated && r.readKey !== undefined && this.#previousReadKeys.has(r.readKey));
-    const allReadsIdle = batchSize > 0 && results.length === batchSize && results.every(idleRead);
-    this.#repeatedReadBatches = allReadsIdle ? this.#repeatedReadBatches + 1 : 0;
-    if (this.#repeatedReadBatches === 1) {
-      warnings.push(results.every(r => r.alreadyVisible)
+    // A read and a recovery lookup can repeat together or alternate across responses.
+    // A new page, a correction or a genuinely needed read breaks the idle sequence.
+    const fullyObserved = results.length + repeatedLookups === batchSize;
+    const idle = batchSize > 0 && fullyObserved && results.every(idleRead);
+    this.#idleBatches = idle ? this.#idleBatches + 1 : 0;
+    if (this.#idleBatches === 1) {
+      if (repeatedLookups) warnings.push(labels.commandPageRepeat);
+      if (results.length) warnings.push(results.every(r => r.alreadyVisible)
         ? "The last reads repeated unchanged results. Use the existing evidence or target a specific missing section."
         : "These reads repeated abbreviated results. Request a narrower range with offset and limit, or use a more specific search.");
     }
 
-    // Only pages still visible in the request count. A different page or a necessary re-read resets the streak.
-    this.#repeatedLookupBatches = batchSize > 0 && repeatedLookups === batchSize ? this.#repeatedLookupBatches + 1 : 0;
-    if (this.#repeatedLookupBatches === 1) warnings.push(labels.commandPageRepeat);
-
-    const progress = results.some(r => r.workspaceChanged || (!r.isError && !idleRead(r)));
+    const progress = !fullyObserved || results.some(r => r.workspaceChanged || (!r.isError && !idleRead(r)));
     this.#previousReadKeys.clear();
     for (const result of results) if (result.readKey) this.#previousReadKeys.add(result.readKey);
     const failure = this.#observeFailures(results, progress);
@@ -57,17 +58,21 @@ export class StageLoopGuard {
   }
 
   #observeFailures(results: readonly RecordedResult[], progress: boolean) {
-    const next = new Map<string, number>();
-    let worst: { count: number; record: RecordedResult["record"] } | undefined;
-    if (!progress) {
-      for (const { failureKey, record } of results) {
-        if (!failureKey || next.has(failureKey)) continue;
-        const count = (this.#previousFailures.get(failureKey) ?? 0) + 1;
-        next.set(failureKey, count);
-        if (!worst || count > worst.count) worst = { count, record };
-      }
+    if (progress) {
+      this.#recentFailures.length = 0;
+      return;
     }
-    this.#previousFailures = next;
+    const batch = new Set<string>();
+    let worst: { count: number; record: RecordedResult["record"] } | undefined;
+    for (const { failureKey, record } of results) {
+      if (!failureKey || batch.has(failureKey)) continue;
+      batch.add(failureKey);
+      let count = 1;
+      for (const previous of this.#recentFailures) if (previous.has(failureKey)) count++;
+      if (!worst || count > worst.count) worst = { count, record };
+    }
+    this.#recentFailures.push(batch);
+    if (this.#recentFailures.length > PREVIOUS_FAILURE_BATCHES) this.#recentFailures.shift();
     return worst;
   }
 }

@@ -514,6 +514,7 @@ test("EvidenceLedger atomically tracks mutations, revisions, and ReadLoopTracker
     onStart: () => {},
   });
   assert.equal(w1.record.mutated, true);
+  assert.equal(ledger.operations.at(-1).workspaceEffect, "write");
   assert.equal(ledger.revision, 1);
 
   // Mutation via bash also bumps revision via workspaceFingerprint and clears read tracker
@@ -528,6 +529,7 @@ test("EvidenceLedger atomically tracks mutations, revisions, and ReadLoopTracker
     onStart: () => {},
   });
   assert.equal(b1.record.mutated, true);
+  assert.equal(ledger.operations.at(-1).workspaceEffect, "changed");
   assert.equal(ledger.revision, 2);
 
   const r3 = await ledger.executeAndRecordTool({
@@ -925,6 +927,7 @@ test("EvidenceLedger advances revision and invalidates prior reads on failed or 
     onStart: () => {},
   });
   assert.equal(bFail.record.mutated, true);
+  assert.equal(ledger.operations.at(-1).workspaceEffect, "unknown");
   assert.equal(ledger.revision, 1);
   assert.throws(
     () => ledger.validateReview({ verdict: "accept", checks: [{ criterion: "C1", evidence: ["E1"] }], message: "Accept old" }, plan),
@@ -1838,7 +1841,8 @@ test("branch stats count each completed user request once, retain usage subsets,
   assert.doesNotMatch(en, /PRIVATE|NaN/);
   assert.match(branchStatsText(entries, t("zh")), /当前分支 · 4 次任务/);
   assert.equal(getOrchestratorCompletions("stats", [])[0].value, "stats");
-  assert.equal(getOrchestratorCompletions("stats ", ["fixture/p"]), null);
+  assert.deepEqual(getOrchestratorCompletions("stats ", ["fixture/p"]).map(s => s.value), ["stats pairs"]);
+  assert.equal(getOrchestratorCompletions("stats pairs ", ["fixture/p"]), null);
 });
 
 test("unusable saved records cannot break the timeline, replace the last result or contaminate branch totals", async () => {

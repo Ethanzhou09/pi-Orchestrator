@@ -130,11 +130,11 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
       );
       const visibleEvidenceIds = request.intactEvidenceIds;
       // Page text stays usable only while the exact message carrying it survives packing.
-      const visibleMessages = steering?.lookups.size ? new Set<Message>(request.context.messages) : undefined;
-      if (visibleMessages) {
+      if (lookupPages.size && request.evidenceRepacked) {
+        const visibleMessages = new Set<Message>(request.context.messages);
         for (const [key, page] of lookupPages) if (!visibleMessages.has(page)) lookupPages.delete(key);
       }
-      readTracker.retainVisibleCopies(visibleEvidenceIds);
+      if (request.evidenceRepacked) readTracker.retainVisibleCopies(visibleEvidenceIds);
       const activePriorValidReadIds = preparedTurn?.priorValidReadIds.size
         ? new Set([...preparedTurn.priorValidReadIds].filter(id => visibleEvidenceIds.has(id)))
         : undefined;
@@ -181,7 +181,8 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
 
       const results: RecordedResult[] = [];
       let repeatedLookups = 0;
-      const readVersions = preparedTurn && !mixedCompletion && !closeStage
+      const trackPlan = stage.kind === "plan" && (preparedTurn || profile.executionMode === "ask");
+      const readVersions = trackPlan && !mixedCompletion && !closeStage
         ? await capturePlanReadVersions(batch, ctx.cwd, signal) : undefined;
       const canRunReadBatch =
         batch.length > 1 &&
@@ -205,6 +206,8 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
           });
         }
       } else {
+        // Compare every page in a batch against the same outbound request.
+        let deliveredPages: Map<string, Message> | undefined;
         for (const toolCall of batch) {
           signal.throwIfAborted();
           let isError = false;
@@ -262,11 +265,11 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
           const resultMessage: Message = { role: "toolResult", toolCallId: toolCall.id, toolName: toolCall.name, content, isError, timestamp: Date.now() };
           messages.push(resultMessage);
           if (lookupPageKey) {
-            const previous = lookupPages.get(lookupPageKey);
-            if (previous && visibleMessages?.has(previous)) repeatedLookups++;
-            lookupPages.set(lookupPageKey, resultMessage);
+            if (lookupPages.has(lookupPageKey)) repeatedLookups++;
+            (deliveredPages ??= new Map()).set(lookupPageKey, resultMessage);
           }
         }
+        if (deliveredPages) for (const [key, page] of deliveredPages) lookupPages.set(key, page);
       }
 
       if (readVersions?.size) {

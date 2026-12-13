@@ -9,8 +9,10 @@ import {
   type Profile, type Roles, type SettingsPatch, type StoredSettings,
 } from "./profile.ts";
 import type { ModelLimits } from "./provider.ts";
-import { branchStatsText, lastResult } from "./session-stats.ts";
-import { parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
+import { actionLabel, latestTask, recoveryLines } from "./session-recovery.ts";
+import { taskAuditText } from "./task-audit.ts";
+import { branchStatsText, pairStatsText } from "./session-stats.ts";
+import { executionModes, parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
 import { summarizeCallDiagnostics, summarizeTotalsCacheHit, usageCostText, type Activity } from "./workflow-state.ts";
 import { liveUsage, performanceLines, workingMessage } from "./workflow.ts";
 
@@ -70,12 +72,13 @@ export async function chooseRoles(
   return { roles, restoreLocale: () => setLocaleSetting(prevLocale) };
 }
 
-const standaloneCommands = new Set(["status", "stats", "swap", "help"]);
+const standaloneCommands = new Set(["status", "audit", "stats", "swap", "help"]);
 
 export function getOrchestratorCompletions(argumentPrefix: string, cachedCandidates: string[]) {
   const m = t();
   const subcommands = [
     { value: "status", label: "status", description: m.ext.autocomplete.status },
+    { value: "audit", label: "audit", description: m.ext.autocomplete.audit },
     { value: "stats", label: "stats", description: m.ext.autocomplete.stats },
     { value: "swap", label: "swap", description: m.ext.autocomplete.swap },
     { value: "config ", label: "config", description: m.ext.autocomplete.config },
@@ -88,16 +91,25 @@ export function getOrchestratorCompletions(argumentPrefix: string, cachedCandida
     const all = [...subcommands, ...modelItems];
     return q ? fuzzyFilter(all, q, item => item.label) : all;
   }
+  if (parts[0] === "stats" && parts.length === 2) {
+    const opts = [{ value: "stats pairs", label: "pairs", description: m.ext.autocomplete.pairs }];
+    return parts[1] ? fuzzyFilter(opts, parts[1], item => item.label) : opts;
+  }
   if (parts[0] === "config") {
     const last = parts.at(-1) ?? "";
     const base = argumentPrefix.slice(0, argumentPrefix.length - last.length);
     if (parts.length % 2 === 0) {
       const opts = [
         { value: base + "lang ", label: "lang <auto|zh|en>", description: m.ext.autocomplete.lang },
+        { value: base + "mode ", label: "mode <auto|ask|plan>", description: m.mode.label },
         { value: base + "repair ", label: "repair <0-5>", description: m.ext.autocomplete.repair },
         { value: base + "timeout ", label: "timeout <0|1-3600>", description: m.ext.autocomplete.timeout },
       ];
       return last ? fuzzyFilter(opts, last, item => item.label) : opts;
+    }
+    if (parts.at(-2) === "mode") {
+      const modes = executionModes.map(v => ({ value: base + v, label: v, description: m.mode.names[v] }));
+      return last ? fuzzyFilter(modes, last, item => item.label) : modes;
     }
     if (parts.at(-2) === "lang" || parts.at(-2) === "locale") {
       const langs = ["en", "zh", "auto"].map(v => ({ value: base + v, label: v, description: m.ext.autocomplete.lang }));
@@ -124,6 +136,7 @@ export type OrchestratorCommandDeps = {
   syncIdleStatus: (ctx: ExtensionContext, config?: Profile) => void;
   setLastConfig: (config: Profile) => void;
   getActivity: () => Activity | undefined;
+  getModeOverride: () => string | undefined;
   getRoleOverrides: () => string[];
   getCachedCandidates: () => string[];
   setCachedCandidates: (names: string[]) => void;
@@ -134,13 +147,21 @@ function languageNotice(saved?: LocaleSetting) {
   return override && saved && saved !== override ? t().ext.languageOverride(override) : "";
 }
 
+function modeNotice(deps: OrchestratorCommandDeps) {
+  const override = deps.getModeOverride();
+  if (override === undefined) return "";
+  return executionModes.some(mode => mode === override) ? t().mode.override(override) : t().ext.invalidMode;
+}
+
 function helpText(m = t()) {
   const labels = m.ext.autocomplete;
   return [
     "/orchestrator · " + m.picker.blockedMessage,
     "/orchestrator <provider/model> <provider/model> · " + m.picker.plannerRole + " → " + m.picker.executorRole,
-    ...(["status", "stats", "swap", "config"] as const).map(name => "/orchestrator " + name + " · " + labels[name]),
+    ...(["status", "audit", "stats", "pairs", "swap", "config"] as const).map(name =>
+      "/orchestrator " + (name === "pairs" ? "stats pairs" : name) + " · " + labels[name]),
     m.ext.configUsage,
+    executionModes.map(mode => mode + " · " + m.mode.names[mode]).join("   "),
   ].join("\n");
 }
 
@@ -154,7 +175,8 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
   }
   const m = t();
   const activity = deps.getActivity();
-  const details = activity ?? lastResult(ctx.sessionManager.getBranch());
+  const latest = activity ? undefined : latestTask(ctx.sessionManager.getBranch());
+  const details = activity ?? (latest?.kind === "finished" ? latest.details : undefined);
   const lines: string[] = [];
   if (current) {
     deps.setLastConfig(current);
@@ -167,6 +189,7 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
       m.ext.statusHeader(deps.isEntrySelected(ctx.model) ? m.ext.statusActive : m.ext.statusInactive),
       m.ext.statusPlanner(roleInfo(current.planner)),
       m.ext.statusExecutor(roleInfo(current.executor)),
+      m.mode.label + " · " + current.executionMode + " · " + m.mode.names[current.executionMode],
       m.ext.statusShared(formatTokens(limits.contextWindow), current.maxRepairRounds, current.deadlineSeconds, current.locale, resolveLanguage(current.locale)),
     );
   } else {
@@ -177,8 +200,11 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
   }
   const flags = deps.getRoleOverrides();
   if (flags.length) lines.push(m.ext.roleOverrides(flags.join(" ")));
+  const mode = modeNotice(deps);
+  if (mode) lines.push(mode);
   const language = languageNotice(current?.locale);
   if (language) lines.push(language);
+  if (latest && latest.kind !== "finished") lines.push(...recoveryLines(latest, m));
   if (details?.totals) {
     if (details.status === "running") {
       lines.push([m.workflow.currentTask, formatDuration(Date.now() - details.startedAt), workingMessage(details, m)].join(" · "));
@@ -190,6 +216,9 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
       const statusText = m.ext.statusNames[details.status] ?? details.status;
       const dur = details.durationMs !== undefined ? " · " + formatDuration(details.durationMs) : "";
       lines.push(m.ext.statusLastTask(statusText, dur));
+      if (details.status === "partial") lines.push(m.audit.hint);
+      const interrupted = details.operations?.filter(op => op.state === "interrupted");
+      if (interrupted?.length) lines.push(m.run.verifyInterrupted, ...interrupted.map(op => "  " + actionLabel(op)));
       for (const line of performanceLines(details, m)) lines.push("  " + line);
     }
     for (const [label, roleTotals] of [
@@ -252,9 +281,17 @@ async function promptInteractiveConfig(ctx: ExtensionContext): Promise<SettingsP
   const langOpt = m.ext.configLangOption(current.locale);
   const repairOpt = m.ext.configRepairOption(current.maxRepairRounds);
   const timeoutOpt = m.ext.configTimeoutOption(current.deadlineSeconds);
-  const picked = await ctx.ui.select(m.ext.configPromptTitle, [langOpt, repairOpt, timeoutOpt]);
+  const modeOpt = m.mode.label + " · " + (executionModes.includes(current.executionMode) ? current.executionMode : "?");
+  const picked = await ctx.ui.select(m.ext.configPromptTitle, [langOpt, repairOpt, timeoutOpt, modeOpt]);
   if (!picked) return undefined;
 
+  if (picked === modeOpt) {
+    const modes = [...executionModes].sort((a, b) => Number(b === current.executionMode) - Number(a === current.executionMode));
+    const choices = modes.map(mode => mode + " · " + m.mode.names[mode]);
+    const selected = await ctx.ui.select(m.mode.label, choices);
+    const executionMode = selected && modes[choices.indexOf(selected)];
+    return executionMode ? { executionMode } : undefined;
+  }
   if (picked === langOpt) {
     const selectedLang = await ctx.ui.select(m.ext.configLangInput, ["en", "zh", "auto"]);
     if (!selectedLang) return undefined;
@@ -281,13 +318,14 @@ async function handleConfig(tokens: string[], ctx: ExtensionContext, deps: Orche
   }
   await deps.saveAndApplySettings(patch);
   const updated = await deps.loadAndApplyProfile(ctx).catch(() => undefined);
-  if (updated) deps.setLastConfig(updated);
+  if (updated) deps.syncIdleStatus(ctx, updated);
   m = t();
   const parts: string[] = [];
   if (patch.locale !== undefined) parts.push(m.ext.langLabel(patch.locale));
   if (patch.maxRepairRounds !== undefined) parts.push(m.ext.repairLabel(patch.maxRepairRounds));
   if (patch.deadlineSeconds !== undefined) parts.push(m.ext.timeoutLabel(patch.deadlineSeconds));
-  ctx.ui.notify([m.ext.configUpdated(parts), languageNotice(patch.locale)].filter(Boolean).join("\n"), "info");
+  if (patch.executionMode) parts.push(patch.executionMode + " · " + m.mode.names[patch.executionMode]);
+  ctx.ui.notify([m.ext.configUpdated(parts), patch.executionMode && modeNotice(deps), languageNotice(patch.locale)].filter(Boolean).join("\n"), "info");
 }
 
 async function handleSelectRoles(pi: ExtensionAPI, tokens: string[], ctx: ExtensionContext, deps: OrchestratorCommandDeps) {
@@ -316,13 +354,25 @@ export function registerOrchestratorCommand(pi: ExtensionAPI, deps: Orchestrator
   pi.registerCommand("orchestrator", {
     description: t().ext.commandDescription,
     getArgumentCompletions(argumentPrefix) {
-      return getOrchestratorCompletions(argumentPrefix, deps.getCachedCandidates());
+      // Pi consumes Enter to apply an argument suggestion, even when it matches the typed text exactly.
+      if (argumentPrefix === "config") return null;
+      const items = getOrchestratorCompletions(argumentPrefix, deps.getCachedCandidates());
+      return items?.some(item => item.value === argumentPrefix) ? null : items;
     },
     async handler(args, ctx) {
       try {
         setLocaleSetting(await readStoredLocale());
         const trimmed = args.trim();
         const tokens = trimmed ? trimmed.split(/\s+/) : [];
+        if (tokens[0] === "audit") {
+          const number = tokens[1] ?? "1";
+          if (tokens.length > 2 || !/^[1-9]\d*$/.test(number) || !Number.isSafeInteger(Number(number))) throw new Error(t().audit.usage);
+          if (number === "1" && deps.getActivity()) return ctx.ui.notify(t().audit.running, "info");
+          return ctx.ui.notify(taskAuditText(ctx.sessionManager.getBranch(), Number(number)), "info");
+        }
+        if (tokens[0] === "stats" && tokens.length === 2 && tokens[1] === "pairs") {
+          return ctx.ui.notify(pairStatsText(ctx.sessionManager.getBranch()), "info");
+        }
         if (tokens.length > 1 && standaloneCommands.has(tokens[0])) throw new Error(t().ext.usageError);
         if (tokens[0] === "help") return ctx.ui.notify(helpText(), "info");
         if (tokens[0] === "status") return await handleStatus(ctx, deps);

@@ -50,7 +50,7 @@ pi install git:github.com/Ethanzhou09/pi-Orchestrator
 
 1. 在 Pi 中输入 `/orchestrator` 打开选择器，按 `Ctrl+L` 可切换到中文。也可以提前运行 `/orchestrator config lang zh`。
 2. 选择规划与验收模型（`Orchestrator Model`），按 `→` 切到执行模型（`Executor Model`）。按 `Enter` 保存并启用组合。以后可以通过 `/model orchestrator` 切回。
-3. 输入 `/orchestrator status` 查看当前模型、思考级别、共享窗口和临时覆盖项。这一步不调用模型。
+3. 输入 `/orchestrator status` 查看当前模型、执行模式、共享窗口和临时覆盖项。这一步不调用模型。想在执行前审核计划，可输入 `/orchestrator config mode ask`。
 4. 先问「这个项目从哪里启动？」再试一项需要动手的任务，如「修复 `paginate.ts` 处理空列表的问题，补一个回归测试并运行」。按 `Ctrl+O` 查看工具记录和验收结果。
 
 ### 更新扩展
@@ -69,20 +69,37 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 
 ## 核心特性
 
+### 选择何时启动执行者
+
+| 在 Pi 中保存偏好 | 规划者提交计划后 |
+| --- | --- |
+| `/orchestrator config mode auto` | 自动启动执行者。默认值，已有配置保持原有行为。 |
+| `/orchestrator config mode ask` | 显示执行模型、返工上限、步骤、验收条件和必跑命令，等待确认。 |
+| `/orchestrator config mode plan` | 在对话中返回计划，到此结束。 |
+
+三种模式都允许规划者直接回答问题或请求澄清，无需弹窗。规划阶段仍可使用内置只读工具和标注 `readOnlyHint: true` 的自定义工具，请只启用可信工具。两个角色都需要配置。
+
+在终端用 ↑/↓、翻页键或滚轮查看计划。**默认按 Enter 只保留计划**，按 → 再按 Enter 才会执行。Esc 也会保留计划。确认范围是本次任务，包含后续返工。除必跑命令外，执行者还可使用其他已启用的工具和命令。Pi 的工具权限继续生效。
+
+确认后，扩展会核对规划者读过的文件。已变更文件、目录列表、搜索和无法核对的结果需要重新取证。等待确认计入任务时限。保留计划后可以调整要求再发送，新任务会重新规划和判断是否需要确认。
+
+在 `/orchestrator stats` 中可以分别查看同意、保留计划、无法确认、中断的次数和累计等待时间。统计只读取当前会话分支。一次同意执行的任务，最终仍可能未通过验收。
+
 ### 问答与验收
 
-- 规划者可通过 `answer_directly` 回答只读问题，执行模型调用次数为零。需要修改、运行命令或独立验证时，规划者提交 `submit_plan`，由执行者处理，最后通过 `finish_review` 提交验收结论。
+- 规划者可通过 `answer_directly` 回答只读问题，执行模型调用次数为零。需要修改、运行命令或独立验证时，规划者提交 `submit_plan`。进入执行阶段后，由执行者处理，最后通过 `finish_review` 提交验收结论。
 - **在同一会话中追问代码。** 规划者读过 `paginate.ts` 后，你可以接着问「列表为空时会怎样？」规划者会先核对文件版本。如果文件没变，且上次的读取结果仍完整保留在上下文中，就可以直接复用。文件有改动时要重新读取。要确认当前目录有哪些文件或哪些位置匹配搜索条件，也要重新列目录或搜索。[文件版本检查实测](docs/orchestrator/verification.md#规划者的文件版本检查)
 - **证据与版本校验。** 每次工具调用都会记录证据 ID（`E1..En`）和工作区修订版本（`rev`）。检测到变更、明确写入成功或无法判断操作的副作用时，推进修订版本。每项验收条件（`C1..Cn`）对应一条检查记录。工作类条件必须引用当前修订的成功证据，发生改动后还须引用至少一次未改变最终版本的成功检查。
-- **必跑命令。** 计划可要求在指定 Shell 中执行完整命令。验收时，每条命令都须有当前版本的成功记录，并由对应条件引用。退出码来自宿主元数据。`Save changes` 等界面标签不会被当作命令执行。
+- **必跑命令。** 验收看同一 Shell、完全相同的命令最近一次执行结果。对应条件必须引用这次执行的证据，且宿主确认它在最终版本上以零退出码结束。后一次失败或缺少可信退出状态时，之前的成功记录不能用于通过验收。`Save changes` 等界面标签不会触发命令要求。
 
 ### 长任务与中断
 
 - **分角色上下文与提示词缓存。** Pi 显示两个模型中较小的上下文窗口。每个阶段按所用模型的窗口和输出上限计算预算，分别维护工具调用记录。在同一 Pi 会话中，规划与验收共用规划模型的 `sessionId`。执行者有独立的 ID，即使两个角色选择同一款模型也一样。上下文空间不足时会保留证据摘要，并尽量复用提示词前缀。
 - **并发读取。** 同批次的 `read`、`grep`、`find`、`ls` 最多并发执行 4 个，证据按调用顺序记录。供应商确认上下文溢出后，扩展最多两次缩小窗口并重新打包。
-- **重复读取提醒。** 重读上下文中仍完整可见的内容，或紧接着用相同参数读到同一份被截短的结果时，模型会收到提醒，可以缩小读取范围或改用更具体的搜索条件。连续两批都没有新信息时要求结束当前阶段。中间完成了其他工作后，仍可重读已移出窗口的内容。正常探索没有总调用次数上限。
-- **中断后核对。** 已下发的潜在写操作被 `steer` 中断时，只记一条「结果未知」记录。即使旧对话被裁剪，下一轮规划者仍可获取完整路径或网址，超长目标和命令可分段读取。恢复内容时不会执行命令或访问网址。
-- **会话恢复。** 扩展在当前分支保存任务起点。重新进入时，如果已有结果就直接复用。如果只有起点记录，则提示检查工作区，避免重复执行写操作。
+- **重复读取提醒。** 已经看过的恢复片段和重复读取合并判断。重读上下文中仍完整可见的内容，或紧接着用相同参数读到同一份被截短的结果时，模型会收到提醒。连续两批都没有新信息时要求结束当前阶段。多个工具交替返回相同错误时，也会提示更换方法，持续失败则要求收尾。中间完成了其他工作后，仍可重读已移出窗口的内容。正常探索没有总调用次数上限。
+- **超时或转向。** 已下发的操作可能已生效。即使旧对话被裁剪，下一轮规划者也可以核对被中断操作的目标。超长路径、网址和命令可分段读取。查询历史数据不会执行命令或访问网址。
+- **手动取消。** 如果 Pi 丢弃了最终工具结果，可用 `/orchestrator status` 或 `/orchestrator audit` 查看取消时的阶段和最近最多六条可能影响工作区的操作标签。请先核对现场再决定是否重试。只有启动记录时，界面提示结果未知。
+- **会话恢复。** 扩展在当前分支保存任务起点。重试时只复用本次任务匹配的有效结果。结果丢失或命令摘要与实际操作记录矛盾时，先检查工作区再决定是否发起新任务，避免重复执行。
 - **工具范围。** 执行阶段可调用 Pi 启用的工作工具。规划与验收阶段使用内置只读工具及标注 `readOnlyHint: true` 的自定义或 MCP 工具。
 
 ---
@@ -132,14 +149,33 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 | `/orchestrator help` | 查看可用命令、角色顺序和配置参数 |
 | `/orchestrator <规划模型> <执行模型>` | 命令行快速指定两个 `provider/model`（例：`/orchestrator deepseek/deepseek-v4-pro deepseek/deepseek-flash`） |
 | `/orchestrator status` | 查看生效的模型组合、命令行覆盖项、窗口与限制、当前任务进度。空闲时显示最近一次任务的阶段耗时、工具失败次数、重试和分角色用量 |
-| `/orchestrator stats` | 汇总当前分支已结束的编排任务，查看结果分布、总耗时、返工、重试、工具调用、分角色费用和输入缓存命中率 |
+| `/orchestrator audit [n]` | 查询当前分支的任务结果、验收条件、必跑命令、关键操作和失败原因。省略序号查看最近任务，用 `audit 2` 查看上一个任务 |
+| `/orchestrator stats` | 查看首轮通过、返工后通过、最终未通过及必跑命令结果，汇总耗时、重试、工具调用、费用和输入缓存命中率 |
+| `/orchestrator stats pairs` | 按任务当时的「规划与验收 → 执行」模型组合，比较执行结果、耗时、用量和费用 |
 | `/orchestrator swap` | 互换已保存的规划与执行模型。临时启动参数在当前进程继续生效，不会写入保存的组合 |
-| `/orchestrator config` | 交互式修改 `locale`（`auto`/`zh`/`en`）、`maxRepairRounds`（`0–5`）和 `deadlineSeconds`（`0` 表示不限时，`1–3600`） |
+| `/orchestrator config` | 交互式设置执行模式、语言、返工上限或时限 |
+| `/orchestrator config mode <auto\|ask\|plan>` | 保存后续任务的执行模式，可与其他行内设置组合 |
 | `/orchestrator config repair <n> timeout <s> lang <l>` | 行内直接更新最大返工次数、超时秒数（`0` 关闭时限）或界面语言 |
 
-子命令和可用的 `provider/model` 均支持 Tab 补全。`help`、`status` 和 `stats` 均在本地执行，不调用模型。`stats` 对每次用户提交只计一次，包含有 `steered` 记录的中途转向，跳过运行中的任务、损坏的记录和宿主错误。缺价时会标注费用未知或部分缺失，供应商明确返回零费用时显示 `$0`。
+子命令和可用模型支持 Tab 补全。命令输入完整后，按一次 Enter 即可提交。`help`、`status`、`audit` 和 `stats` 都在本地运行，不调用模型。
+
+**任务中断或验收失败时**，先用 `/orchestrator audit` 查看当时的模型组合、执行模式和确认决定。没有调用的角色会单独标明。最多展示六条关键操作，优先保留影响未知的调用、写入、工作区变化和失败记录。即使命令失败，也可能已改动文件。按 `Ctrl+O` 展开原任务可查看完整操作列表。有任务正在运行时，`audit 2` 查看前一个任务。
+
+例如，`npm test` 第一次成功（`E1`），第二次失败（`E2`），验收记录会指向 `E2`。修复后在最终版本上重跑成功（`E3`），验收者必须在对应条件下引用 `E3`。
+
+**怎样看统计。** `stats` 对每次有有效结果的用户提交只计一次，包含 `steered` 转向。运行中的任务、损坏记录和宿主错误不计入总量。执行质量单独统计已通过验收或在执行、验收阶段未完成的任务。「返工后通过 2/3」表示有 3 个任务经历过返工，其中 2 个最终通过。平均耗时扣除确认等待。每条必跑命令按绑定条件汇总最终状态。缺价会标注费用未知或部分缺失，供应商明确返回零费用时显示 `$0`。
+
+**怎样比较模型组合。** `stats pairs` 只统计上述进入执行的任务。两个角色各自按当时的供应商和模型 ID 分组，互换角色算另一组。假如一组执行了 3 个任务，通过 2 个，合计花费 0.90 美元，每项通过任务分摊 0.45 美元，包含失败任务消耗。费用不完整或没有通过任务时不显示均摊。比较时应选相近任务，保持工具权限一致。思考级别和执行模式不同的任务仍可能在同一组。
 
 ### 无头模式与 CLI 参数
+
+使用 `--orchestrator-mode` 只覆盖当前进程的执行模式。例如，先查看修改计划。
+
+```sh
+pi --model orchestrator --orchestrator-mode plan -p "修复 paginate.ts 处理空列表的问题并运行测试"
+```
+
+Print 和 JSON 模式无法弹窗确认，`ask` 会直接返回计划，执行者不会启动。命令正常退出可能只表示计划已交付，自动化脚本应检查最终记录的 `status`。
 
 保存组合后，可以直接通过 `--model orchestrator` 以非交互模式运行：
 
@@ -160,6 +196,10 @@ pi --model orchestrator \
 
 **JSON 与 RPC 客户端。** 每条 `tool_execution_update.partialResult.details` 都是当时的进度快照。
 
+- `executionMode` 记录生效模式。等待确认时的进度包含 `approvalStartedAt`。RPC 客户端会收到方法为 `confirm` 的 `extension_ui_request`。要执行，回复 `{"type":"extension_ui_response","id":"<请求 ID>","confirmed":true}`。拒绝或取消确认只保留计划。未设时限时会等到收到响应或任务中断，无法处理确认的客户端可使用 `plan`。
+- 进入确认流程的最终记录包含 `approval.decision`（`approved`、`declined`、`unavailable` 或 `interrupted`）和 `approval.waitMs`。`planned` 表示只生成了计划，在 `/orchestrator stats` 中单独统计。只有 `accepted` 表示委派任务已通过验收。
+- `partial` 记录可包含简短的 `failureReason`。计划绑定了必跑命令时，`commandChecks` 会列出对应的验收条件、Shell、脱敏预览、最近一次匹配的证据 ID（如有）和结果。状态包括 `passed`（成功）、`failed`（失败）、`missing`（无匹配记录）、`stale`（变更后未重跑）、`interrupted`（已中断）和 `unverified`（缺少可信退出状态）。仅计划时，命令列为待执行。旧会话可能缺少这些字段。
+- `operations[].workspaceEffect` 区分写入工具成功返回（`write`）、检测到工作区变化（`changed`）和影响未知（`unknown`）。字段缺失时仍可能有工作区外部的副作用。
 - `operations` 保留最近 32 条工具记录。`operationOffset` 表示省略的早期记录数，缺省为零。`nodeOperationCounts` 保留每个阶段的完整计数。宿主返回命令退出码时，记录包含 `exitCode`。
 - 阶段切换时会发送完整的 `timeline` 和 `criteria`。后续更新中的 `handoffReduced: true` 表示交接文字和验收条件共用 4,096 个 UTF-16 码元的预览空间。需要展示全文时，可保留最近一次完整版本。
 - 最终工具结果和交互式终端始终保留完整的有序记录。进度预览不会改变发给模型的内容。
@@ -172,6 +212,7 @@ pi --model orchestrator \
 ```json
 {
   "version": 1,
+  "executionMode": "auto",
   "planner": {
     "provider": "anthropic",
     "id": "claude-opus-4-6",
@@ -191,6 +232,7 @@ pi --model orchestrator \
 | 字段 | 取值范围 / 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `planner` / `executor` | `{ provider, id, thinkingLevel }` | — | 实体模型引用与推理级别（复用 Pi 已有凭证） |
+| `executionMode` | `"auto"` \| `"ask"` \| `"plan"` | `"auto"` | 自动执行、确认后执行或仅看计划 |
 | `maxRepairRounds` | 整数 `0–5` | `3` | 验收返回 `revise` 后的最大返工轮次 |
 | `deadlineSeconds` | 整数 `0` 或 `1–3600` | `0` | 单次编排任务的超时时间（秒）。`0` 表示不限时，探索性长任务会一直运行到完成、手动取消或转向 |
 | `locale` | `"en" \| "zh" \| "auto"` | `"en"` | 界面显示语言（`"auto"` 跟随系统环境；也可用 `PI_ORCHESTRATOR_LANG=zh\|en` 单次覆盖） |
@@ -208,7 +250,7 @@ pi --model orchestrator \
 
 供应商报错时，回复会指出出错阶段和模型。鉴权失败时检查密钥或用 `/login` 重新登录。回复达到输出上限时，可以缩小任务范围，或选择输出上限更高的模型。取消后会停止等待卡住的模型流和内置只读工具。对中断的写入，请先核对结果再重试。
 
-**凭证与会话记录。** 诊断信息、命令预览和网址标签会遮盖常见的凭证字段。工具仍收到原始参数。中断恢复需要保留完整命令或目标，Pi 保存会话时也会保存这些数据，下一轮规划者可以读取。请通过环境变量或凭证管理器提供密钥，避免把密钥写入命令或网址。分享会话文件、日志或 RPC 输出前请先检查内容。
+**凭证与会话记录。** 诊断和预览会遮盖常见凭证。工具仍收到原始参数。即使手动取消任务，Pi 也可能把嵌套工具的原始参数保存到会话文件。转向或超时后，下一轮规划者可以查询被中断的命令或操作目标。请通过环境变量或凭证管理器提供密钥，分享会话文件、日志和 RPC 输出前先检查内容。
 
 ---
 
@@ -245,6 +287,11 @@ sequenceDiagram
         PL-->>O: answer_directly(answer, evidence?)
     else 需要修改工作区或执行验证
         PL-->>O: submit_plan(kind, steps, criteria C1..Cn)
+        break 仅看计划、未同意或无法确认
+            O-->>A: planned
+            A-->>P: 返回计划，不启动执行者
+            P-->>U: 计划与后续操作
+        end
         loop 直至通过验收、阻塞或耗尽返工次数
             O->>EX: 批准的步骤、C1..Cn 与规划阶段证据
             loop 查找、修改与测试
@@ -264,14 +311,14 @@ sequenceDiagram
         end
     end
 
-    O-->>A: 终态结果 (answered | accepted | partial | steered)
+    O-->>A: 终态结果 (answered | planned | accepted | partial | steered)
     A-->>P: 仅在本地流式发出一条公开 assistant 正文
     P-->>U: 交付最终回复
 ```
 
 ### 核心设计要点
 
-1. **单条公开回复边界**：Pi 的 `message_update` 会实时向客户端推送正文。为避免内部规划草稿或未经核验的执行声明提前泄露，`extension.ts` 将普通请求路由到本地流适配器（`provider.ts`），先发出 `orchestrate_run` 工具调用，待编排进入终态后再由适配器将唯一最终正文流式交付给主会话。（而 `reason === "direct"` 的内部压缩摘要请求则直连执行模型，不启动编排。）
+1. **单条公开回复边界**：Pi 的 `message_update` 会实时向客户端推送正文。为避免内部规划草稿或未经核验的执行声明提前泄露，`extension.ts` 将普通请求路由到本地流适配器（`provider.ts`），先发出 `orchestrate_run` 工具调用，待编排进入终态后再由适配器将唯一最终正文流式交付给主会话。（而 `reason === "direct"` 的内部压缩摘要请求在 `auto` 模式下使用执行模型，在 `ask` 和 `plan` 下使用规划模型，不启动编排。）
 2. **结构化内部契约（`contracts.ts`）**：内部阶段的普通文本输出不会改变状态或结束阶段，模型必须调用经 TypeBox 校验的控制工具（`answer_directly`、`submit_plan`、`submit_work`、`finish_review`）。
 3. **证据与修订版本账本（`evidence.ts`、`workspace.ts`、`evidence-checks.ts`）**：`edit` / `write` 使用目标文件快照，Shell 和其他可能修改工作区的工具使用可取消的 Git 或目录指纹。副作用无法判定时使旧证据失效。`checkReview()` 要求每个工作条件有当前修订的证据，改动后至少有一次非变更检查，绑定命令还须在对应条件下引用匹配的成功 Shell 记录。
 4. **分角色上下文预算与缓存友好打包（`context.ts`、`stage-runner.ts`）**：`StageContextState` 增量追加配对的交换组和预算估算，直接替换或移除不再保留的原始载荷。`prepareRoleRequest()` 保留最新交换，并尽量复用稳定前缀。`intactEvidenceIds` 只包含实际发给模型且未缩减的证据。
@@ -283,7 +330,10 @@ sequenceDiagram
 | [`src/extension.ts`](src/extension.ts) | 注册虚拟模型 `orchestrator`、本地适配器、CLI 标志、转向/关闭钩子、状态栏及 `orchestrate_run` 工具 |
 | [`src/commands.ts`](src/commands.ts) | 斜杠命令解析、当前状态、自动补全及角色选择流程 |
 | [`src/settings.ts`](src/settings.ts) | 设置的默认值、取值范围及输入解析 |
-| [`src/session-stats.ts`](src/session-stats.ts) | 当前会话分支的任务去重、结果和用量统计 |
+| [`src/plan-approval.ts`](src/plan-approval.ts) | 显示计划、在终端滚动查看、处理 RPC 确认与取消 |
+| [`src/session-recovery.ts`](src/session-recovery.ts) | 在当前分支定位历史任务、记录取消信息、从压缩后的会话恢复核对提示 |
+| [`src/task-audit.ts`](src/task-audit.ts) | 本地查询任务详情，展示必跑命令的最终结果 |
+| [`src/session-stats.ts`](src/session-stats.ts) | 按用户消息去重，统计当前分支的结果、返工成效、耗时和用量 |
 | [`src/diagnostics.ts`](src/diagnostics.ts) | 限制供应商诊断文本长度、遮盖常见凭证字段并给出处理建议 |
 | [`src/deadline.ts`](src/deadline.ts) | 任务时限和模型、内置只读工具的取消处理 |
 | [`src/provider.ts`](src/provider.ts) | 本地流适配器，将每次编排工具调用与对应的结果配对 |
@@ -294,7 +344,7 @@ sequenceDiagram
 | [`src/run.ts`](src/run.ts) | 任务生命周期、阶段交接、验收返工、规划者跨轮上下文与最终结果 |
 | [`src/stage-config.ts`](src/stage-config.ts) | 选择阶段所用模型、工具权限和提示词，校验规划者提交的答复或计划 |
 | [`src/stage-runner.ts`](src/stage-runner.ts) | 单个阶段内的模型与工具调用、私有对话记录和完成条件校验 |
-| [`src/stage-loop-guard.ts`](src/stage-loop-guard.ts) | 识别连续批次中的重复读取、重复查询中断记录和相同工具错误 |
+| [`src/stage-loop-guard.ts`](src/stage-loop-guard.ts) | 识别重复读取、重复恢复查询和交替失败 |
 | [`src/model-call.ts`](src/model-call.ts) | 模型请求、流式响应状态、重试等待与每次调用的用量和耗时 |
 | [`src/workflow-state.ts`](src/workflow-state.ts) | 纯净工作流状态类型、`Usage` 与输入缓存命中率汇总（`summarizeInputCacheHit` / `summarizeTotalsCacheHit`）、`SteerAbortError` 与确定性阶段进度条状态解析 |
 | [`src/criteria.ts`](src/criteria.ts) | 轻量级验收条件匹配（`findCriterionCheck`）、关键词提取与“通过态/证据引用”分离解析 |
@@ -327,7 +377,7 @@ npm test
 npm run benchmark
 ```
 
-离线基准测量进度消息序列化、工作区指纹、展开视图重绘和长会话追问的本地开销。测试和基准均无需 API 密钥。[查看测量方法和示例结果](docs/orchestrator/verification.md)
+离线基准测量大小窗口下的编排、进度消息序列化、工作区指纹、展开视图重绘和长会话追问。测试和基准均无需 API 密钥。[查看测量方法和示例结果](docs/orchestrator/verification.md)
 
 测试矩阵覆盖：
 - 长任务回归：重复失败与正常探索、文件写入后转向、原始上下文有界保留及淘汰证据的重读、精确命令验收
@@ -338,6 +388,8 @@ npm run benchmark
 - 真实终端 PTY 双列选择、模糊筛选、`Esc` 清空筛选、零匹配禁止 `Enter` 保存、`Ctrl+X` 互换角色、`Ctrl+L` 实时语言切换与实时工作流展开（`interactive.exp`、`interactive-picker.exp`、`interactive-picker-empty.exp`、`interactive-en.exp`）
 - 窄屏与宽屏布局、粘贴、筛选、鼠标和键盘输入、切换模型后重开历史会话（`test/picker.test.mjs`、`interactive-compact.exp`、`interactive-history.exp`）
 - RPC 模型选择、`/orchestrator swap`、`/orchestrator config`、运行中查询 `/orchestrator status`、分支统计 `/orchestrator stats`、执行中 `steer` 转向与热重载升级
+- 执行模式、窄屏计划预览、确认期间的文件变更、超时和转向、跨轮确认隔离、会话压缩路由（`test/approval.test.mjs`、`test/interactive-approval.exp`、`test/orchestrator.test.mjs`）
+- 取消与超时后重开会话、本地验收查询、必跑命令重试和返工成效（`test/recovery.test.mjs`、`test/audit.test.mjs`、`test/interactive-history.exp` 和 `test/orchestrator.test.mjs`）
 
 更多设计细节与实测记录可查阅：
 - [双模型编排设计文档 (`docs/orchestrator/design.md`)](docs/orchestrator/design.md)

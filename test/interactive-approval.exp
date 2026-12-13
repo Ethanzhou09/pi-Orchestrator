@@ -1,0 +1,33 @@
+# The first selection should leave the workspace untouched, even after scrolling.
+set timeout 8
+set stty_init "rows 16 columns 52"
+log_user 0
+proc see {pattern} {
+    expect {
+        -re $pattern {return}
+        timeout {puts stderr "Timed out waiting for $pattern"; exit 1}
+        eof {puts stderr "Pi exited while waiting for $pattern"; exit 1}
+    }
+}
+set root [lindex $argv 0]
+spawn -noecho pi -na -ne -ns -np -nc --no-mcp --no-session -e $root -e [file join $root test models.ts] --model orchestrator --orchestrator-planner fixture-p/p --orchestrator-executor fixture-e/e
+see {Ask before execution}
+send -- "Update sample.txt."
+after 80
+send -- "\r"
+see {Send this plan}
+see {Update sample.txt}
+see {▸ Keep plan only}
+send -- "\033\[F"
+see {sample.txt contains OK}
+if {[file exists sample.txt]} {puts stderr "wrote before confirmation"; exit 1}
+if {[lindex $argv 1] eq "run"} {
+    send -- "\033\[C"
+    see {▸ Run plan}
+    send -- "\r"
+    see {Reviewed fixture}
+} else {
+    send -- "\r"
+    see {executor did not start}
+}
+send -- "\004"

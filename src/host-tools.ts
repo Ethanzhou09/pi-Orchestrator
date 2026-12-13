@@ -1,5 +1,5 @@
 import type { Plan } from "./contracts.ts";
-import { diagnosticText } from "./diagnostics.ts";
+import { commandLabel, diagnosticText } from "./diagnostics.ts";
 
 export const READ_TOOLS = new Set(["read", "find", "grep", "ls"]);
 export const WRITE_TOOLS = new Set(["edit", "write"]);
@@ -48,7 +48,7 @@ export function describeToolCall(name: string, args: Record<string, unknown>): {
   }
   if (name === "ls") return { target: path ?? "." };
   if (isShellTool(name)) {
-    const command = typeof args.command === "string" ? diagnosticText(args.command, 60) : undefined;
+    const command = typeof args.command === "string" ? commandLabel(args.command, name, 60) : undefined;
     return { target: command };
   }
   const target = targetArgument(args, ["path", "file_path", "url", "query", "name", "target"]);

@@ -322,7 +322,10 @@ function startRpc(t, cwd, env, args, responders = {}) {
     ]);
     return events.slice(start).filter(e => e.type === "message_end" && e.message.role === "assistant").map(e => e.message);
   }
-  return {command, picks, inputs, promptAndSettle, events, notifications};
+  function respond(event, response) {
+    child.stdin.write(JSON.stringify({type: "extension_ui_response", id: event.id, ...response}) + "\n");
+  }
+  return {command, picks, inputs, promptAndSettle, events, notifications, respond};
 }
 
 async function waitForRpcEvent(notifications, matches) {
@@ -1074,7 +1077,7 @@ test("RPC swaps saved roles without persisting temporary overrides, and explains
   assert.match(status, /Shared window: 96K/);
   assert.match(await run("swap extra"), /Usage/);
   const help = await run("help");
-  for (const command of ["status", "stats", "config", "swap"]) assert.ok(help.includes("/orchestrator " + command));
+  for (const command of ["status", "stats", "stats pairs", "config", "swap"]) assert.ok(help.includes("/orchestrator " + command));
   assert.equal(readFileSync(path, "utf8"), unchanged);
   assert.match(await run("config lang zh"), /PI_ORCHESTRATOR_LANG=en/);
   assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), saved);
@@ -1110,3 +1113,388 @@ test("RPC status shows ongoing work, then the completed stage timings without ma
   assert.match(lastStatus(), /Effective pair · fixture-p\/p → fixture-e\/e/);
   assert.equal(events.filter(e => e.type === "agent_start").length, 1);
 });
+
+function modeFixture(t, scenario, mode, profile = {}) {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-mode-"));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const config = join(cwd, "config");
+  mkdirSync(config);
+  const path = join(config, "orchestrator.json");
+  writeFileSync(path, JSON.stringify({version: 1, ...profile}));
+  const env = { ...process.env, PI_CODING_AGENT_DIR: config, PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    PI_ORCHESTRATOR_LANG: "en", ORCHESTRATOR_TEST: scenario };
+  const args = ["-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session",
+    "-e", root, "-e", join(root, "test/models.ts"), "--model", "orchestrator",
+    "--orchestrator-planner", "fixture-p/p", "--orchestrator-executor", "fixture-e/e"];
+  if (mode) args.push("--orchestrator-mode", mode);
+  return { cwd, path, env, args, sample: join(cwd, "sample.txt") };
+}
+
+const modeReceipt = events => events.filter(e => e.type === "message_end" && e.message.toolName === "orchestrate_run")
+  .map(e => e.message.details);
+const confirmation = event => event.type === "extension_ui_request" && event.method === "confirm";
+const notice = events => events.findLast(e => e.type === "extension_ui_request" && e.method === "notify")?.message;
+
+test("RPC stats pairs separates the two directions after a live role swap and runs locally", async t => {
+  const {args, cwd, path, env, sample} = modeFixture(t, "pair-stats", undefined, {
+    planner: {provider: "fixture-p", id: "p", thinkingLevel: "off"},
+    executor: {provider: "fixture-e", id: "e", thinkingLevel: "off"},
+  });
+  writeFileSync(sample, "PRIVATE_SAMPLE");
+  const {events, command, promptAndSettle} = startRpc(t, cwd, env, args.slice(0, args.indexOf("--orchestrator-planner")));
+  const query = async sub => {
+    const before = events.length;
+    await command("prompt", {message: "/orchestrator " + sub});
+    const recent = events.slice(before);
+    assert.equal(recent.some(e => e.type === "agent_start" || e.type === "tool_execution_start"), false);
+    return notice(recent);
+  };
+  assert.match(await query("stats pairs"), /No delegated results/);
+  for (const sub of ["stats pair", "stats pairs extra"]) assert.match(await query(sub), /Usage/);
+  await promptAndSettle("Read sample.txt.");
+  assert.match(await query("stats pairs"), /1 model pair · Planner & Reviewer → Executor/);
+  await query("swap");
+  await promptAndSettle("Inspect sample.txt again.");
+  assert.deepEqual(modeReceipt(events).map(item => item.status), ["accepted", "partial"]);
+  const profile = readFileSync(path, "utf8");
+  const pairs = await query("stats pairs");
+  assert.match(pairs, /2 model pairs/);
+  assert.match(pairs, /fixture-p\/p → fixture-e\/e\s+Delegated 1 · First-pass accepts 1 · Not accepted 0/);
+  assert.match(pairs, /fixture-e\/e → fixture-p\/p\s+Delegated 1 · First-pass accepts 0 · Not accepted 1/);
+  assert.doesNotMatch(pairs, /PRIVATE_SAMPLE|sample.txt|follow-up|First pair/);
+  assert.match(await query("stats"), /Delegated 2 · First-pass accepts 1 · Not accepted 1/);
+  assert.equal(readFileSync(path, "utf8"), profile);
+});
+
+for (const mode of ["plan", "ask"]) {
+  test("Pi headless " + mode + " returns one validated plan with exact checks and no executor", t => {
+    const {args, cwd, env, path} = modeFixture(t, "required-command", mode);
+    const output = spawnSync("pi", [...args, "--mode", "json", "-p", "Run the exact command."], {cwd, env, encoding: "utf8", timeout: 15000});
+    assert.equal(output.status, 0, output.stderr);
+    const events = output.stdout.trim().split("\n").map(line => JSON.parse(line));
+    const [details] = modeReceipt(events);
+    assert.equal(details.status, "planned");
+    assert.equal(details.executionMode, mode);
+    assert.equal(details.approval?.decision, mode === "ask" ? "unavailable" : undefined);
+    assert.equal(details.stage, "plan");
+    assert.equal(details.totals.executor.calls, 0);
+    assert.deepEqual(details.operations, []);
+    assert.deepEqual(resolveStageStates(details), {plan: "done", execute: "pending", review: "pending"});
+    const outputText = events.filter(e => e.type === "message_end" && e.message.role === "assistant" && e.message.stopReason === "stop");
+    assert.equal(outputText.length, 1);
+    const text = outputText[0].message.content[0].text;
+    assert.match(text, /executor did not start/);
+    assert.match(text, /C1 · Check succeeds/);
+    assert.ok(text.includes("C1 · bash · " + JSON.stringify("printf '%s\\n' verified")));
+    assert.doesNotMatch(text, /C2|PRIVATE/);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), {version: 1});
+  });
+}
+
+test("Pi rejects an unknown execution mode before dispatch", t => {
+  const {args, cwd, env, sample} = modeFixture(t, "success", "typo");
+  const output = spawnSync("pi", [...args, "-p", "Update sample.txt."], {cwd, env, encoding: "utf8", timeout: 15000});
+  assert.notEqual(output.status, 0);
+  assert.match(output.stdout + output.stderr, /auto, ask or plan/);
+  assert.equal(existsSync(sample), false);
+});
+
+for (const mode of ["ask", "plan"]) {
+  test("RPC " + mode + " answers questions without a dialog or an executor call", async t => {
+    const {args, cwd, env} = modeFixture(t, "direct", mode);
+    const {events, promptAndSettle} = startRpc(t, cwd, env, args);
+    const replies = await promptAndSettle("Explain recursion.");
+    assert.equal(replies.at(-1).content[0].text, "Direct fixture.");
+    assert.equal(events.filter(confirmation).length, 0);
+    assert.equal(modeReceipt(events)[0].totals.executor.calls, 0);
+  });
+}
+
+for (const approved of [false, true]) {
+  test("RPC approval " + (approved ? "covers the repair loop once" : "can keep the plan without a write"), async t => {
+    const {args, cwd, env, sample} = modeFixture(t, "repair", undefined, {executionMode: "ask"});
+    const {events, command, notifications, respond, promptAndSettle} = startRpc(t, cwd, env, args);
+    // UI requests and progress travel through separate host channels. Either may arrive first.
+    const waiting = Promise.all([
+      waitForRpcEvent(notifications, confirmation),
+      waitForRpcEvent(notifications, e => e.partialResult?.details?.approvalStartedAt !== undefined),
+    ]);
+    const replies = promptAndSettle("Update sample.txt.");
+    const [dialog] = await waiting;
+    assert.match(dialog.message, /fixture-e\/e.*3 repair rounds/);
+    assert.match(dialog.message, /1\. Update sample\.txt[\s\S]*C1 · sample\.txt contains OK/);
+    assert.doesNotMatch(JSON.stringify(events), /PRIVATE_PLAN|PRIVATE_REPORT/);
+    assert.equal(existsSync(sample), false);
+    await command("prompt", {message: "/orchestrator status"});
+    assert.match(notice(events), /Current task.*Waiting for plan approval/);
+    assert.match(notice(events), /Execution mode · ask/);
+    respond(dialog, {confirmed: approved});
+    const text = (await replies).at(-1).content[0].text;
+    assert.equal(events.filter(confirmation).length, 1);
+    const [details] = modeReceipt(events);
+    assert.equal(details.approval.decision, approved ? "approved" : "declined");
+    assert.ok(details.approval.waitMs >= 0 && details.approval.waitMs <= details.durationMs);
+    if (approved) {
+      assert.equal(text, "Reviewed fixture.");
+      assert.equal(details.status, "accepted");
+      assert.equal(details.repairRounds, 1);
+      assert.equal(readFileSync(sample, "utf8"), "OK");
+    } else {
+      assert.match(text, /Plan kept.*executor did not start/);
+      assert.equal(details.status, "planned");
+      assert.equal(details.totals.executor.calls, 0);
+      assert.equal(existsSync(sample), false);
+      await command("prompt", {message: "/orchestrator stats"});
+      assert.match(notice(events), /Accepted 0.*Not accepted 0.*Plan only 1/);
+    }
+    await command("prompt", {message: "/orchestrator status"});
+    assert.match(notice(events), /Approval wait/);
+  });
+}
+
+test("RPC a late approval after steering cannot start the original plan", async t => {
+  const {args, cwd, env} = modeFixture(t, "steer", "ask");
+  const {events, notifications, command, respond, promptAndSettle} = startRpc(t, cwd, env, args);
+  const waiting = waitForRpcEvent(notifications, confirmation);
+  const replies = promptAndSettle("Run slow check.");
+  const dialog = await waiting;
+  await command("steer", {message: "STEER_OVERRIDE"});
+  respond(dialog, {confirmed: true});
+  assert.equal((await replies).at(-1).content[0].text, "Steered fixture OK.");
+  const receipts = modeReceipt(events);
+  assert.deepEqual(receipts.map(r => r.status), ["steered", "answered"]);
+  assert.equal(receipts[0].approval.decision, "interrupted");
+  assert.ok(receipts.every(r => !r.totals.executor.calls && !r.operations.length));
+});
+
+test("RPC the task deadline includes approval wait and ignores late approval", async t => {
+  const {args, cwd, env, sample} = modeFixture(t, "success", "ask", {deadlineSeconds: 1});
+  const {events, notifications, respond, command, promptAndSettle} = startRpc(t, cwd, env, args);
+  const waiting = waitForRpcEvent(notifications, confirmation);
+  const replies = promptAndSettle("Update sample.txt.");
+  const dialog = await waiting;
+  assert.match((await replies).at(-1).content[0].text, /timed out/i);
+  respond(dialog, {confirmed: true});
+  await command("prompt", {message: "/orchestrator status"});
+  const [details] = modeReceipt(events);
+  assert.equal(details.approval.decision, "interrupted");
+  assert.equal(details.status, "partial");
+  assert.equal(details.totals.executor.calls, 0);
+  assert.equal(existsSync(sample), false);
+  assert.match(notice(events), /Approval wait/);
+});
+
+test("RPC mode changes use saved settings, report process overrides and preserve unknown fields", async t => {
+  const {args, cwd, env, path, sample} = modeFixture(t, "success", "plan", {future: 1});
+  const {events, command, promptAndSettle} = startRpc(t, cwd, env, args, {
+    select: event => event.options.find(option => /Execution mode|^ask ·/.test(option)),
+  });
+  const saved = () => JSON.parse(readFileSync(path, "utf8"));
+  const send = async value => {
+    await command("prompt", {message: "/orchestrator " + value});
+    return notice(events);
+  };
+  assert.match(await send("config"), /ask .*--orchestrator-mode plan/s);
+  assert.equal(saved().executionMode, "ask");
+  assert.match(await send("config mode maybe"), /auto, ask or plan/);
+  assert.equal(saved().executionMode, "ask");
+  assert.match(await send("config mode auto timeout 30"), /--orchestrator-mode plan/);
+  assert.equal(saved().executionMode, "auto");
+  assert.equal(saved().deadlineSeconds, 30);
+  assert.equal(saved().future, 1);
+  assert.match(await send("status"), /Execution mode · plan/);
+  assert.match(await send("help"), /mode <auto\|ask\|plan>/);
+  assert.equal(events.filter(e => e.type === "agent_start").length, 0);
+  await promptAndSettle("Update sample.txt.");
+  assert.equal(modeReceipt(events)[0].status, "planned");
+  assert.equal(existsSync(sample), false);
+});
+
+for (const approved of [true, false]) {
+  test("Pi terminal approval " + (approved ? "runs with an explicit selection" : "keeps the plan by default"), t => {
+    if (spawnSync("expect", ["-v"]).error?.code === "ENOENT") return t.skip("requires Expect for a pseudo-terminal");
+    const {cwd, env, sample} = modeFixture(t, "success", undefined, {executionMode: "ask"});
+    const result = spawnSync("expect", [join(root, "test/interactive-approval.exp"), root, approved ? "run" : "keep"], {
+      cwd, env: {...env, TERM: "xterm-256color"}, encoding: "utf8", timeout: 20000,
+    });
+    assert.equal(result.status, 0, result.stderr || result.error?.message);
+    if (approved) assert.equal(readFileSync(sample, "utf8"), "OK");
+    else assert.equal(existsSync(sample), false);
+  });
+}
+
+test("RPC approval rechecks planner reads, drops old listings and retains the audit trail", async t => {
+  const {args, cwd, env, sample} = modeFixture(t, "approval-freshness", "ask");
+  writeFileSync(sample, "BEFORE_EDIT");
+  writeFileSync(join(cwd, "stable.txt"), "SAME_FILE");
+  args.push("--tools", "orchestrate_run,read,ls");
+  const {events, notifications, respond, promptAndSettle} = startRpc(t, cwd, env, args);
+  const waiting = waitForRpcEvent(notifications, confirmation);
+  const replies = promptAndSettle("Verify both files.");
+  const dialog = await waiting;
+  writeFileSync(sample, "AFTER_EDIT");
+  respond(dialog, {confirmed: true});
+  assert.equal((await replies).at(-1).content[0].text, "Verified current contents.");
+  const [details] = modeReceipt(events);
+  assert.equal(details.status, "accepted");
+  assert.deepEqual(details.operations.map(op => [op.id, op.tool]), [["E1", "read"], ["E2", "read"], ["E3", "ls"], ["E4", "read"]]);
+  assert.deepEqual(details.checks, [{criterion: "C1", evidence: ["E4"]}]);
+  assert.equal(readFileSync(sample, "utf8"), "AFTER_EDIT");
+});
+
+for (const mode of ["plan", "ask", "auto"]) {
+  test("RPC session compaction respects " + mode + " mode before delegation", async t => {
+    const {args, cwd, env} = modeFixture(t, "mode-compaction", mode);
+    writeFileSync(join(env.PI_CODING_AGENT_DIR, "settings.json"), JSON.stringify({compaction: {keepRecentTokens: 10}}));
+    const {events, command, promptAndSettle} = startRpc(t, cwd, env, args);
+    for (let step = 1; step <= 2; step++) {
+      const replies = await promptAndSettle("Summarize this observation " + step + ". " + "text ".repeat(240));
+      assert.equal(replies.at(-1).content[0].text, "Read-only reply.");
+    }
+    const result = await command("compact");
+    assert.match(result.summary, mode === "auto" ? /Executor summarized/ : /Planner summarized/);
+    assert.equal(events.filter(confirmation).length, 0);
+    assert.equal(modeReceipt(events).length, 2);
+  });
+}
+
+test("RPC an invalid stored mode prompts a settings fix without replacing the model pair", async t => {
+  const {args, cwd, env, sample, path} = modeFixture(t, "success", undefined, {executionMode: "typo"});
+  args[args.indexOf("--model") + 1] = "fixture-p/p";
+  const {command, picks, events, promptAndSettle} = startRpc(t, cwd, env, args);
+  await command("set_model", {provider: "orchestrator", modelId: "orchestrator"});
+  assert.equal(picks.length, 0);
+  assert.match(notice(events), /Execution mode must be/);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), {version: 1, executionMode: "typo"});
+  await command("prompt", {message: "/orchestrator config mode plan"});
+  assert.match(notice(events), /Plan only/);
+  const replies = await promptAndSettle("Update sample.txt.");
+  assert.match(replies.at(-1).content[0].text, /executor did not start/);
+  assert.equal(existsSync(sample), false);
+  assert.equal(picks.length, 0);
+});
+
+test("RPC previous approval cannot authorize a later turn and the planner remembers a declined plan", async t => {
+  const {args, cwd, env, sample} = modeFixture(t, "approval-turns", "ask");
+  writeFileSync(sample, "original");
+  const {events, notifications, respond, promptAndSettle} = startRpc(t, cwd, env, args);
+  const first = waitForRpcEvent(notifications, confirmation);
+  const verify = promptAndSettle("Verify the file.");
+  const oldDialog = await first;
+  respond(oldDialog, {confirmed: true});
+  assert.equal((await verify).at(-1).content[0].text, "Verified the file.");
+  const second = waitForRpcEvent(notifications, confirmation);
+  const replace = promptAndSettle("Replace the file.");
+  const newDialog = await second;
+  assert.notEqual(oldDialog.id, newDialog.id);
+  respond(oldDialog, {confirmed: true});
+  respond(newDialog, {cancelled: true});
+  assert.match((await replace).at(-1).content[0].text, /executor did not start/);
+  const followup = await promptAndSettle("What happened to the second task?");
+  assert.equal(followup.at(-1).content[0].text, "The second task stopped after planning.");
+  assert.deepEqual(modeReceipt(events).map(r => r.status), ["accepted", "planned", "answered"]);
+  assert.equal(events.filter(confirmation).length, 2);
+  assert.equal(readFileSync(sample, "utf8"), "original");
+});
+
+for (const mode of ["cancel", "timeout"]) {
+  test("Pi restores " + mode + " recovery on reopening the branch without repeating the dispatch", async t => {
+    const {args, cwd, env} = modeFixture(t, mode + "-recovery", "auto", {deadlineSeconds: mode === "timeout" ? 1 : 15});
+    const session = join(cwd, "recovery.jsonl");
+    args.splice(args.indexOf("--no-session"), 1, "--session", session);
+    const first = startRpc(t, cwd, env, args);
+    const earlier = await first.promptAndSettle("Earlier request.");
+    assert.equal(earlier.at(-1).content[0].text, "Earlier reply.");
+    if (mode === "cancel") {
+      await Promise.all([
+        waitForRpcEvent(first.notifications, e => e.type === "tool_execution_update" && e.toolName === "bash" &&
+          e.partialResult?.content.some(block => block.type === "text" && block.text.includes("SIDE_EFFECT_READY"))),
+        first.command("prompt", {message: "Append once."}),
+      ]);
+      await Promise.all([
+        once(first.notifications, "settled", {signal: AbortSignal.timeout(8000)}),
+        first.command("abort"),
+      ]);
+    } else {
+      const replies = await first.promptAndSettle("Append once.");
+      assert.match(replies.at(-1).content[0].text, /timed out/i);
+    }
+    assert.equal(readFileSync(join(cwd, "done.txt"), "utf8"), "written");
+    const second = startRpc(t, cwd, {...env, ORCHESTRATOR_REOPEN: "1"}, args);
+    for (const rpc of [first, second]) {
+      await rpc.command("prompt", {message: "/orchestrator status"});
+      const status = notice(rpc.events);
+      assert.match(status, mode === "cancel" ? /Last task cancelled · Execute/ : /Last task: Not accepted/);
+      assert.match(status, /Check their targets[\s\S]*E1 bash[\s\S]*done.txt/);
+      assert.doesNotMatch(status, /Answered by planner|HIDDEN123/);
+    }
+    if (mode === "cancel") {
+      const entries = readFileSync(session, "utf8").trim().split("\n").map(JSON.parse);
+      // Pi can separately persist nested tool arguments. Check the extension's cancellation data.
+      const records = entries.filter(e => e.customType === "pi-orchestrator.cancelled");
+      assert.equal(records.length, 1);
+      assert.match(records[0].data.actions[0], /\[redacted\].*done.txt/);
+      assert.doesNotMatch(JSON.stringify(records), /HIDDEN123|SIDE_EFFECT_READY/);
+    }
+    const verify = await second.promptAndSettle("Check the previous operation.");
+    assert.equal(verify.at(-1).content[0].text, "Confirmed once.");
+    assert.deepEqual(modeReceipt(second.events)[0].operations.map(op => op.tool), ["read"]);
+    await second.command("prompt", {message: "/orchestrator status"});
+    assert.match(notice(second.events), /Answered by planner/);
+    assert.doesNotMatch(notice(second.events), /cancelled|Check their targets/);
+    const next = await second.promptAndSettle("A new question.");
+    assert.equal(next.at(-1).content[0].text, "New task.");
+    assert.equal(readFileSync(join(cwd, "done.txt"), "utf8"), "written");
+    assert.equal(second.events.some(e => e.type === "tool_execution_start" && e.toolName === "bash"), false);
+  });
+}
+
+for (const scenario of ["audit-blocked", "audit-repair"]) {
+  test("Pi audit uses the latest exact command after failure and repair · " + scenario, async t => {
+    const repair = scenario === "audit-repair";
+    const {args, cwd, env} = modeFixture(t, scenario, "auto");
+    mkdirSync(join(cwd, ".cache"));
+    const {events, command, promptAndSettle} = startRpc(t, cwd, env, args);
+    const query = async sub => {
+      const size = events.length;
+      await command("prompt", {message: "/orchestrator " + sub});
+      assert.equal(events.slice(size).some(e => e.type === "agent_start" || e.type === "tool_execution_start"), false);
+      return notice(events.slice(size));
+    };
+    assert.match(await query("audit"), /No matching task/);
+    for (const sub of ["audit 0", "audit 1abc", "audit -1", "audit 1 2"]) assert.match(await query(sub), /Usage .*audit/);
+    const replies = await promptAndSettle("Probe twice.");
+    const text = replies.at(-1).content[0].text;
+    const [details] = modeReceipt(events);
+    assert.equal(details.status, repair ? "accepted" : "partial", text);
+    assert.doesNotMatch(text, /INCORRECT_PASS|HIDDEN123/);
+    assert.equal(details.commandChecks.length, 1);
+    assert.equal(details.commandChecks[0].state, repair ? "passed" : "failed");
+    assert.equal(details.commandChecks[0].evidenceId, repair ? "E3" : "E2");
+    assert.doesNotMatch(JSON.stringify(details.commandChecks), /HIDDEN123/);
+    assert.equal(details.repairRounds, repair ? 1 : 0);
+    const output = await query("audit");
+    assert.doesNotMatch(output, /HIDDEN123|INCORRECT_PASS|Check E1 and E2/);
+    assert.match(output, /\[redacted\]/);
+    assert.match(output, repair ? /✓ C1 Probe succeeds \[E3\]/ : /! C1 Probe succeeds/);
+    assert.match(output, repair ? /C1 · Passed · E3 · exit 0/ : /C1 · Failed · E2/);
+    if (repair) {
+      assert.equal(text, "Verified after repair.");
+      assert.match(output, /1 repair round/);
+    } else {
+      assert.match(text, /second probe failed[\s\S]*1 required command[\s\S]*orchestrator audit/);
+      assert.match(output, /Not accepted[\s\S]*second probe failed/);
+      assert.match(await query("status"), /orchestrator audit/);
+    }
+    await promptAndSettle("Another request.");
+    assert.match(await query("audit"), /Answered by planner/);
+    assert.equal(await query("audit 2"), output.replace("Last task", "Task #2 (newest first)"));
+    assert.match(await query("audit 3"), /No matching task/);
+    const stats = await query("stats");
+    assert.match(stats, repair ? /Delegated 1.*First-pass accepts 0.*Accepted after repair 1\/1/ : /Delegated 1.*Not accepted 1/);
+    assert.match(stats, repair ? /Required commands 1 · Passed 1/ : /Required commands 1 · Failed 1/);
+    assert.doesNotMatch(stats, /HIDDEN123|counter|Probe succeeds/);
+    assert.equal(readFileSync(join(cwd, ".cache/counter"), "utf8"), repair ? "xxx" : "xx");
+    assert.equal(modeReceipt(events).length, 2);
+  });
+}

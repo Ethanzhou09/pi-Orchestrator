@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Plan, Review } from "./contracts.ts";
+import { commandLabel } from "./diagnostics.ts";
 import { criterionIdMatches, extractCriterionKeywords, findCriterionCheck, requiredCommandsForPlan, type CommandRequirement } from "./criteria.ts";
 
 export type Evidence = {
@@ -13,6 +14,8 @@ export type Evidence = {
   revision: number;
   mutated: boolean;
   interrupted?: true;
+  /** Requested command, including failed or interrupted attempts. Never sufficient for acceptance. */
+  attemptDigest?: string;
   /** Host-confirmed shell success, keyed by the exact, unabridged command argument. */
   commandDigest?: string;
 };
@@ -31,8 +34,37 @@ export function formatEvidenceObservation(e: Evidence): string {
   return e.result ? `${header}\n${e.result}` : header;
 }
 
-function matchesCommand(e: Evidence, tool: string, digest: string, revision: number): boolean {
-  return !e.error && !e.interrupted && e.revision === revision && e.tool === tool && e.commandDigest === digest;
+export const commandStates = ["passed", "missing", "stale", "failed", "interrupted", "unverified"] as const;
+export type CommandCheck = {
+  criterion: string;
+  tool: CommandRequirement["tool"];
+  preview: string;
+  state: typeof commandStates[number];
+  evidenceId?: string;
+};
+
+/** A later failed or unconfirmed rerun supersedes a previous pass even on an unchanged workspace. */
+function latestAttempt(binding: CommandRequirement, evidence: readonly Evidence[], revision: number) {
+  const digest = commandDigest(binding.command);
+  const entry = evidence.findLast(e => e.tool === binding.tool && (e.attemptDigest ?? e.commandDigest) === digest);
+  const state: CommandCheck["state"] = !entry ? "missing" : entry.interrupted ? "interrupted" : entry.error ? "failed"
+    : entry.commandDigest !== digest ? "unverified" : entry.revision !== revision ? "stale" : "passed";
+  return { state, ...(entry ? { evidenceId: entry.id } : {}) };
+}
+
+export function commandChecks(
+  bindings: readonly CommandRequirement[], evidence: readonly Evidence[], revision: number,
+): CommandCheck[] {
+  return bindings.map(binding => ({
+    criterion: binding.criterion, tool: binding.tool, preview: commandLabel(binding.command, binding.tool, 120),
+    ...latestAttempt(binding, evidence, revision),
+  }));
+}
+
+function commandReference(result: Pick<CommandCheck, "state" | "evidenceId">): string {
+  if (result.state === "passed") return result.evidenceId!;
+  if (result.state === "missing") return "not observed on the current revision";
+  return result.state + " (" + result.evidenceId + "), no current proof";
 }
 
 export function prioritizeReviewEvidence(evidence: readonly Evidence[], criteria: string[], revision: number) {
@@ -83,12 +115,10 @@ export function checkReview(review: Review, plan: Plan, evidence: readonly Evide
       return entry && !entry.error && !entry.interrupted ? [entry] : [];
     }) ?? [];
     for (const binding of required) {
-      const hash = commandDigest(binding.command);
-      const matches = (e: Evidence) => matchesCommand(e, binding.tool, hash, revision);
-      if (!cited.some(matches)) {
-        const observed = currentSuccessfulEvidence.filter(matches).slice(-6).map(e => e.id);
+      const result = latestAttempt(binding, evidence, revision);
+      if (result.state !== "passed" || !cited.some(e => e.id === result.evidenceId)) {
         throw new Error(`Missing successful ${binding.tool} command evidence for ${id}: ${JSON.stringify(binding.command)}. ` +
-          (observed.length ? `Cite ${observed.join(", ")} in ${id}.` : "Not observed on the current revision; revise or block."));
+          (result.state === "passed" ? `Cite ${result.evidenceId} in ${id}.` : commandReference(result) + ". Revise or block."));
       }
     }
     if (!check || cited.length !== check.evidence.length || (needsEvidence && !cited.some(e => e.revision === revision))) {
@@ -129,9 +159,7 @@ export function validateDirectAnswerEvidence(
 export function formatRequiredCommandEvidence(
   bindings: readonly CommandRequirement[], evidence: readonly Evidence[], revision: number,
 ): string {
-  return bindings.map((binding, index) => {
-    const hash = commandDigest(binding.command);
-    const receipt = evidence.findLast(e => matchesCommand(e, binding.tool, hash, revision));
-    return `${index + 1}. ${binding.criterion}: ${receipt?.id ?? "not observed on the current revision"}`;
-  }).join("\n");
+  return bindings.map((binding, index) =>
+    `${index + 1}. ${binding.criterion}: ${commandReference(latestAttempt(binding, evidence, revision))}`,
+  ).join("\n");
 }

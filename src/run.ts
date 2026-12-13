@@ -1,15 +1,18 @@
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type { CommandRequirement } from "./criteria.ts";
+import { diagnosticText } from "./diagnostics.ts";
 import { EvidenceLedger } from "./evidence.ts";
 import { clip } from "./format.ts";
 import { t } from "./i18n.ts";
-import { hashText, hashTools, type PlannerThread, type PlannerThreadSignatureBase, type PreparedPlanTurn } from "./planner-thread.ts";
+import { canAsk, confirmPlan, planPreview, type Approval } from "./plan-approval.ts";
+import { currentPlanReadIds, hashText, hashTools, type PlannerThread, type PlannerThreadSignatureBase, type PreparedPlanTurn } from "./planner-thread.ts";
 import { modelName, type Profile } from "./profile.ts";
 import { buildStageConfig } from "./stage-config.ts";
 import { runStage, type PlanStageResult, type StageRuntime } from "./stage-runner.ts";
 import type { TaskSnapshot } from "./task-input.ts";
 import {
   capStreamPreview, cloneTotals, emptyUsage, isSteerAbort, previewHandoff, sumUsage,
-  type Activity, type BudgetInfo, type CallMetric, type FinishedDetails, type LiveActivity, type Milestone, type Stage, type Totals,
+  type Activity, type BudgetInfo, type CallMetric, type FinishedDetails, type LiveActivity, type Milestone, type Operation, type Stage, type Totals,
 } from "./workflow-state.ts";
 
 export { SteerAbortError, sumUsage } from "./workflow-state.ts";
@@ -17,6 +20,7 @@ export type { Activity, BudgetInfo, CallMetric, FinishedDetails, Milestone, Mode
 export type RunTaskOptions = Pick<StageRuntime, "hostStreamOptions" | "resolveSessionId"> & {
   plannerThread?: PlannerThread;
   hostSessionId?: string;
+  onCancelled?: (stage: Stage, operations: readonly Operation[]) => void;
 };
 
 // Serializing the entire ledger on every JSON/RPC event costs O(n²) over a run.
@@ -35,6 +39,8 @@ export async function runTask(
 ) {
   const m = t();
   const startedAt = Date.now();
+  const executionMode = profile.executionMode ?? "auto";
+  let approval: Approval | undefined;
   const liveLimit = ctx.mode === "tui" ? undefined : LIVE_OPERATION_LIMIT;
   const totals: Totals = {
     planner: { model: modelName(profile.planner), calls: 0, usage: emptyUsage() },
@@ -42,6 +48,7 @@ export async function runTask(
   };
   let repairRound = 0;
   let currentCriteria: string[] | undefined;
+  let bindings: CommandRequirement[] = [];
   let currentBudget: BudgetInfo | undefined;
   let contextReduced = false;
   let ledger = new EvidenceLedger();
@@ -63,6 +70,7 @@ export async function runTask(
     const criteria = preview?.criteria ?? currentCriteria;
     onActivity({
       status: "running",
+      executionMode,
       stage: currentStage,
       timeline: [...(preview?.timeline ?? timeline)],
       ...(preview ? { handoffReduced: true } : {}),
@@ -94,13 +102,15 @@ export async function runTask(
   function finish(
     status: FinishedDetails["status"],
     text: string,
-    extra: Pick<FinishedDetails, "checks" | "verdict"> = {},
+    extra: Pick<FinishedDetails, "checks" | "verdict" | "failureReason"> = {},
   ) {
     const usage = emptyUsage();
     sumUsage(usage, totals.planner.usage);
     sumUsage(usage, totals.executor.usage);
     const details: FinishedDetails = {
       status,
+      executionMode,
+      ...(approval ? { approval } : {}),
       stage: currentStage,
       totals,
       timeline,
@@ -109,6 +119,7 @@ export async function runTask(
       startedAt,
       durationMs: Math.max(0, Date.now() - startedAt),
       criteria: currentCriteria,
+      ...(bindings.length ? { commandChecks: ledger.commandChecks(bindings) } : {}),
       repairRounds: repairRound,
       ...(contextReduced ? { contextReduced: true } : {}),
       callMetrics,
@@ -153,7 +164,9 @@ export async function runTask(
 
   function partial(reason: string, extra: Pick<FinishedDetails, "checks" | "verdict"> = {}) {
     const actions = ledger.formatRecentActions(m.run);
-    const text = [m.run.notAcceptedPrefix + reason, ledger.hasInterruptedOperations && m.run.verifyInterrupted, actions && m.run.recentActionsLabel + actions]
+    const gaps = ledger.commandChecks(bindings).filter(check => check.state !== "passed").length;
+    const text = [m.run.notAcceptedPrefix + reason, ledger.hasInterruptedOperations && m.run.verifyInterrupted,
+      gaps && m.audit.gaps(gaps) + " " + m.audit.hint, actions && m.run.recentActionsLabel + actions]
       .filter(Boolean).join("\n\n");
     commitIfEligible(
       text,
@@ -165,13 +178,14 @@ export async function runTask(
         finalReply: clip(text, 2400),
       }),
     );
-    return finish("partial", text, extra);
+    return finish("partial", text, { ...extra, failureReason: diagnosticText(reason, 480) });
   }
 
-  const PLAN_HANDOFF = "Fulfill the latest user request. Answer questions using the conversation or read-only evidence. Delegate requested actions.";
+  const planHandoffText = "Fulfill the latest user request. Answer questions using the conversation or read-only evidence. Delegate requested actions." +
+    (snapshot.recoveryNote ? "\n" + snapshot.recoveryNote : "");
 
   const heartbeat = setInterval(() => {
-    const since = liveActivity.modelState?.startedAt ?? liveActivity.operationStartedAt;
+    const since = liveActivity.approvalStartedAt ?? liveActivity.modelState?.startedAt ?? liveActivity.operationStartedAt;
     if (!signal.aborted && (liveActivity.retrying?.retryAt || (since !== undefined && Date.now() - since >= 3000))) {
       publish(liveActivity);
     }
@@ -223,23 +237,57 @@ export async function runTask(
       publish,
     };
 
-    planDecision = await runStage(runtime, { kind: "plan", handoff: PLAN_HANDOFF, config: planConfig, preparedTurn });
+    planDecision = await runStage(runtime, { kind: "plan", handoff: planHandoffText, config: planConfig, preparedTurn });
     if ("answer" in planDecision) {
       commitIfEligible(planDecision.answer, JSON.stringify({ status: "delivered" }));
       return finish("answered", planDecision.answer);
     }
 
     const { plan } = planDecision;
-    currentCriteria = plan.criteria;
+    bindings = plan.requiredCommands ?? [];
+    const previewPlan = executionMode === "auto" ? undefined : planPreview(plan, m);
+    currentCriteria = previewPlan?.criteria ?? plan.criteria;
+    // No executor request (including repairs) can start before this decision.
+    if (executionMode === "ask" && previewPlan) {
+      if (canAsk(ctx)) {
+        const approvalStartedAt = Date.now();
+        currentBudget = undefined;
+        progress(m.mode.waiting);
+        publish({ approvalStartedAt });
+        if (liveLimit !== undefined) preview = previewHandoff(timeline, currentCriteria);
+        let decision: Approval["decision"] = "interrupted";
+        try {
+          decision = await confirmPlan(ctx, profile, previewPlan.text, signal, m) ? "approved" : "declined";
+        } finally {
+          approval = { decision, waitMs: Math.max(0, Date.now() - approvalStartedAt) };
+        }
+      } else {
+        approval = { decision: "unavailable", waitMs: 0 };
+      }
+    }
+    signal.throwIfAborted();
+    if (previewPlan && approval?.decision !== "approved") {
+      const reason = approval?.decision === "unavailable" ? m.mode.unavailable : approval ? m.mode.declined : m.mode.plan;
+      const next = approval?.decision === "declined" ? m.mode.retry : m.mode.next;
+      const text = [previewPlan.text, reason, next].join("\n\n");
+      timeline[0] = { ...timeline[0], messages: previewPlan.steps };
+      commitIfEligible(text, JSON.stringify({ status: "planned", executed: false }));
+      return finish("planned", text);
+    }
+    let refresh = false;
+    if (approval?.decision === "approved" && ledger.entries.length) {
+      const currentIds = await currentPlanReadIds(planDecision.planReads, ctx.cwd, signal);
+      refresh = ledger.retainPlanningReads(currentIds);
+    }
     const numberedCriteria = plan.criteria.map((criterion, i) => `C${i + 1}: ${criterion}`).join("\n");
     const numberedSteps = plan.steps.map((step, i) => `${i + 1}. ${step}`).join("\n");
-    const bindings = plan.requiredCommands ?? [];
     const commands = bindings.map(({ criterion, tool, command }, i) => `${i + 1}. ${criterion} ${tool}: ${JSON.stringify(command)}`).join("\n");
     const planHandoff = "Approved plan:\n" + numberedSteps + "\nAcceptance criteria:\n" + numberedCriteria +
-      (commands ? "\nRequired commands (exact shell command arguments; run successfully on the final revision and cite under the bound criterion):\n" + commands : "");
+      (commands ? "\nRequired commands (exact shell command arguments; run successfully on the final revision and cite under the bound criterion):\n" + commands : "") +
+      (refresh ? "\nSome planning observations changed or could not be verified after approval. Re-check relevant state before acting and preserve intervening edits." : "");
     let feedback = "";
 
-    enter("execute", m.run.titles.execute, plan.steps);
+    enter("execute", m.run.titles.execute, previewPlan?.steps ?? plan.steps);
     for (let round = 0; round <= profile.maxRepairRounds; round++) {
       repairRound = round;
       const report = await runStage(runtime, {
@@ -276,7 +324,9 @@ export async function runTask(
       }
       repairRound = round + 1;
       enter("execute", m.run.titles.repair, [review.message]);
-      feedback = "\nRequired repairs:\n" + review.message;
+      feedback = "\nRequired repairs:\n" + review.message +
+        (commands ? "\nLatest required command results (by binding number). Re-check after changes:\n" +
+          ledger.requiredCommandEvidence(bindings) : "");
     }
     throw new Error(m.run.maxRepairsReached);
   } catch (e) {
@@ -288,7 +338,10 @@ export async function runTask(
           .filter(Boolean).join("\n\n");
         return finish("steered", text);
       }
-      if ((reason as Error | undefined)?.name !== "TimeoutError") throw e;
+      if ((reason as Error | undefined)?.name !== "TimeoutError") {
+        options.onCancelled?.(currentStage, ledger.operations);
+        throw e;
+      }
       return partial(m.run.timedOut);
     }
     return partial(e instanceof Error ? e.message : String(e));

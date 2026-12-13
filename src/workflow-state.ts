@@ -1,9 +1,13 @@
 import type { AssistantMessageDiagnostic, Usage } from "@earendil-works/pi-ai";
 import type { Review } from "./contracts.ts";
+import { criterionIdMatches } from "./criteria.ts";
 import { diagnosticText } from "./diagnostics.ts";
+import { commandStates, type CommandCheck } from "./evidence-checks.ts";
 import { formatCost, sliceText } from "./format.ts";
 import { t } from "./i18n.ts";
+import type { Approval } from "./plan-approval.ts";
 import type { Role } from "./profile.ts";
+import { executionModes, type ExecutionMode } from "./settings.ts";
 
 export type Stage = "plan" | "execute" | "review";
 export type Milestone = { stage: Stage; title: string; model: string; messages: string[]; startedAt?: number };
@@ -13,6 +17,8 @@ export type Operation = {
   durationMs?: number; fingerprintMs?: number;
   /** Structured host metadata from a completed shell command, never parsed from its output. */
   exitCode?: number;
+  /** Reason for advancing the evidence revision. Absence is not proof a command had no side effects. */
+  workspaceEffect?: "write" | "changed" | "unknown";
   /** Terminal success/failure omits state for compatibility with persisted records. */
   state?: "running" | "interrupted";
   /** Exact destination of an interrupted dispatch, separate from the display target. */
@@ -25,7 +31,7 @@ export type RetryInfo = { attempt: number; maxAttempts: number; reason: string; 
 export type ModelPhase = "waiting" | "thinking" | "generating";
 export type ModelState = { phase: ModelPhase; startedAt: number };
 export const MAX_STREAM_PREVIEW_CHARS = 4000;
-type UsageTotal = { calls: number; usage: Usage; unknownCost?: boolean };
+export type UsageTotal = { calls: number; usage: Usage; unknownCost?: boolean };
 export type Totals = Record<Role, UsageTotal & { model: string }>;
 export type CacheHitSummary = { cacheRead: number; totalInput: number; ratio: number; percent: number };
 export type CallDiagnostic = {
@@ -62,6 +68,8 @@ export type CallMetric = {
 
 export type Activity = {
   status: "running";
+  executionMode?: ExecutionMode;
+  approvalStartedAt?: number;
   stage: Stage;
   timeline: Milestone[];
   /** Headless updates can abbreviate repeated messages/criteria after the complete stage transition. */
@@ -85,10 +93,12 @@ export type Activity = {
   streamingPreview?: string;
 };
 
-export type LiveActivity = Pick<Activity, "operation" | "operationDetail" | "operationStartedAt" | "batchProgress" | "modelState" | "retrying" | "streamingPreview">;
+export type LiveActivity = Pick<Activity, "operation" | "operationDetail" | "operationStartedAt" | "batchProgress" | "modelState" | "retrying" | "streamingPreview" | "approvalStartedAt">;
 
 export type FinishedDetails = {
-  status: "answered" | "accepted" | "partial" | "steered";
+  status: "answered" | "planned" | "accepted" | "partial" | "steered";
+  executionMode?: ExecutionMode;
+  approval?: Approval;
   stage: Stage;
   totals: Totals;
   timeline: Milestone[];
@@ -98,6 +108,9 @@ export type FinishedDetails = {
   durationMs: number;
   criteria?: string[];
   checks?: Review["checks"];
+  /** Display-only snapshot of host-confirmed checks at the end of this task. */
+  commandChecks?: CommandCheck[];
+  failureReason?: string;
   verdict?: Review["verdict"];
   repairRounds: number;
   /** At least one model input was shortened to fit. Independent of headless preview limits. */
@@ -156,6 +169,7 @@ type ReportedUsage = Usage & { imageOutput?: number };
 
 const nonnegative = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n >= 0;
 const strings = (items: unknown) => Array.isArray(items) && items.every(item => typeof item === "string");
+const validStage = (stage?: Stage) => stage === undefined || stage === "plan" || stage === "execute" || stage === "review";
 
 function usableRole(role?: Totals[Role]): boolean {
   if (!role?.usage?.cost || typeof role.model !== "string" || !nonnegative(role.calls)) return false;
@@ -166,20 +180,56 @@ function usableRole(role?: Totals[Role]): boolean {
     && [usage.reasoning, usage.imageOutput, usage.cacheWrite1h].every(n => n === undefined || nonnegative(n));
 }
 
+/** A saved summary must agree with the underlying operations before we report a pass. */
+function consistentCommandChecks({ commandChecks, operations, criteria, checks, status }: FinishedDetails): boolean {
+  if (commandChecks === undefined) return true;
+  if (!Array.isArray(commandChecks) || commandChecks.length > 48) return false;
+  const byId = new Map(operations?.map(op => [op.id, op]));
+  return commandChecks.every(check => {
+    if (typeof check?.criterion !== "string" || !/^C[1-9]\d*$/.test(check.criterion) ||
+      (check.tool !== "bash" && check.tool !== "powershell") || typeof check.preview !== "string" ||
+      !commandStates.includes(check.state)) return false;
+    const index = Number(check.criterion.slice(1)) - 1;
+    if (!criteria || index >= criteria.length) return false;
+    if (status === "planned" && check.state !== "missing") return false;
+    if (status === "accepted" && check.state !== "passed") return false;
+    if (check.state === "missing") return check.evidenceId === undefined;
+    const id = check.evidenceId;
+    if (typeof id !== "string" || !/^E[1-9]\d*$/.test(id)) return false;
+    const op = byId.get(id);
+    if (!op || op.tool !== check.tool) return false;
+    if (check.state === "interrupted") return op.state === "interrupted";
+    if (op.state) return false;
+    if (check.state === "failed") return op.error === true;
+    if (op.error !== false || (op.exitCode !== undefined && op.exitCode !== 0)) return false;
+    if (check.state === "unverified") return true;
+    return op.exitCode === 0 && (status !== "accepted" ||
+      !!checks?.some(result => criterionIdMatches(result.criterion, index) && result.evidence.includes(id)));
+  });
+}
+
 /** Guard persisted records before rendering or adding them to branch totals. Older versions omit some sections. */
 export function usableReceipt(details: FinishedDetails): boolean {
-  if (!["answered", "accepted", "partial", "steered"].includes(details.status)) return false;
+  if (!["answered", "planned", "accepted", "partial", "steered"].includes(details.status)) return false;
+  if (!validStage(details.stage) || (details.executionMode !== undefined && !executionModes.includes(details.executionMode))) return false;
+  if (details.approval !== undefined && (!nonnegative(details.approval?.waitMs) ||
+    !["approved", "declined", "interrupted", "unavailable"].includes(details.approval.decision))) return false;
   if (details.totals != null && (!usableRole(details.totals.planner) || !usableRole(details.totals.executor))) return false;
   if (![details.durationMs, details.repairRounds, details.startedAt].every(n => n === undefined || nonnegative(n))) return false;
-  const { operations, timeline, callMetrics, criteria, checks } = details;
+  const { operations, timeline, callMetrics, criteria, checks, failureReason } = details;
+  if (failureReason !== undefined && typeof failureReason !== "string") return false;
   return (operations == null || (Array.isArray(operations) && operations.every(op => typeof op?.tool === "string"
+    && (op.state === undefined || op.state === "interrupted") && (op.error === undefined || typeof op.error === "boolean")
+    && (op.workspaceEffect === undefined || ["write", "changed", "unknown"].includes(op.workspaceEffect))
+    && (op.id == null || typeof op.id === "string") && (op.exitCode == null || Number.isInteger(op.exitCode))
     && (op.target == null || typeof op.target === "string") && (op.detail == null || typeof op.detail === "string"))))
     && (timeline == null || (Array.isArray(timeline) && timeline.every(node => typeof node?.title === "string"
-      && typeof node.model === "string" && strings(node.messages))))
+      && validStage(node.stage) && typeof node.model === "string" && strings(node.messages))))
     && (callMetrics == null || (Array.isArray(callMetrics) && callMetrics.every(call => call && typeof call === "object")))
     && (criteria == null || strings(criteria))
     && (checks == null || (Array.isArray(checks) && checks.every(check => typeof check?.criterion === "string"
-      && strings(check.evidence))));
+      && strings(check.evidence))))
+    && consistentCommandChecks(details);
 }
 
 export function sumUsage(total: ReportedUsage, item: ReportedUsage): void {
@@ -220,6 +270,7 @@ export function summarizePerformance(details: FinishedDetails) {
     if (start === undefined || stop === undefined || !Number.isFinite(stop - start)) continue;
     stages[node.stage] = (stages[node.stage] ?? 0) + Math.max(0, stop - start);
   }
+  if (details.approval && stages.plan !== undefined) stages.plan = Math.max(0, stages.plan - details.approval.waitMs);
   let retries = 0;
   let slowestFirstEventMs = 0;
   for (const call of details.callMetrics ?? []) {
@@ -333,7 +384,7 @@ export function resolveStoppedStage(details: WorkflowDetails): Stage {
   if ("stage" in details && details.stage) return details.stage;
   const lastNodeStage = details.timeline?.at(-1)?.stage;
   if (lastNodeStage) return lastNodeStage;
-  if (details.status === "answered") return "plan";
+  if (details.status === "answered" || details.status === "planned") return "plan";
   if (details.status === "accepted") return "review";
   const count = details.timeline?.length ?? 0;
   if (count >= 3) return "review";
@@ -348,7 +399,7 @@ export function resolveStageStates(details: WorkflowDetails): StageStates {
     if (details.stage === "execute") return { plan: "done", execute: "active", review: "pending" };
     return { plan: "done", execute: "done", review: "active" };
   }
-  if (details.status === "answered") return { plan: "done", execute: "pending", review: "pending" };
+  if (details.status === "answered" || details.status === "planned") return { plan: "done", execute: "pending", review: "pending" };
   if (details.status === "accepted") return { plan: "done", execute: "done", review: "done" };
   const terminal: StageChipState = details.status === "partial" ? "warn" : "steer";
   const stopped = resolveStoppedStage(details);

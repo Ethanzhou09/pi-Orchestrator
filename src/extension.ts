@@ -1,15 +1,16 @@
 import { Type } from "typebox";
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { chooseRoles, registerOrchestratorCommand } from "./commands.ts";
 import { taskSignal } from "./deadline.ts";
 import { setLocaleSetting, t } from "./i18n.ts";
 import { PlannerThread } from "./planner-thread.ts";
 import {
   candidates, DISPATCH, ENTRY, LEGACY_MODEL, LEGACY_PROVIDER, loadProfile,
-  modelName, readStoredLocale, saveProfile, saveSettings, type Profile, type Roles, type SettingsPatch,
+  modelName, readStoredLocale, RoleSelectionError, saveProfile, saveSettings, type Profile, type Roles, type SettingsPatch,
 } from "./profile.ts";
 import { localProvider, type ModelLimits } from "./provider.ts";
 import { runTask } from "./run.ts";
+import { applyRecovery, cancellationEntry, cancellationRecord, replayResult, startEntry } from "./session-recovery.ts";
 import { RUN_TOOL, type TaskSnapshot } from "./task-input.ts";
 import { resolveHostStreamOptionsForContext, RoleSessionPool } from "./transport.ts";
 import { modelPairLabels, workingMessage, workflowCallView, workflowView, type WorkflowDetails } from "./workflow.ts";
@@ -19,12 +20,6 @@ const selected = (model?: { provider: string; id: string }) => model?.provider =
 function needsMigration(model?: { provider: string; id: string }) {
   return (model?.provider === ENTRY && (model.id === LEGACY_MODEL || model.id === DISPATCH)) ||
     (model?.provider === LEGACY_PROVIDER && model.id === DISPATCH);
-}
-const startEntry = "pi-orchestrator.started";
-type Result = Awaited<ReturnType<typeof runTask>>;
-
-function entryMatches(entry: SessionEntry, previousId: unknown) {
-  return entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === RUN_TOOL && entry.message.toolCallId === previousId;
 }
 
 export default function orchestrator(pi: ExtensionAPI) {
@@ -40,11 +35,14 @@ export default function orchestrator(pi: ExtensionAPI) {
   for (const role of ["planner", "executor"] as const) {
     pi.registerFlag("orchestrator-" + role, { type: "string", description: "Use provider/model for the " + role + " in this process" });
   }
+  pi.registerFlag("orchestrator-mode", { type: "string", description: "Override delegation for this process (auto, ask, plan)" });
+  const getModeOverride = () => pi.getFlag("orchestrator-mode") as string | undefined;
 
   async function loadAndApplyProfile(ctx: ExtensionContext): Promise<Profile> {
     const config = await loadProfile(ctx, {
       planner: pi.getFlag("orchestrator-planner") as string,
       executor: pi.getFlag("orchestrator-executor") as string,
+      mode: getModeOverride(),
     });
     setLocaleSetting(config.locale);
     return config;
@@ -70,7 +68,8 @@ export default function orchestrator(pi: ExtensionAPI) {
     if (selected(ctx.model) && config) {
       lastConfig = config;
       const pair = modelPairLabels({ planner: modelName(config.planner), executor: modelName(config.executor) });
-      const label = `Orchestrator · ${pair.planner} (${config.planner.thinkingLevel}) → ${pair.executor} (${config.executor.thinkingLevel})`;
+      const mode = config.executionMode === "auto" ? "" : " · " + t().mode.names[config.executionMode];
+      const label = `Orchestrator${mode} · ${pair.planner} (${config.planner.thinkingLevel}) → ${pair.executor} (${config.executor.thinkingLevel})`;
       ctx.ui.setStatus(ENTRY, label);
     } else {
       if (config) lastConfig = config;
@@ -92,8 +91,9 @@ export default function orchestrator(pi: ExtensionAPI) {
         lastConfig = config;
         updateLimits(ctx, config);
         if (req.reason === "direct") {
-          const { executor } = config;
-          return { model: ctx.modelRegistry.find(executor.provider, executor.id)!, thinkingLevel: executor.thinkingLevel };
+          // Host compaction may run before a plan is approved. Keep it on the planner in guarded modes.
+          const role = config.executionMode === "auto" ? config.executor : config.planner;
+          return { model: ctx.modelRegistry.find(role.provider, role.id)!, thinkingLevel: role.thinkingLevel };
         }
         return { model: ctx.modelRegistry.find(ENTRY, DISPATCH)!, thinkingLevel: "off" };
       },
@@ -122,7 +122,7 @@ export default function orchestrator(pi: ExtensionAPI) {
     try {
       config = await loadAndApplyProfile(ctx);
     } catch (error) {
-      if (!offerPicker) throw error;
+      if (!offerPicker || !(error instanceof RoleSelectionError)) throw error;
       const picked = await chooseRoles(ctx, [], loadAndApplyProfile, names => { cachedCandidates = names; });
       if (!picked) return false;
       try {
@@ -217,6 +217,7 @@ export default function orchestrator(pi: ExtensionAPI) {
     syncIdleStatus,
     setLastConfig: config => { lastConfig = config; },
     getActivity: () => currentActivity,
+    getModeOverride,
     getRoleOverrides: () => ["orchestrator-planner", "orchestrator-executor"]
       .filter(name => pi.getFlag(name)).map(name => "--" + name),
     getCachedCandidates: () => cachedCandidates,
@@ -240,18 +241,11 @@ export default function orchestrator(pi: ExtensionAPI) {
       const branch = ctx.sessionManager.getBranch();
       const userEntry = branch.findLast(e => e.type === "message" && e.message.role === "user");
       if (!userEntry) throw new Error(m.ext.missingUserEntry);
-      const started = branch.findLast(e => e.type === "custom" && e.customType === startEntry &&
-        typeof e.data === "object" && e.data !== null && "userEntryId" in e.data && e.data.userEntryId === userEntry.id);
-      if (started?.type === "custom" && typeof started.data === "object" && started.data !== null && "runId" in started.data) {
-        const previousId = started.data.runId;
-        const receipt = branch.findLast(e => e.type === "message" && e.message.role === "toolResult" && entryMatches(e, previousId));
-        if (receipt?.type === "message" && receipt.message.role === "toolResult" && !receipt.message.isError) {
-          return { content: receipt.message.content, details: receipt.message.details as unknown as Result["details"] };
-        }
-        throw new Error(m.ext.interruptedPrevious);
-      }
+      const previous = replayResult(branch, userEntry.id);
+      if (previous) return previous;
       const config = await loadAndApplyProfile(ctx);
       lastConfig = config;
+      applyRecovery(snapshot, branch);
       pi.appendEntry(startEntry, { userEntryId: userEntry.id, runId });
       const readOnlyTools = new Set(pi.getAllTools().filter(tool => tool.annotations?.readOnlyHint === true).map(tool => tool.name));
       const interrupt = new AbortController();
@@ -280,6 +274,16 @@ export default function orchestrator(pi: ExtensionAPI) {
             resolveSessionId: (role, model) => roleSessions.sessionIdFor(role, model, hostSessionId),
             plannerThread,
             hostSessionId,
+            onCancelled(stage, operations) {
+              try {
+                if (ctx.sessionManager.getSessionId() !== hostSessionId) return;
+                const latest = ctx.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === startEntry);
+                if (latest?.type !== "custom" || (latest.data as { runId?: string })?.runId !== runId) return;
+                pi.appendEntry(cancellationEntry, cancellationRecord(runId, stage, operations, readOnlyTools));
+              } catch {
+                // Session shutdown may close the writer. Leave the start marker and preserve the host abort.
+              }
+            },
           },
         );
       } finally {

@@ -1,41 +1,75 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { formatDuration, formatTokens } from "./format.ts";
+import { diagnosticText } from "./diagnostics.ts";
+import { commandStates, type CommandCheck } from "./evidence-checks.ts";
+import { formatCost, formatDuration, formatTokens } from "./format.ts";
 import { t } from "./i18n.ts";
-import { RUN_TOOL } from "./task-input.ts";
+import { latestTask, receipt } from "./session-recovery.ts";
 import {
-  emptyUsage, hasUnknownCost, sumUsage, summarizeInputCacheHit, summarizePerformance, usableReceipt, usageCostText,
-  type FinishedDetails,
+  emptyUsage, hasUnknownCost, sumUsage, summarizeInputCacheHit, summarizePerformance, usageCostText, type FinishedDetails, type UsageTotal,
 } from "./workflow-state.ts";
 
 function roleStats() {
   return { calls: 0, usage: emptyUsage(), unknownCost: false };
 }
 
-const roles = ["planner", "executor"] as const;
-
-function receipt(entry: SessionEntry) {
-  if (entry.type !== "message") return;
-  const message = entry.message;
-  if (message.role !== "toolResult" || message.toolName !== RUN_TOOL || message.isError) return;
-  const details = message.details as FinishedDetails | undefined;
-  if (!details?.totals || !usableReceipt(details)) return;
-  return { details, toolCallId: message.toolCallId };
+function addUsage(total: UsageTotal, item: UsageTotal) {
+  total.calls += item.calls;
+  if (hasUnknownCost(item)) total.unknownCost = true;
+  sumUsage(total.usage, item.usage);
 }
 
+const roles = ["planner", "executor"] as const;
+
 export function lastResult(entries: readonly SessionEntry[]) {
-  for (let index = entries.length - 1; index >= 0; index--) {
-    const result = receipt(entries[index]);
-    if (result) return result.details;
+  const latest = latestTask(entries);
+  return latest?.kind === "finished" ? latest.details : undefined;
+}
+
+function executionStats() {
+  return {
+    tasks: 0, firstPass: 0, afterRepair: 0, withRepairs: 0, notAccepted: 0, unknownRounds: 0,
+    elapsedMs: 0, timed: 0, commands: 0,
+    checks: { passed: 0, failed: 0, missing: 0, stale: 0, interrupted: 0, unverified: 0 } satisfies Record<CommandCheck["state"], number>,
+  };
+}
+
+/** Compare delegated outcomes separately from answers, planning failures and user interruptions. */
+function delegatedResult(details: FinishedDetails) {
+  const delegated = details.stage === "execute" || details.stage === "review" || details.totals.executor.calls > 0;
+  return details.status === "accepted" || (details.status === "partial" && delegated);
+}
+
+function countExecution(stats: ReturnType<typeof executionStats>, details: FinishedDetails) {
+  stats.tasks++;
+  if (details.repairRounds > 0) stats.withRepairs++;
+  if (details.status === "partial") stats.notAccepted++;
+  else if (details.repairRounds === 0) stats.firstPass++;
+  else if (details.repairRounds > 0) stats.afterRepair++;
+  else stats.unknownRounds++;
+  if (details.durationMs !== undefined) {
+    stats.timed++;
+    stats.elapsedMs += Math.max(0, details.durationMs - (details.approval?.waitMs ?? 0));
+  }
+  for (const check of details.commandChecks ?? []) {
+    stats.commands++;
+    stats.checks[check.state]++;
   }
 }
 
-/** Only count completed receipts on this branch. A replay belongs to the same user entry. */
-export function summarizeBranch(entries: readonly SessionEntry[]) {
-  const stats = {
-    tasks: 0, answered: 0, accepted: 0, partial: 0, steered: 0,
-    repairs: 0, retries: 0, tools: 0, failures: 0, durationMs: 0,
-    planner: roleStats(), executor: roleStats(), usage: emptyUsage(),
-  };
+function executionLines(stats: ReturnType<typeof executionStats>, m: ReturnType<typeof t>) {
+  if (!stats.tasks) return [];
+  const summary = [
+    m.ext.statsExecution(stats.tasks, stats.firstPass, stats.notAccepted),
+    stats.withRepairs && m.ext.statsRecovered(stats.afterRepair, stats.withRepairs),
+    stats.unknownRounds && m.ext.statsUnknownRounds(stats.unknownRounds),
+    stats.timed === stats.tasks && m.ext.statsAverage(formatDuration(stats.elapsedMs / stats.timed)),
+  ].filter(Boolean).join(" · ");
+  const checks = commandStates.filter(state => stats.checks[state]).map(state => m.audit.states[state] + " " + stats.checks[state]);
+  return stats.commands ? [summary, [m.mode.commands + " " + stats.commands, ...checks].join(" · ")] : [summary];
+}
+
+/** Both reports count completed receipts on this branch. A replay belongs to the same user entry. */
+function* branchReceipts(entries: readonly SessionEntry[]) {
   let userId: string | undefined;
   const counted = new Set<string>();
   for (const entry of entries) {
@@ -48,8 +82,59 @@ export function summarizeBranch(entries: readonly SessionEntry[]) {
     const key = userId ?? toolCallId;
     if (counted.has(key)) continue;
     counted.add(key);
+    yield details;
+  }
+}
+
+/** Compare only delegated work. Never attribute old tasks to the currently selected models. */
+export function pairStatsText(entries: readonly SessionEntry[], m = t()): string {
+  const pairs = new Map<string, {
+    planner: string; executor: string; execution: ReturnType<typeof executionStats>; total: UsageTotal;
+  }>();
+  for (const details of branchReceipts(entries)) {
+    if (!delegatedResult(details)) continue;
+    const planner = details.totals.planner.model;
+    const executor = details.totals.executor.model;
+    const key = JSON.stringify([planner, executor]);
+    let pair = pairs.get(key);
+    if (!pair) {
+      pair = { planner, executor, execution: executionStats(), total: roleStats() };
+      pairs.set(key, pair);
+    }
+    countExecution(pair.execution, details);
+    for (const role of roles) addUsage(pair.total, details.totals[role]);
+  }
+  if (!pairs.size) return m.ext.emptyPairs;
+  const lines = [m.ext.pairsHeader(pairs.size)];
+  for (const { planner, executor, execution, total } of pairs.values()) {
+    lines.push(diagnosticText(planner, 120) + " → " + diagnosticText(executor, 120));
+    for (const line of executionLines(execution, m)) lines.push("  " + line);
+    const accepted = execution.tasks - execution.notAccepted;
+    // Charge failed attempts to the same group. Never extrapolate from partial prices.
+    const perAccepted = accepted && total.calls && !hasUnknownCost(total) &&
+      m.ext.perAccepted(formatCost(total.usage.cost.total / accepted) || "$0");
+    lines.push("  " + [m.workflow.callsCount(total.calls), formatTokens(total.usage.totalTokens) + " tok",
+      usageCostText([total], m), perAccepted].filter(Boolean).join(" · "));
+  }
+  return lines.join("\n");
+}
+
+export function summarizeBranch(entries: readonly SessionEntry[]) {
+  const stats = {
+    tasks: 0, answered: 0, planned: 0, accepted: 0, partial: 0, steered: 0,
+    repairs: 0, retries: 0, tools: 0, failures: 0, durationMs: 0,
+    execution: executionStats(),
+    approval: { approved: 0, declined: 0, unavailable: 0, interrupted: 0, waitMs: 0 },
+    planner: roleStats(), executor: roleStats(), usage: emptyUsage(),
+  };
+  for (const details of branchReceipts(entries)) {
     stats.tasks++;
     stats[details.status]++;
+    if (delegatedResult(details)) countExecution(stats.execution, details);
+    if (details.approval) {
+      stats.approval[details.approval.decision]++;
+      stats.approval.waitMs += details.approval.waitMs;
+    }
     stats.repairs += details.repairRounds ?? 0;
     stats.tools += details.operations?.length ?? 0;
     const metrics = summarizePerformance(details);
@@ -57,11 +142,8 @@ export function summarizeBranch(entries: readonly SessionEntry[]) {
     stats.durationMs += details.durationMs ?? 0;
     stats.retries += metrics.retries;
     for (const role of roles) {
-      const { calls, usage } = details.totals[role];
-      stats[role].calls += calls;
-      if (hasUnknownCost(details.totals[role])) stats[role].unknownCost = true;
-      sumUsage(stats[role].usage, usage);
-      sumUsage(stats.usage, usage);
+      addUsage(stats[role], details.totals[role]);
+      sumUsage(stats.usage, details.totals[role].usage);
     }
   }
   return stats;
@@ -83,9 +165,14 @@ export function branchStatsText(entries: readonly SessionEntry[], m = t()): stri
   };
   const tools = [m.workflow.toolCallsCount(stats.tools), m.ext.statsRepairs(stats.repairs), m.workflow.retries(stats.retries)];
   if (stats.failures) tools.push(m.workflow.failures(stats.failures));
+  const { approved, declined, unavailable, interrupted, waitMs } = stats.approval;
+  const decisions = approved + declined + interrupted + unavailable;
   return [
     m.ext.statsHeader(stats.tasks, formatDuration(stats.durationMs)),
-    m.ext.statsOutcomes(stats.answered, stats.accepted, stats.partial, stats.steered),
+    [m.ext.statsOutcomes(stats.answered, stats.accepted, stats.partial, stats.steered),
+      stats.planned && m.mode.plannedCount(stats.planned)].filter(Boolean).join(" · "),
+    ...executionLines(stats.execution, m),
+    decisions && m.mode.stats(approved, declined, unavailable, interrupted, formatDuration(waitMs)),
     tools.join(" · "),
     roleLine(m.ext.rolePlanner, stats.planner),
     roleLine(m.ext.roleExecutor, stats.executor),

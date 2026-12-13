@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { clampThinkingLevel, getSupportedThinkingLevels, type Api, type Model, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isLocaleSetting, resolveLanguage, t, type Language, type LocaleSetting } from "./i18n.ts";
-import { defaults, validateSettings, type SettingsPatch, type StoredSettings } from "./settings.ts";
+import { defaults, parseExecutionMode, validateSettings, type SettingsPatch, type StoredSettings } from "./settings.ts";
 
 export { SETTINGS_BOUNDS, UNLIMITED_DEADLINE, defaults, validateSettings } from "./settings.ts";
 export type { SettingsPatch, StoredSettings } from "./settings.ts";
@@ -17,6 +17,8 @@ export type Role = "planner" | "executor";
 type Choice = { provider: string; id: string; thinkingLevel: ModelThinkingLevel };
 export type Roles = Record<Role, Choice>;
 export type Profile = Roles & StoredSettings;
+/** Only a missing or unusable saved model can be fixed by opening the role picker. */
+export class RoleSelectionError extends Error {}
 const location = () => join(getAgentDir(), "orchestrator.json");
 export const modelName = (m: { provider: string; id: string }) => m.provider + "/" + m.id;
 
@@ -87,42 +89,50 @@ export async function loadStoredSettings(): Promise<StoredSettings & Partial<Rol
 }
 
 /** Load and validate the orchestrator profile without side effects on runtime locale. */
-export async function loadProfile(ctx: ExtensionContext, overrides: Partial<Record<Role, string>> = {}): Promise<Profile> {
+export async function loadProfile(ctx: ExtensionContext, overrides: Partial<Record<Role | "mode", string>> = {}): Promise<Profile> {
   const data = await loadStoredSettings();
   const lang = resolveLanguage(isLocaleSetting(data.locale) ? data.locale : defaults.locale);
+  validateSettings(data, lang);
+  const executionMode = overrides.mode === undefined ? data.executionMode : parseExecutionMode(overrides.mode, lang);
   const available = candidates(ctx);
   function resolve(role: Role) {
+    const override = overrides[role];
+    if (override) return choice(ctx, override, role, undefined, lang, available);
     const saved = data[role];
-    const name = overrides[role] || (saved && modelName(saved));
-    if (!name) throw new Error(t(lang).profile.missingProfile);
-    return choice(ctx, name, role, overrides[role] ? undefined : saved?.thinkingLevel, lang, available);
+    if (!saved) throw new RoleSelectionError(t(lang).profile.missingProfile);
+    try {
+      return choice(ctx, modelName(saved), role, saved.thinkingLevel, lang, available);
+    } catch (error) {
+      throw new RoleSelectionError((error as Error).message, { cause: error });
+    }
   }
-  const profile: Profile = { ...data, planner: resolve("planner"), executor: resolve("executor") };
-  validateSettings(profile, lang);
-  return profile;
+  return { ...data, executionMode, planner: resolve("planner"), executor: resolve("executor") };
 }
 
 async function updateStoredProfile(patch: Record<string, unknown>, lang?: Language): Promise<StoredSettings> {
   const dir = getAgentDir();
   const path = location();
-  let settings: Record<string, unknown> = { ...defaults };
+  let settings: Record<string, unknown> = {};
   try {
     const previous = await readStoredProfile(path);
     if (!isSupportedProfileObject(previous)) {
       throw new Error(t(lang).profile.unknownVersion);
     }
-    settings = { ...defaults, ...previous };
+    settings = previous;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
   }
-  const next = { ...settings, ...patch, version: 1 as const } as StoredSettings & Record<string, unknown>;
+  const next = { ...defaults, ...settings, ...patch, version: 1 as const } as StoredSettings & Record<string, unknown>;
   const validationLang = lang ?? resolveLanguage(isLocaleSetting(next.locale) ? next.locale : undefined);
   validateSettings(next, validationLang);
 
   await mkdir(dir, { recursive: true });
   const tmp = path + "." + randomUUID();
   try {
-    await writeFile(tmp, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+    // Existing v1 profiles opt in only when mode is explicitly saved.
+    const stored = settings.executionMode === undefined && patch.executionMode === undefined
+      ? { ...next, executionMode: undefined } : next;
+    await writeFile(tmp, JSON.stringify(stored, null, 2) + "\n", { mode: 0o600 });
     await rename(tmp, path);
   } finally {
     await rm(tmp, { force: true });
@@ -132,11 +142,12 @@ async function updateStoredProfile(patch: Record<string, unknown>, lang?: Langua
     maxRepairRounds: next.maxRepairRounds,
     deadlineSeconds: next.deadlineSeconds,
     locale: next.locale,
+    executionMode: next.executionMode,
   };
 }
 
 export async function saveProfile(roles: Roles, patch?: SettingsPatch, lang?: Language): Promise<StoredSettings> {
-  return updateStoredProfile({ ...roles, ...(patch ?? {}) }, lang);
+  return updateStoredProfile({ planner: roles.planner, executor: roles.executor, ...patch }, lang);
 }
 
 export async function saveSettings(patch: SettingsPatch, lang?: Language): Promise<StoredSettings> {

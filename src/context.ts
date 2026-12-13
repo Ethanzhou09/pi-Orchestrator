@@ -142,6 +142,25 @@ export type StageContextState = {
   turnNotice?: string;
 };
 
+// An append-only index over the retained exchanges. Messages are references, never copies of payloads.
+// Invalidate before replacing or removing any group so a compacted result cannot be resurrected.
+type TrailIndex = { cost: number; messages: Message[]; intact: Set<string>; shortened: boolean };
+const trails = new WeakMap<StageContextState, TrailIndex>();
+
+function indexExchange(index: TrailIndex, group: Exchange) {
+  index.cost += group.cost;
+  index.shortened ||= group.shortened;
+  for (const message of group.messages) index.messages.push(message);
+  for (const id of group.intactEvidenceIds) index.intact.add(id);
+}
+
+function buildTrail(state: StageContextState): TrailIndex {
+  const trail: TrailIndex = { cost: 0, messages: [], intact: new Set(), shortened: false };
+  for (const group of state.groups) indexExchange(trail, group);
+  trails.set(state, trail);
+  return trail;
+}
+
 export function createStageContextState(): StageContextState {
   return { groups: [], droppedGroups: 0, droppedEvidence: [] };
 }
@@ -150,13 +169,16 @@ export function createStageContextState(): StageContextState {
 export function appendStageExchange(
   state: StageContextState, messages: Message[], evidence: string[] = [], folded?: ReadonlyMap<string, string>,
 ): void {
-  state.groups.push({
+  const group: Exchange = {
     messages,
     cost: messages.reduce((n, m) => n + size(m), 0),
     ...exchangeEvidence(messages, folded),
     recheck: evidence.slice(-8).map(line => clipOneLine(line, 120)),
     ...(folded?.size ? { folded } : {}),
-  });
+  };
+  state.groups.push(group);
+  const index = trails.get(state);
+  if (index) indexExchange(index, group);
 }
 
 /** Append a follow-up user turn (and optional workspace-update notes) and mark the roll-over boundary. */
@@ -355,6 +377,9 @@ function reusePrefix(state: StageContextState, prefix: PinnedPrefix, usable: num
   const last = groups.length - 1;
   if (last < 0) return true;
   const available = usable - reserve - prefix.used;
+  const trail = trails.get(state);
+  if (trail && trail.cost <= available) return true;
+  trails.delete(state);
   const newest = groups[last];
   // Don't abbreviate a fresh result just to retain optional public history or observations.
   if (newest.cost > available && prefix.used > prefix.minimumUsed) return false;
@@ -405,6 +430,7 @@ function restoreFoldedReads(state: StageContextState, before: Exchange[], visibl
     const text = JSON.stringify({ evidenceId: record.evidenceId, isError: false, output });
     return { ...message, content: [{ type: "text" as const, text }] };
   });
+  trails.delete(state);
   state.groups.pop();
   appendStageExchange(state, messages, latest.recheck);
   return true;
@@ -431,11 +457,14 @@ export function prepareRoleRequest(
   const key = `${window}\0${tools.map(tool => tool.name).join(",")}\0${handoff}\0${workerReport ?? ""}`;
   let prefix = state.pinned;
   if (!prefix || prefix.key !== key || !reusePrefix(state, prefix, usable, reserve)) {
+    trails.delete(state);
     const system = createInitialSystemMessage(systemPrompt, tools)!;
     prefix = state.pinned = packFreshPrefix({ model, system, history, current, handoff, observations, evidenceIndex, window, usable, reserve, key, state, workerReport });
   }
 
-  let used = prefix.used + state.groups.reduce((n, group) => n + group.cost, 0);
+  const existing = trails.get(state);
+  const trail = existing ?? buildTrail(state);
+  let used = prefix.used + trail.cost;
   const messages = [...prefix.older, prefix.anchor, prefix.packet];
   if (state.droppedGroups) {
     for (let n = state.droppedEvidence.length; n >= 0; n--) {
@@ -449,22 +478,17 @@ export function prepareRoleRequest(
       }
     }
   }
-  const intactEvidenceIds = new Set<string>();
-  let contextReduced = prefix.shortened || state.droppedGroups > 0;
-  for (const group of state.groups) {
-    if (group.shortened) contextReduced = true;
-    for (const message of group.messages) messages.push(message);
-    for (const id of group.intactEvidenceIds) intactEvidenceIds.add(id);
-  }
-  if (before && restoreFoldedReads(state, before, intactEvidenceIds)) {
+  if (before && restoreFoldedReads(state, before, trail.intact)) {
     // The replacement has no folded references, so this repacks at most once.
     return prepareRoleRequest(model, systemPrompt, tools, history, handoff, observations, state, window, evidenceIndex, workerReport);
   }
   return {
-    context: { systemPrompt, tools, messages } as Context,
+    context: { systemPrompt, tools, messages: messages.concat(trail.messages) } as Context,
     maxTokens: Math.min(model.maxTokens, usable - used),
     estimatedInput: used,
-    contextReduced,
-    intactEvidenceIds,
+    contextReduced: prefix.shortened || state.droppedGroups > 0 || trail.shortened,
+    // Each request owns its collections, even when the next exchange just appends to the index.
+    intactEvidenceIds: new Set(trail.intact),
+    evidenceRepacked: !existing,
   };
 }

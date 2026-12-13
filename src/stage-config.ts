@@ -45,7 +45,9 @@ export function buildStageConfig<Kind extends Stage>(
   const isReadAllowed = (toolName: string) => isReadOnlyTool(toolName, readOnlyTools);
   const shell = ctx.tools.some(tool => tool.name === defaultShell) ? defaultShell
     : ctx.tools.map(tool => tool.name).find(isShellTool) ?? defaultShell;
-  const steering = kind === "plan" ? steeringHandoff(snapshot.interruptedCommand, snapshot.interruptedTargets) : undefined;
+  const steering = kind === "plan"
+    ? steeringHandoff(snapshot.interruptedCommand, snapshot.interruptedTargets, snapshot.interruptionSource)
+    : undefined;
   const hostTools = ctx.tools.filter(tool => tool.name !== RUN_TOOL && !steeringToolNames.has(tool.name) &&
     !controlToolNames.has(tool.name) && (kind === "execute" || isReadAllowed(tool.name)));
   const allowedHostToolNames = new Set(hostTools.map(tool => tool.name));

@@ -50,7 +50,7 @@ If Pi is already running, reload extensions with `/reload`.
 
 1. Run `/orchestrator` in Pi. Press `Ctrl+L` in the picker to switch between English and Chinese.
 2. Select the Planner and Reviewer (`Orchestrator Model`). Press `→` to select the Executor (`Executor Model`), then `Enter` to save and enable the pair. Use `/model orchestrator` to switch back later.
-3. Run `/orchestrator status` to check the active models, thinking levels, shared window and temporary overrides. This step makes no model calls.
+3. Run `/orchestrator status` to check the active models, execution mode, shared window and temporary overrides. This step makes no model calls. To review plans before delegation, enter `/orchestrator config mode ask`.
 4. Try a read-only question such as “Where does this project start?” For a change, ask “Fix the empty-list case in `paginate.ts`, add a regression test and run it.” Press `Ctrl+O` to inspect the tool results and review.
 
 ### Updating
@@ -69,20 +69,37 @@ Updates preserve your saved settings. To use the current defaults of three repai
 
 ## Features
 
+### Choose when to start the Executor
+
+| Save a preference in Pi | What happens after planning |
+| --- | --- |
+| `/orchestrator config mode auto` | Start the Executor immediately. This is the default, including for existing profiles. |
+| `/orchestrator config mode ask` | Show the executor model, repair limit, steps, acceptance criteria and any required commands. Wait for approval. |
+| `/orchestrator config mode plan` | Return the proposed plan in the conversation and stop before execution. |
+
+Direct answers and clarifying questions skip the dialog in all three modes. Planning can still use Pi's read tools and custom tools marked `readOnlyHint: true`. Choose trusted tools. Both roles must be configured.
+
+In the terminal, scroll with ↑/↓, Page Up/Down or the mouse wheel. **Enter keeps the plan by default.** Press → then Enter to run it. Esc keeps the plan. Approval covers the whole task, including repair rounds. The Executor can use other enabled tools and commands beyond the required checks. Pi's tool restrictions still apply.
+
+When you approve, the extension rechecks files the Planner read. Changed files, listings, searches and unverifiable results need fresh evidence. The task timeout includes time spent reading the plan. If you keep a plan, you can refine the request and send it again. A new request gets a new decision.
+
+Use `/orchestrator stats` to see approval decisions and total waiting time on the current conversation branch. Approval and review outcomes are counted separately. An approved task can still fail review.
+
 ### Questions and acceptance
 
-- For a read-only question, the Planner can use `answer_directly` with zero Executor calls. For edits, commands or independent verification, it submits a plan with `submit_plan`, delegates the work and records a decision with `finish_review`.
+- For a read-only question, the Planner can use `answer_directly` with zero Executor calls. For edits, commands or independent verification, it submits a plan with `submit_plan`. Once execution finishes, the Planner records a decision with `finish_review`.
 - **Follow-up questions about code.** After the Planner reads `paginate.ts`, ask “What happens if the list is empty?” in the same session. The Planner checks the file version and can reuse the earlier read if the file is unchanged and the full result is still in context. A changed file needs a fresh read. Questions about current directory contents or search matches need a fresh listing or search. [File version benchmark](docs/orchestrator/verification.md#规划者的文件版本检查)
 - **Evidence and revisions.** Each tool result gets an evidence ID (`E1..En`) and workspace revision (`rev`). The revision advances after observed changes, successful writes, or unknown side effects. Acceptance requires one check per criterion (`C1..Cn`) with current successful evidence for each work criterion. After a change, the reviewer must cite at least one successful check that left the final revision unchanged.
-- **Required commands.** Plans can specify the shell and exact command for a criterion. Acceptance requires a cited, successful execution on the current revision. The host supplies the exit code. Quoted UI labels such as `Save changes` do not create command requirements.
+- **Required commands.** For each binding the reviewer must cite the latest run of that exact command in the specified shell. It must have a host-confirmed exit code of zero on the final revision. A newer failure or an unconfirmed rerun invalidates an earlier pass. Quoted UI labels such as `Save changes` do not create command requirements.
 
 ### Long tasks and interruptions
 
 - **Per-role context and prompt caching.** Pi shows the smaller of the two model context windows. Each stage budgets against its own model’s window and output limit and keeps its own tool transcript. Within a Pi session, planning and review share the Planner’s model-specific `sessionId`. The Executor gets a separate ID even when both roles use the same model. As space runs low, the stage keeps evidence summaries and reuses the prompt prefix where it fits.
 - **Concurrent reads.** Up to four independent `read`, `grep`, `find` and `ls` calls can run at once. Results stay in call order. After a confirmed context overflow, Pi Orchestrator can shrink the window and repack up to twice.
-- **Repeated reads.** The model gets a warning if it rereads unchanged content already in context or immediately repeats the same abbreviated result. It can request a narrower range, follow a new lead, or reread an evicted result after other work. Two consecutive idle repeats prompt it to conclude the stage. Productive exploration has no total call limit.
-- **Steering after a write.** An interrupted dispatch is recorded once with **outcome unknown**. Even if earlier messages no longer fit, the next planner receives the exact path or URL, or a read-only reference for long targets and shell commands. It can check the actual result before retrying. Recovery never runs a command or contacts a URL.
-- **Session recovery.** Pi records a checkpoint before work starts. On replay, the extension reuses a completed result or asks you to check for side effects if it finds only the checkpoint.
+- **Repeated reads.** The model gets a warning if it rereads unchanged content already in context or immediately repeats the same abbreviated result. It can request a narrower range, follow a new lead, or reread an evicted result after other work. Two consecutive idle repeats prompt it to conclude the stage. Productive exploration has no total call limit. Reads and visible recovery pages count together. Repeated identical failures also trigger a warning and can end the stage, even if the model alternates between failed calls.
+- **Interrupted work.** After a timeout or steering, a dispatched operation may have taken effect. The next Planner can inspect its exact target or retrieve a long path, URL or command in read-only slices. Looking up this data never runs the command or visits the URL.
+- **Manual cancellation.** Pi can discard the final tool result. `/orchestrator status` and `/orchestrator audit` show the cancelled stage and up to six recent labels for tools that could have changed state. Check the workspace before retrying. A missing receipt is marked as unknown, even if the preceding task succeeded.
+- **Session recovery.** Pi records a checkpoint before work starts. On retry, the extension reuses the matching result from that task. If the result is missing or the command summary contradicts the saved operations, check the workspace before starting a new task.
 - **Tool access.** The Executor can use Pi’s enabled work tools. Planning and review have access to built-in read-only tools and custom or MCP tools marked `readOnlyHint: true`.
 
 ---
@@ -132,14 +149,33 @@ Press `Ctrl+O` for the full timeline, tool durations, acceptance checks and per-
 | `/orchestrator help` | Show the available commands, model order and settings |
 | `/orchestrator <planner> <executor>` | Directly bind two `provider/model` IDs (e.g. `/orchestrator deepseek/deepseek-v4-pro deepseek/deepseek-flash`) |
 | `/orchestrator status` | Check the effective pairing, CLI overrides, limits and current activity. When idle, inspect the last recorded task’s timings, tool failures, retries and per-role usage |
-| `/orchestrator stats` | Summarize completed runs on this branch, including outcomes, elapsed time, repairs, retries, tools, role costs and input cache hits |
+| `/orchestrator audit [n]` | Inspect a task on this branch. Use `audit` for the latest or `audit 2` for the preceding task. See the outcome, criteria, required commands, key operations and any blocker |
+| `/orchestrator stats` | Compare first-pass accepts, results after repairs and unresolved checks. See time, retries, tools, costs and input cache hits |
+| `/orchestrator stats pairs` | Compare delegated results, time, usage and cost for each recorded Planner → Executor pair |
 | `/orchestrator swap` | Swap the saved Planner and Executor models. Temporary CLI overrides stay in effect for this process and stay out of the saved pairing |
-| `/orchestrator config` | Interactively adjust `locale` (`auto`/`zh`/`en`), `maxRepairRounds` (`0–5`), and `deadlineSeconds` (`0` = unlimited, `1–3600`) |
+| `/orchestrator config` | Choose execution mode, language, repair limit or deadline interactively |
+| `/orchestrator config mode <auto\|ask\|plan>` | Save the execution mode for future tasks. Can be combined with other inline settings |
 | `/orchestrator config repair <n> timeout <s> lang <l>` | Update repair rounds, timeout (`0` disables the limit), and/or UI language inline |
 
-Tab completes subcommands and available `provider/model` names. `help`, `status` and `stats` run locally without calling a model. `stats` counts each user turn once, including interrupted runs with a `steered` receipt. It skips in-progress calls, malformed records and host errors. Missing prices are marked as unknown or partial. A provider-reported zero displays as `$0`.
+Tab completes partial arguments. A fully typed command submits on Enter. `help`, `status`, `audit` and `stats` run locally without model calls.
+
+**When a task stops**, use `/orchestrator audit` before retrying. It shows the original model pairing, execution mode and approval decision, and marks roles with no calls. Up to six operations are shown, prioritizing uncertain effects, writes, workspace changes and failures. A failed command can still change files. Use `Ctrl+O` on the original task for its complete operation list. While a task is running, `audit 2` inspects the preceding task.
+
+For example, if `npm test` passed as `E1` and a rerun failed as `E2`, the audit points to `E2`. A successful retry on the final revision supplies new evidence, such as `E3`. The reviewer must cite `E3` for that criterion.
+
+**Reading the statistics.** `stats` counts each user turn with a valid receipt once, including `steered` turns. It skips running tasks, malformed receipts and host errors. The delegated breakdown includes accepted tasks and tasks that stopped during execution or review. “Accepted after repair 2/3” means two of the three tasks that entered repair eventually passed. Average time excludes confirmation waits. Required commands count once per criterion binding using the final observed result. Missing prices are labeled unknown or partial. A provider-reported zero displays as `$0`.
+
+**Comparing model pairs.** `stats pairs` groups those delegated tasks by the original provider and model for each role. Swapping roles creates a different group. When pricing is complete, spending $0.90 on three tasks with two accepted gives $0.45 per accepted task. This includes the unsuccessful task. No per-task figure is shown if prices are missing or nothing passed. Use similar tasks and permissions for comparisons. Thinking levels and execution modes share a group.
 
 ### Headless / CLI Usage
+
+Use `--orchestrator-mode` for a process-only override. For example, preview a change without starting the Executor.
+
+```sh
+pi --model orchestrator --orchestrator-mode plan -p "Fix empty pages in paginate.ts and run the tests"
+```
+
+Print and JSON modes cannot request approval. In `ask` mode they return the plan without starting the Executor. A successful CLI exit can therefore mean a plan was delivered. Check the receipt's `status` before treating work as accepted.
 
 Once a profile is saved, run Pi non-interactively with `--model orchestrator`:
 
@@ -160,6 +196,10 @@ pi --model orchestrator \
 
 **JSON and RPC clients.** Each `tool_execution_update.partialResult.details` is a snapshot.
 
+- `executionMode` records the effective setting. In `ask`, `approvalStartedAt` marks the wait. RPC clients receive an `extension_ui_request` with method `confirm`. Reply with `{"type":"extension_ui_response","id":"<request id>","confirmed":true}` to proceed. A negative response or dismissal keeps the plan. With no deadline, the wait lasts until a reply or interruption. Use `plan` if your client cannot handle dialogs.
+- The final receipt records `approval.decision` and `approval.waitMs` when applicable. Decisions are `approved`, `declined`, `unavailable` or `interrupted`. The `planned` status means no execution took place. It has a separate count in `/orchestrator stats`. Only `accepted` means delegated work passed review.
+- A final `partial` receipt can include a short `failureReason`. For bound commands, `commandChecks` contains the criterion, shell, masked preview, latest matching evidence ID if present and a state of `passed`, `failed`, `missing`, `stale`, `interrupted` or `unverified`. A plan-only receipt lists checks without executing them. These fields are diagnostic and may be absent from older sessions.
+- `operations[].workspaceEffect` records a successful explicit write (`write`), a detected workspace difference (`changed`) or uncertain impact (`unknown`). A missing field cannot rule out external effects.
 - `operations` contains the last 32 operations. `operationOffset` counts earlier entries and defaults to zero. `nodeOperationCounts` covers all stages. Shell operations include `exitCode` when the host reports one.
 - Each stage transition carries the full `timeline` and `criteria`. During the stage, `handoffReduced: true` means the messages and criteria share a 4,096 UTF-16 code unit preview budget. Keep the last full version if you need the original text.
 - The final tool result and interactive TUI retain the complete ordered records. These previews do not change what the models receive.
@@ -172,6 +212,7 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
 ```json
 {
   "version": 1,
+  "executionMode": "auto",
   "planner": {
     "provider": "anthropic",
     "id": "claude-opus-4-6",
@@ -191,6 +232,7 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
 | Field | Range / Type | Default | Description |
 | --- | --- | --- | --- |
 | `planner` / `executor` | `{ provider, id, thinkingLevel }` | — | Physical model references and reasoning levels (reuses Pi credentials) |
+| `executionMode` | `"auto"` \| `"ask"` \| `"plan"` | `"auto"` | Automatic execution, approval before delegation or plan only |
 | `maxRepairRounds` | Integer `0–5` | `3` | Maximum rework rounds after `verdict: "revise"` |
 | `deadlineSeconds` | Integer `0` or `1–3600` | `0` | Total task timeout in seconds. `0` means no time limit, so long exploratory tasks keep running until they finish, are cancelled, or are steered |
 | `locale` | `"en" \| "zh" \| "auto"` | `"en"` | UI display language (`"auto"` detects OS locale; `PI_ORCHESTRATOR_LANG=zh\|en` overrides for a single process) |
@@ -208,7 +250,7 @@ The workflow displays the wait before a provider retry. If the server’s `Retry
 
 On a provider error, check the stage and model named in the reply. For authentication failures, check the provider key or use `/login`. If an output is cut short, narrow the task or select a model with a higher output limit. Cancellation stops waiting for stalled model streams and built-in reads. Inspect interrupted writes before retrying.
 
-**Credentials and session history.** Diagnostics, command previews and URL labels mask common credential fields. Tools still receive the original arguments. Pi can save the full interrupted command or target in session history so the next planner can inspect it. Use environment variables or a credential manager to keep secrets out of commands and URLs. Check session files, logs and RPC output before sharing them.
+**Credentials and session history.** The extension masks common credential fields in diagnostics and previews. Tools receive the original arguments. Pi can log raw nested tool arguments even on cancellation. After steering or a timeout, the next Planner can retrieve the interrupted command or target. Use environment variables or a credential manager to keep secrets out of commands and URLs. Review session files, logs and RPC output before sharing.
 
 ---
 
@@ -245,6 +287,11 @@ sequenceDiagram
         PL-->>O: answer_directly(answer, evidence?)
     else Workspace action or verification needed
         PL-->>O: submit_plan(kind, steps, criteria C1..Cn)
+        break Plan only, declined or approval unavailable
+            O-->>A: planned
+            A-->>P: Return the plan without starting the Executor
+            P-->>U: Plan and next steps
+        end
         loop Until accepted, blocked, or maxRepairRounds reached
             O->>EX: Approved steps, C1..Cn & planning evidence
             loop Implement & check
@@ -264,14 +311,14 @@ sequenceDiagram
         end
     end
 
-    O-->>A: Terminal toolResult (answered | accepted | partial | steered)
+    O-->>A: Terminal toolResult (answered | planned | accepted | partial | steered)
     A-->>P: Stream single public assistant message
     P-->>U: Final reply
 ```
 
 ### Core Design Principles
 
-1. **Single Public Reply Boundary**: Pi's `message_update` streams assistant text directly to clients. To prevent private planning drafts or unverified executor claims from leaking into the session transcript, `extension.ts` routes normal turns through a deterministic local stream adapter (`provider.ts`) that emits only a `toolCall` to `orchestrate_run` and streams the final verified text only once after `orchestrate_run` returns. (`reason === "direct"` calls such as compaction bypass the adapter and route directly to the Executor model.)
+1. **Single Public Reply Boundary**: Pi's `message_update` streams assistant text directly to clients. To prevent private planning drafts or unverified executor claims from leaking into the session transcript, `extension.ts` routes normal turns through a deterministic local stream adapter (`provider.ts`) that emits only a `toolCall` to `orchestrate_run` and streams the final verified text only once after `orchestrate_run` returns. (`reason === "direct"` calls such as compaction use the Executor in `auto` and the Planner in `ask` and `plan` modes.)
 2. **Typed Internal Contracts (`contracts.ts`)**: Plain assistant text inside any internal stage never mutates state or finishes a stage — models must invoke `answer_directly`, `submit_plan`, `submit_work`, or `finish_review` (each validated via TypeBox).
 3. **Evidence &amp; Revision Integrity (`evidence.ts`, `workspace.ts`, `evidence-checks.ts`)**: Targeted snapshots track `edit` and `write`; abortable Git or directory fingerprints track shell and other potentially mutating tools. Unknown side effects invalidate prior evidence. `checkReview()` requires current-revision evidence for each work criterion, a fresh non-mutating check after workspace changes, and every bound command's exact shell and successful host receipt under its own criterion.
 4. **Role-Isolated Context &amp; Cache-Friendly Packing (`context.ts`, `stage-runner.ts`)**: `StageContextState` appends whole exchanges with cached token estimates and releases payloads that are replaced or evicted. `prepareRoleRequest()` preserves the latest exchange and reuses the prefix when possible. Its `intactEvidenceIds` describes the outgoing context, not every result ever read in the stage.
@@ -283,7 +330,10 @@ sequenceDiagram
 | [`src/extension.ts`](src/extension.ts) | Registers virtual model `orchestrator`, local provider, CLI flags, steering/shutdown hooks, status bar, and `orchestrate_run` tool |
 | [`src/commands.ts`](src/commands.ts) | Slash commands, status, autocomplete and role selection |
 | [`src/settings.ts`](src/settings.ts) | Defaults, bounds and parsing for editable settings |
-| [`src/session-stats.ts`](src/session-stats.ts) | Deduplicated usage and outcome totals for the current branch |
+| [`src/plan-approval.ts`](src/plan-approval.ts) | Plan preview, scrollable terminal dialog, RPC approval and cancellation |
+| [`src/session-recovery.ts`](src/session-recovery.ts) | Branch-local task selection, cancellation markers and recovery after compaction |
+| [`src/task-audit.ts`](src/task-audit.ts) | Local task inspection and required command outcomes |
+| [`src/session-stats.ts`](src/session-stats.ts) | Deduplicated outcomes, repair effectiveness, time and usage for the current branch |
 | [`src/diagnostics.ts`](src/diagnostics.ts) | Bounded provider diagnostics, masking of common credential fields and recovery hints |
 | [`src/deadline.ts`](src/deadline.ts) | Task deadlines and cancellation while waiting for a provider or built-in reads |
 | [`src/provider.ts`](src/provider.ts) | Local stream adapter and pairing of each orchestration call with its result |
@@ -294,7 +344,7 @@ sequenceDiagram
 | [`src/run.ts`](src/run.ts) | Task lifecycle, handoffs, repair rounds, planner continuity, and terminal results |
 | [`src/stage-config.ts`](src/stage-config.ts) | Role model, tool permissions, instructions, and planner completion rules for each stage |
 | [`src/stage-runner.ts`](src/stage-runner.ts) | Model and tool calls within one stage, private transcript, and completion validation |
-| [`src/stage-loop-guard.ts`](src/stage-loop-guard.ts) | Detects consecutive batches of repeated reads, recovery lookups or identical tool failures |
+| [`src/stage-loop-guard.ts`](src/stage-loop-guard.ts) | Detects idle reads, repeated recovery lookups and interleaved tool failures |
 | [`src/model-call.ts`](src/model-call.ts) | Model requests, stream phase updates, retry waits and per-attempt usage and timing |
 | [`src/workflow-state.ts`](src/workflow-state.ts) | Pure workflow state types, `Usage` &amp; input cache-hit aggregation (`summarizeInputCacheHit` / `summarizeTotalsCacheHit`), `SteerAbortError`, and deterministic stage-chip state resolution |
 | [`src/criteria.ts`](src/criteria.ts) | Lightweight criterion matching (`findCriterionCheck`), keyword extraction, and pass/evidence display resolution |
@@ -327,7 +377,7 @@ npm test
 npm run benchmark
 ```
 
-The offline benchmark measures serialized live progress, workspace hashing, expanded TUI redraws and follow-ups in long conversations. See the [measurement method and sample results](docs/orchestrator/verification.md). The tests and benchmark require no API keys.
+The offline benchmark measures small and large context windows, live progress serialization, workspace hashing, expanded terminal redraws and long conversations. See the [measurement method and sample results](docs/orchestrator/verification.md). No API keys are needed.
 
 The test suite covers:
 - Long-run regressions: repeated failures versus productive exploration, steering after a file is written, bounded transcript retention and re-reading evicted evidence, and exact required-command verification
@@ -338,6 +388,8 @@ The test suite covers:
 - Interactive PTY TUI picker navigation, fuzzy filtering, `Esc` filter clear, zero-match `Enter` guard, `Ctrl+X` swap, `Ctrl+L` live language toggle, and live workflow rendering (`interactive.exp`, `interactive-picker.exp`, `interactive-picker-empty.exp`, `interactive-en.exp`)
 - Compact and wide picker layouts, bracketed paste, mouse and keyboard input, and restored sessions with a different model pairing (`test/picker.test.mjs`, `interactive-compact.exp` and `interactive-history.exp`)
 - RPC role selection, `/orchestrator swap`, `/orchestrator config`, live `/orchestrator status`, branch `/orchestrator stats`, mid-run `steer` interruption, and live extension reload upgrade
+- Execution modes, narrow terminal approval, changes during approval, deadline and steering, cross-turn isolation and compaction routing (`test/approval.test.mjs`, `test/interactive-approval.exp`, `test/orchestrator.test.mjs`)
+- Reopened sessions after timeout and cancellation, local task lookup, latest command checks and repair outcomes (`test/recovery.test.mjs`, `test/audit.test.mjs`, `test/interactive-history.exp` and `test/orchestrator.test.mjs`)
 
 For deeper architectural specifications and verification logs, see:
 - [Design Document (`docs/orchestrator/design.md`)](docs/orchestrator/design.md)

@@ -24,6 +24,138 @@ export default function(pi: ExtensionAPI) {
   const worker = fauxProvider({provider: "fixture-e", api: "fixture-e", tokensPerSecond: speed, models: [{id: "e", input: ["text"], contextWindow: 32000, maxTokens: 10000}]});
   pi.registerProvider(planner.provider);
   pi.registerProvider(worker.provider);
+  if (scenario === "pair-stats") {
+    const plan = () => call("submit_plan", {kind: "work", steps: ["Inspect sample.txt"], criteria: ["Read the file"]});
+    const inspect = () => call("read", {path: "sample.txt"});
+    planner.setResponses([plan(), accept("E1", "First pair."), inspect(), report("Second inspection.")]);
+    worker.setResponses([inspect(), report("First inspection."), plan(),
+      call("finish_review", {verdict: "blocked", checks: [], message: "Needs a follow-up."})]);
+    return;
+  }
+  if (scenario === "audit-blocked" || scenario === "audit-repair") {
+    const repair = scenario === "audit-repair";
+    const command = ': --token HIDDEN123; printf x >> .cache/counter; test "$(cat .cache/counter)" != xx || exit 7';
+    planner.setResponses([
+      call("submit_plan", {kind: "work", steps: ["Probe twice"], criteria: ["Probe succeeds"],
+        requiredCommands: [{criterion: "C1", tool: "bash", command}]}),
+      context => {
+        if (!JSON.stringify(context.messages).includes("1. C1: failed (E2)")) throw Error("missing latest failed attempt");
+        return accept("E1", "INCORRECT_PASS");
+      },
+      context => {
+        const last = context.messages.at(-1);
+        if (last?.role !== "toolResult" || !last.isError) throw Error("earlier pass superseded newer failure");
+        return call("finish_review", {verdict: repair ? "revise" : "blocked", checks: [], message: "The second probe failed."});
+      },
+      ...(repair ? [accept("E3", "Verified after repair.")] : []),
+      call("answer_directly", {answer: "Another reply."}),
+    ]);
+    worker.setResponses([
+      call("bash", {command}), call("bash", {command}), report("Check E1 and E2."),
+      context => {
+        if (!JSON.stringify(context.messages).includes("1. C1: failed (E2)")) throw Error("missing command gap during repair");
+        return call("bash", {command});
+      },
+      report("Fresh evidence E3."),
+    ]);
+    return;
+  }
+  if (scenario === "cancel-recovery" || scenario === "timeout-recovery") {
+    const timedOut = scenario === "timeout-recovery";
+    const command = ": --token HIDDEN123; printf written >> done.txt; printf SIDE_EFFECT_READY; sleep 30";
+    const verify: FauxResponseFactory[] = [
+      context => {
+        const text = JSON.stringify(context.messages);
+        const hasLookup = getCurrentTools(context.messages).some(tool => tool.name === "read_interrupted_command");
+        if (timedOut !== hasLookup || text.includes("interrupted by user steering") || text.includes("HIDDEN123")) {
+          throw Error("wrong recovery source");
+        }
+        if (!timedOut && (!text.includes("ended without a final receipt") || !text.includes("done.txt"))) {
+          throw Error("missing cancellation warning");
+        }
+        if (timedOut && !text.includes("outcome unknown")) throw Error("missing timeout warning");
+        return timedOut ? call("read_interrupted_command", {}) : call("read", {path: "done.txt"});
+      },
+      ...(timedOut ? [(context: TranscriptContext) => {
+        const result = context.messages.at(-1);
+        if (result?.role !== "toolResult" || result.content[0]?.type !== "text" ||
+          JSON.parse(result.content[0].text).chunk !== command) throw Error("lost interrupted command");
+        return call("read", {path: "done.txt"});
+      }] : []),
+      context => {
+        const last = context.messages.at(-1);
+        if (last?.role !== "toolResult" || last.content[0]?.type !== "text") throw Error("no file confirmation");
+        const record = JSON.parse(last.content[0].text);
+        if (record.output !== "written") throw Error("unexpected file contents");
+        return call("answer_directly", {answer: "Confirmed once.", evidence: [record.evidenceId]});
+      },
+      context => {
+        if (getCurrentTools(context.messages).some(tool => tool.name === "read_interrupted_command") ||
+          JSON.stringify(context.messages).includes("ended without a final receipt")) throw Error("stale recovery warning");
+        return call("answer_directly", {answer: "New task."});
+      },
+    ];
+    if (process.env.ORCHESTRATOR_REOPEN) planner.setResponses(verify);
+    else planner.setResponses([
+      call("answer_directly", {answer: "Earlier reply."}),
+      call("submit_plan", {kind: "work", steps: ["Append to file"], criteria: ["Updated once"]}),
+    ]);
+    worker.setResponses([call("bash", {command})]);
+    return;
+  }
+  if (scenario === "approval-turns") {
+    planner.setResponses([
+      call("submit_plan", {kind: "work", steps: ["Verify file"], criteria: ["Read sample.txt"]}),
+      accept("E1", "Verified the file."),
+      call("submit_plan", {kind: "work", steps: ["Replace file"], criteria: ["File changed"]}),
+      context => {
+        const last = context.messages.findLast(m => m.role === "toolResult" && m.toolName === "submit_plan");
+        if (last?.role !== "toolResult" || last.content[0]?.type !== "text" ||
+          JSON.parse(last.content[0].text).executed !== false) throw Error("missing unexecuted plan marker");
+        return call("answer_directly", {answer: "The second task stopped after planning."});
+      },
+    ]);
+    worker.setResponses([
+      call("read", {path: "sample.txt"}), report("Read E1."),
+      call("write", {path: "sample.txt", content: "UNEXPECTED"}),
+    ]);
+    return;
+  }
+  if (scenario === "mode-compaction") {
+    const direct = call("answer_directly", {answer: "Read-only reply."});
+    const summary = (role: string) => reply([fauxText(role + " summarized this session.")], {stopReason: "stop"});
+    planner.setResponses([direct, direct, summary("Planner"), summary("Planner")]);
+    worker.setResponses([summary("Executor"), summary("Executor")]);
+    return;
+  }
+  if (scenario === "approval-freshness") {
+    planner.setResponses([
+      reply(["sample.txt", "stable.txt"].map(path => fauxToolCall("read", {path})), {stopReason: "toolUse"}),
+      call("ls", {path: "."}),
+      call("submit_plan", {kind: "work", steps: ["Verify both files"], criteria: ["Confirm the current contents"]}),
+      accept("E1", "ACCEPTED_STALE"),
+      accept("E3", "ACCEPTED_LISTING"),
+      context => {
+        const last = context.messages.at(-1);
+        if (last?.role !== "toolResult" || !last.isError) throw Error("accepted an outdated observation");
+        return accept("E4", "Verified current contents.");
+      },
+    ]);
+    worker.setResponses([
+      context => {
+        const prompt = JSON.stringify(context.messages);
+        if (prompt.includes("BEFORE_EDIT") || !prompt.includes("SAME_FILE") || !prompt.includes("intervening edits")) {
+          throw Error("unexpected observations after approval");
+        }
+        return call("read", {path: "sample.txt"});
+      },
+      context => {
+        if (!JSON.stringify(context.messages).includes("AFTER_EDIT")) throw Error("did not read the latest file");
+        return report("Verified E2 and E4.");
+      },
+    ]);
+    return;
+  }
   if (scenario === "transport-model-switch") {
     const log = process.env.ORCHESTRATOR_TRANSPORT_LOG!;
     // Simulate Pi 1.7's sticky fallback: the key is only the sessionId supplied to this request.

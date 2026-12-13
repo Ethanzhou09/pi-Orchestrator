@@ -16,13 +16,13 @@ const profile = { planner: model("planner"), executor: model("executor"), maxRep
 const snapshot = { system: "Fixture", history: [{ role: "user", content: "Inspect the files.", timestamp: 0 }] };
 const call = (name, args, i) => ({ type: "toolCall", name, arguments: args, id: "tool-" + i });
 
-async function measure(reads, longReport) {
+async function measure(reads, longReport, plannerWindow) {
   let count = 0, updates = 0, bytes = 0, peak = 0;
   const config = longReport ? {
     ...profile, maxRepairRounds: 3,
     planner: { ...profile.planner, contextWindow: 32000, maxTokens: 4096 },
     executor: { ...profile.executor, contextWindow: 32000, maxTokens: 4096 },
-  } : profile;
+  } : plannerWindow ? { ...profile, planner: { ...profile.planner, contextWindow: plannerWindow } } : profile;
   let round = 0, turn = 0;
   function nextCall(current) {
     turn++;
@@ -47,8 +47,9 @@ async function measure(reads, longReport) {
     tools: [{ name: "read", description: "Read", parameters: { type: "object" } }],
     modelRegistry: {
       find: (_provider, id) => config[id],
-      streamSimple: current => ({
+      streamSimple: (current, context) => ({
         result: async () => {
+          if (plannerWindow) assert.equal(context.messages.length, 2 + count * 2);
           const block = nextCall(current);
           return { role: "assistant", api: current.api, provider: current.provider, model: current.id,
             content: [block], stopReason: "toolUse", timestamp: 0, usage: emptyUsage() };
@@ -70,13 +71,20 @@ async function measure(reads, longReport) {
   assert.equal(result.details.totals.planner.calls, longReport ? 5 : reads + 1);
   assert.equal(result.details.totals.executor.calls, longReport ? reads + 4 : 0);
   if (longReport) assert.equal(result.details.timeline.at(-1).messages[0], longReport);
-  return { reads, updates, bytes, peak, ms: Math.round(ms * 10) / 10 };
+  return { reads, plannerWindow, updates, bytes, peak, ms: Math.round(ms * 10) / 10 };
 }
 
 await measure(100);
 for (const reads of [250, 500, 1000]) {
   const runs = [];
   for (let i = 0; i < 5; i++) runs.push(await measure(reads));
+  console.log(JSON.stringify(runs.sort((a, b) => a.ms - b.ms)[2]));
+}
+
+// Retain every exchange. Every request includes the unchanged prefix and all earlier read pairs.
+for (const reads of [500, 1000, 2000]) {
+  const runs = [];
+  for (let i = 0; i < 5; i++) runs.push(await measure(reads, undefined, 192000));
   console.log(JSON.stringify(runs.sort((a, b) => a.ms - b.ms)[2]));
 }
 

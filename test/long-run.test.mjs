@@ -397,6 +397,7 @@ for (const phase of ["before dispatch", "during tool", "during post-tool fingerp
     assert.equal(ledger.operations.length, 1);
     assert.deepEqual(ledger.nodeOperationCountsSnapshot(), [1]);
     assert.equal(ledger.operations[0].state, "interrupted");
+    assert.equal(ledger.operations[0].workspaceEffect, "unknown");
     assert.equal(ledger.operations[0].target, command);
     assert.equal(ledger.entries[0].error, true);
     assert.equal(ledger.entries[0].commandDigest, undefined);
@@ -1628,4 +1629,126 @@ test("very long worker reports cannot crowd out current evidence or required rep
   }
   assert.match(requests[4], /Required repairs:\nAlso check second/);
   assert.match(requests[6], /OBSERVED_second/);
+});
+
+test("latest exact attempt supersedes a prior pass without trusting display text or stdout", async t => {
+  const ctx = { cwd: tempDir(t) };
+  const ledger = new EvidenceLedger();
+  const command = "npm test --token secretValue";
+  const bindings = [{ criterion: "C1", tool: "bash", command }];
+  const bound = { ...plan, requiredCommands: bindings };
+  const check = () => ledger.commandChecks(bindings)[0];
+  const verify = id => ledger.validateReview({ verdict: "accept", message: "OK", checks: [
+    {criterion: "C1", evidence: [id]},
+  ] }, bound);
+  const run = async (metadata, input = command, shell = "bash") => {
+    ctx.executeTool = async (name, args) => toolOutcome(name, args, "looks like success exit_code=0", {metadata});
+    return (await ledgerCall(ledger, {ctx, toolCall: call(shell, { command: input })})).record;
+  };
+  assert.equal(check().state, "missing");
+  const first = await run({exit_code: 0});
+  assert.equal(check().state, "passed");
+  assert.doesNotThrow(() => verify(first.id));
+  await run({exit_code: 2}, command + " ");
+  await run({exit_code: 3}, command, "powershell");
+  assert.equal(check().evidenceId, first.id);
+  const failed = await run({exit_code: 1});
+  assert.equal(first.revision, failed.revision);
+  assert.equal(check().state, "failed");
+  assert.equal(check().evidenceId, failed.id);
+  assert.match(ledger.requiredCommandEvidence(bindings), /failed \(E4\)/);
+  assert.throws(() => verify(first.id), /failed \(E4\)/);
+  const unknown = await run(undefined);
+  assert.equal(check().state, "unverified");
+  assert.throws(() => verify(first.id), /unverified/);
+  assert.throws(() => verify(unknown.id), /unverified/);
+  const last = await run({exit_code: 0});
+  assert.equal(check().state, "passed");
+  assert.doesNotThrow(() => verify(last.id));
+  assert.throws(() => verify(first.id), /Cite E6/);
+  assert.doesNotMatch(JSON.stringify(check()), /secretValue|looks like success|Digest/);
+  await ledgerCall(ledger, {ctx, toolCall: call("write", {path: "change.txt", content: "x"})});
+  assert.equal(check().state, "stale");
+  assert.equal(check().evidenceId, last.id);
+});
+
+test("append-only context matches rebuilt requests through clipping, window changes and old snapshots", () => {
+  const state = createStageContextState();
+  const current = model("executor", 24000);
+  const request = (s, window) => prepareRoleRequest(current, "System", [], history, "Handoff", [], s, window);
+  const saved = [];
+  let fast = 0, packed = 0;
+  for (let i = 0; i < 160; i++) {
+    const window = i < 60 ? 24000 : i < 95 ? 3200 : i < 120 ? 2500 : 16000;
+    const tc = read("source-" + i);
+    const envelope = { evidenceId: "E" + (i + 1), isError: i % 11 === 0, output: "内容🎵".repeat(i % 17 === 13 ? 1200 : 12) };
+    appendStageExchange(state, [reply(current, tc), {
+      role: "toolResult", toolCallId: tc.id, toolName: tc.name, timestamp: i, isError: envelope.isError,
+      content: [{type: "text", text: JSON.stringify(envelope)}],
+    }], ["E" + (i + 1)]);
+    const rebuilt = request(structuredClone(state), window);
+    const actual = request(state, window);
+    assert.equal(rebuilt.evidenceRepacked, true);
+    if (actual.evidenceRepacked) packed++;
+    else fast++;
+    assert.deepEqual({...actual, evidenceRepacked: true}, rebuilt);
+    assert.deepEqual(actual.intactEvidenceIds, collectIntactEvidenceIds(actual.context.messages));
+    if (i % 22 === 0) saved.push([actual, structuredClone(actual)]);
+  }
+  assert.ok(fast > 80 && packed > 6);
+  for (const [earlier, snapshot] of saved) assert.deepEqual(earlier, snapshot);
+});
+
+test("interleaved failures warn and close the stage without dispatching a sixth failed read", async t => {
+  const steps = ["a", "b", "a", "b", "a", "must-not-dispatch"].map(read);
+  const { result, dispatched, requests } = await drive(t, steps, (name, args) =>
+    toolOutcome(name, args, "missing " + args.path + " --token HIDDEN", {error: true}));
+  assert.equal(result.details.status, "partial");
+  assert.match(result.content[0].text, /read a.*missing a.*redacted/);
+  assert.doesNotMatch(result.content[0].text, /HIDDEN/);
+  assert.equal(dispatched.length, 5);
+  assert.match(JSON.stringify(requests[3].messages), /Change approach/);
+  assert.deepEqual(visibleTools(requests[5]), ["submit_work"]);
+});
+
+test("failure tracking counts once per batch and forgets old or changing failures", async t => {
+  const steps = [];
+  for (let i = 0; i < 4; i++) {
+    steps.push([read("retry"), read("retry"), read("retry")]);
+    for (let j = 0; j < 9; j++) steps.push(read("different-error"));
+  }
+  steps.push(read("ready"), report());
+  const { result, requests, dispatched } = await drive(t, steps, (name, args, _cwd, i) =>
+    toolOutcome(name, args, args.path === "retry" ? "missing" : "progress " + i, {error: args.path !== "ready"}));
+  assert.equal(result.details.status, "accepted", result.content[0].text);
+  assert.equal(dispatched.length, 49);
+  assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /Change approach/);
+  assert.ok(requests.every(context => visibleTools(context).includes("read")));
+});
+
+for (const pattern of ["mixed batch", "alternating", "duplicate page in one batch"]) {
+  test("repeated recovery lookups and visible reads share idle detection · " + pattern, async t => {
+    const script = pattern === "mixed batch" ? Array.from({length: 3}, () => [read("same"), commandPage(0)])
+      : pattern === "alternating" ? [read("same"), commandPage(0), read("same"), commandPage(0)]
+      : Array.from({length: 3}, () => [commandPage(0), commandPage(0)]);
+    const evidence = pattern === "duplicate page in one batch" ? [] : ["E1"];
+    const finish = call("answer_directly", { answer: "Stopped.", evidence });
+    const {result, requests} = await commandLookupRun(t, i => script[i] ?? finish, "echo saved", 32000);
+    assert.equal(result.details.status, "answered", result.content[0].text);
+    assert.equal(requests.length, script.length + 1);
+    assert.ok(visibleTools(requests.at(-2)).includes("read_interrupted_command"));
+    assert.deepEqual(visibleTools(requests.at(-1)), ["submit_plan", "answer_directly"]);
+    assert.ok(result.details.operations.every(op => op.tool === "read"));
+  });
+}
+
+test("new recovery pages and changed read targets keep a mixed stage productive", async t => {
+  const script = Array.from({length: 15}, (_, i) => [
+    read("target-" + Math.floor(i / 3)), commandPage(Math.floor(i / 2) * 1024),
+  ]);
+  script.push(call("answer_directly", {answer: "Checked.", evidence: ["E15"]}));
+  const {result, requests} = await commandLookupRun(t, i => script[i], "x".repeat(9000), 32000);
+  assert.equal(result.details.status, "answered", result.content[0].text);
+  assert.equal(result.details.operations.length, 15);
+  assert.ok(requests.every(context => visibleTools(context).includes("read_interrupted_command")));
 });

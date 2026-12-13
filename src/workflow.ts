@@ -1,10 +1,11 @@
 import type { KeybindingHints, Theme, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
 import { resolveCriterionDisplay } from "./criteria.ts";
-import { diagnosticText } from "./diagnostics.ts";
+import { commandLabel, diagnosticText } from "./diagnostics.ts";
 import { formatDuration, formatTokens, shortModelId } from "./format.ts";
 import { isShellTool } from "./host-tools.ts";
 import { resolveLanguage, t } from "./i18n.ts";
+import { commandCheckLines } from "./task-audit.ts";
 import { fitMiddle, plain } from "./terminal-text.ts";
 import {
   hasUnknownCost, resolveStageStates, summarizeCallDiagnostics, summarizeInputCacheHit, summarizePerformance, summarizeTotalsCacheHit, usableReceipt, usageCostText,
@@ -36,6 +37,7 @@ function operationSuffix(activity: Activity, m: ReturnType<typeof t>) {
 }
 
 export function workingMessage(activity: Activity, m = t()): string {
+  if (activity.approvalStartedAt !== undefined) return m.mode.waiting + elapsedSuffix(activity.approvalStartedAt);
   const base = m.workflow.working[activity.stage];
   if (activity.retrying) return m.ext.retryWorking(base, activity.retrying.attempt, activity.retrying.maxAttempts) + retryWait(activity, m);
   if (activity.operation) return base + " · " + plain(activity.operation) + operationSuffix(activity, m);
@@ -50,6 +52,9 @@ export function performanceLines(details: FinishedDetails, m = t()): string[] {
     const duration = stages[stage];
     return duration === undefined ? [] : [labels[stage] + " " + formatDuration(duration)];
   });
+  if (details.approval && details.approval.decision !== "unavailable") {
+    times.splice(1, 0, m.mode.waitTime + " " + formatDuration(details.approval.waitMs));
+  }
   const metrics = [
     details.operations?.length ? m.workflow.toolCallsCount(details.operations.length) : "",
     failures ? m.workflow.failures(failures) : "",
@@ -196,8 +201,8 @@ function renderOperationLine(op: Operation, expanded: boolean, width: number, th
     }
   }
   // Previous versions persisted unsanitized shell and URL labels.
-  const display = op.target && (isShellTool(op.tool) || /^https?:\/\//i.test(op.target))
-    ? diagnosticText(op.target, 300) : op.target;
+  const display = op.target && isShellTool(op.tool) ? commandLabel(op.target, op.tool, 300)
+    : op.target && /^https?:\/\//i.test(op.target) ? diagnosticText(op.target, 300) : op.target;
   const target = display ? fitMiddle(display, room - visibleWidth(suffix) - 1) : "";
   const label = theme.fg(color, prefix + (target ? " " + target : ""));
   return truncateToWidth(label + (suffix ? theme.fg("dim", suffix) : ""), width, "…");
@@ -391,7 +396,7 @@ function renderFinishedStatus(
   const label = details.status === "partial" && details.verdict === "blocked" ? m.workflow.blocked
     : details.status === "partial" && details.verdict === "revise" ? m.workflow.repairsExhausted
     : m.workflow.statusLabels[details.status];
-  const statusColor = details.status === "partial" ? "warning" : details.status === "steered" ? "accent" : "success";
+  const statusColor = details.status === "partial" ? "warning" : details.status === "steered" || details.status === "planned" ? "accent" : "success";
   const { tokens } = summarizeTotals(details.totals);
   const duration = details.durationMs ?? context.durationMs;
   const summaryMeta: string[] = [];
@@ -462,7 +467,9 @@ export function workflowView(
 
       if (running) {
         const last = details.operations.at(-1);
-        if (details.retrying) {
+        if (details.approvalStartedAt !== undefined) {
+          pushWrapped(theme.fg("accent", "    ⋯ " + workingMessage(details, m)));
+        } else if (details.retrying) {
           pushWrapped(theme.fg("warning", "    ↻ " + m.workflow.retrying(details.retrying.attempt, details.retrying.maxAttempts, plain(details.retrying.reason)) + retryWait(details, m)));
         } else if (details.operation) {
           const elapsed = operationSuffix(details, m);
@@ -487,7 +494,13 @@ export function workflowView(
           for (const op of details.operations) lines.push(renderOperationLine(op, true, width, theme));
         }
         if (expanded) {
+          if (details.failureReason) pushWrapped(theme.fg("warning", diagnosticText(details.failureReason, 480)));
           renderCriteriaMatrix(details, theme, m, pushWrapped);
+          const checks = commandCheckLines(details, m);
+          if (checks.length) {
+            pushWrapped(theme.fg("muted", theme.bold(m.mode.commands)));
+            for (const check of checks) pushWrapped("  " + plain(check));
+          }
           renderUsageBreakdown(details, theme, m, pushWrapped);
         }
         renderFinishedStatus(details, context, theme, m, pushWrapped);

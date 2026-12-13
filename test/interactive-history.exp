@@ -22,4 +22,20 @@ after 100
 send -- "\r"
 see {Current branch · 1 task}
 see {Total · 5 calls}
+send -- "/orchestrator stats pairs"
+after 100
+send -- "\r"
+see {1 model pair · Planner & Reviewer → Executor}
+see {fixture-p/p → fixture-e/e}
+see {Delegated 1 · First-pass accepts 1}
+send -- "/orchestrator audit"
+after 100
+send -- "\r"
+see {Last task · Accepted}
+see {Planner & Reviewer fixture-p/p · Executor fixture-e/e}
+see {Run automatically}
+see {C1 sample.txt contains OK}
+see {E1 write sample.txt}
+see {Write completed}
+see {E2 read sample.txt}
 send -- "\004"
