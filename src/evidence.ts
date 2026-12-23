@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ImageContent, TextContent, ToolCall } from "@earendil-works/pi-ai";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import { mapConcurrent } from "./concurrency.ts";
 import type { Plan, Review } from "./contracts.ts";
 import type { CommandRequirement } from "./criteria.ts";
 import { waitForReadOnly } from "./deadline.ts";
@@ -10,7 +9,7 @@ import {
   validateDirectAnswerEvidence, type Evidence,
 } from "./evidence-checks.ts";
 import { clip, clipOneLine } from "./format.ts";
-import { READ_TOOLS, WRITE_TOOLS, describeToolCall, extractWriteTargetPath, isShellTool, targetArgument } from "./host-tools.ts";
+import { WRITE_TOOLS, describeToolCall, extractWriteTargetPath, isShellTool, targetArgument } from "./host-tools.ts";
 import type { BatchProgress, Operation, Stage } from "./workflow-state.ts";
 import { targetFileFingerprint, workspaceFingerprint, type WorkspaceFileCache } from "./workspace.ts";
 
@@ -21,7 +20,6 @@ export {
 } from "./evidence-checks.ts";
 export { READ_TOOLS, WRITE_TOOLS, describeToolCall } from "./host-tools.ts";
 export const DEDUP_READ_MIN_CHARS = 1024;
-export const READ_BATCH_CONCURRENCY = 4;
 
 function digest(text: string): string {
   return createHash("sha256").update(text).digest("hex");
@@ -379,9 +377,9 @@ export class EvidenceLedger {
     // Reserve an ID only at dispatch. A still-running write may have changed disk before it returns.
     const operation = mayMutate ? this.#beginOperation(toolCall.name, nodeIndex, desc) : undefined;
     const toolStart = performance.now();
-    const host = !mayMutate && READ_TOOLS.has(toolCall.name)
-      ? await waitForReadOnly(signal, () => dispatch(ctx, toolCall, signal))
-      : await dispatch(ctx, toolCall, signal);
+    const host = mayMutate
+      ? await dispatch(ctx, toolCall, signal)
+      : await waitForReadOnly(signal, () => dispatch(ctx, toolCall, signal));
     const durationMs = Math.round(performance.now() - toolStart);
     let advanceRevision = false;
     let workspaceChanged = false;
@@ -423,14 +421,13 @@ export class EvidenceLedger {
     });
   }
 
-  /** Execute a batch of built-in read-only tool calls with bounded concurrency and deterministic commit order. */
+  /** Submit all reads to Pi's nested tool scheduler, then record evidence in call order. */
   async executeReadBatch(params: ToolExecutionOptions & {
     toolCalls: readonly ToolCall[];
-    concurrency?: number;
   }): Promise<Array<RecordedResult & { toolCall: ToolCall }>> {
     const {
       ctx, toolCalls, nodeIndex, acceptsImages, readTracker, signal, onStart,
-      visibleEvidenceIds, dedupMinChars = DEDUP_READ_MIN_CHARS, concurrency = READ_BATCH_CONCURRENCY,
+      visibleEvidenceIds, dedupMinChars = DEDUP_READ_MIN_CHARS,
     } = params;
     if (!toolCalls.length) return [];
 
@@ -443,6 +440,7 @@ export class EvidenceLedger {
     onStart(label, firstDesc.detail, total > 1 ? { completed, total } : undefined);
 
     const read = async (toolCall: ToolCall) => {
+      signal.throwIfAborted();
       const start = performance.now();
       const host = await dispatch(ctx, toolCall, signal);
       const durationMs = Math.round(performance.now() - start);
@@ -456,7 +454,8 @@ export class EvidenceLedger {
       }
       return { host, durationMs };
     };
-    const rawResults = await waitForReadOnly(signal, () => mapConcurrent(toolCalls, concurrency, signal, read));
+    const rawResults = await waitForReadOnly(signal, () => Promise.all(toolCalls.map(read)));
+    signal.throwIfAborted();
 
     return rawResults.map((raw, idx) => {
       const toolCall = toolCalls[idx];

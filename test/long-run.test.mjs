@@ -1449,6 +1449,57 @@ test("a whitespace work report needs correction before review and does not repea
   assert.match(JSON.stringify(requests[2].messages), /non-empty work summary/);
 });
 
+test("Pi receives consecutive reads together without crossing writes, shell commands or sequential tools", async t => {
+  const models = { planner: model("planner", 32000), executor: model("executor", 32000) };
+  const batch = [
+    read("a"), call("grep", { pattern: "a" }), call("lookup", { query: "a" }),
+    call("find", { pattern: "b" }), call("ls", { path: "." }), read("b"),
+    call("write", { path: "b", content: "changed" }),
+    read("b"), call("lookup", { query: "b" }),
+    call("bash", { command: "check" }),
+    read("c"), read("d"), call("serial_lookup", {}), read("e"), read("f"),
+  ];
+  const script = [call("submit_plan", plan), batch, report(), call("finish_review", {
+    verdict: "accept", message: "Verified.", checks: [{ criterion: "C1", evidence: ["E" + batch.length] }],
+  })];
+  const groups = [];
+  let active = 0;
+  let toolResults;
+  const ctx = {
+    cwd: tempDir(t),
+    tools: [...new Set(batch.map(c => c.name))].map(name => ({
+      name, description: name, parameters: { type: "object" },
+      executionMode: name === "serial_lookup" ? "sequential" : undefined,
+    })),
+    modelRegistry: {
+      find: (_, id) => models[id],
+      streamSimple: (current, context) => ({ result: async () => {
+        if (current === models.executor) toolResults = context.messages.filter(m => m.role === "toolResult");
+        return reply(current, script.shift());
+      } }),
+    },
+    executeTool: async (name, args) => {
+      if (active === 0) groups.push([]);
+      active++;
+      groups.at(-1).push(name);
+      await new Promise(resolve => setImmediate(resolve));
+      active--;
+      return toolOutcome(name, args, "ok", { metadata: { exit_code: 0 } });
+    },
+  };
+  // A read-only hint must never turn a known write or shell command into a read.
+  const result = await runTask(ctx, { ...models, deadlineSeconds: 0, maxRepairRounds: 0 }, { system: "SYS", history },
+    new AbortController().signal, () => {}, () => {}, new Set(["lookup", "serial_lookup", "write", "bash"]));
+  assert.equal(result.details.status, "accepted", result.content[0].text);
+  assert.deepEqual(groups, [
+    ["read", "grep", "lookup", "find", "ls", "read"], ["write"], ["read", "lookup"], ["bash"],
+    ["read", "read"], ["serial_lookup"], ["read", "read"],
+  ]);
+  assert.deepEqual(toolResults.map(m => m.toolCallId), batch.map(c => c.id));
+  assert.deepEqual(toolResults.map(m => JSON.parse(m.content[0].text).evidenceId), batch.map((_, i) => "E" + (i + 1)));
+  assert.equal(result.details.operations[6].workspaceEffect, "write");
+});
+
 test("slow read batches report completed counts, keep a single clock, and publish operations in call order", async t => {
   t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 5000 });
   const models = { planner: model("planner", 32000), executor: model("executor", 32000) };
@@ -1503,8 +1554,8 @@ test("headless Node delivers its timeout even when a stalled model is the only p
   assert.match(proc.stdout, /^partial .*?(timed out|任务超时)/);
 });
 
-for (const n of [1, 8]) {
-  test(`a deadline releases ${n} unresponsive built-in read(s) and ignores later completions`, async t => {
+for (const [tool, n] of [["read", 1], ["read", 8], ["lookup", 1], ["lookup", 8]]) {
+  test(`a deadline releases ${n} unresponsive ${tool} call(s) and ignores later completions`, async t => {
     const control = new AbortController();
     const started = Promise.withResolvers();
     const release = Promise.withResolvers();
@@ -1512,10 +1563,10 @@ for (const n of [1, 8]) {
     const models = { planner: model("planner", 32000), executor: model("executor", 32000) };
     let dispatched = 0;
     const ctx = {
-      cwd: tempDir(t), tools: [{ name: "read", description: "read", parameters: { type: "object" } }],
+      cwd: tempDir(t), tools: [{ name: tool, description: tool, parameters: { type: "object" } }],
       modelRegistry: {
         find: (_, id) => models[id],
-        streamSimple: current => ({ result: async () => reply(current, Array.from({ length: n }, (_, i) => read("file-" + i))) }),
+        streamSimple: current => ({ result: async () => reply(current, Array.from({ length: n }, (_, i) => call(tool, { path: "file-" + i }))) }),
       },
       executeTool: async (name, args) => {
         dispatched++;
@@ -1525,7 +1576,7 @@ for (const n of [1, 8]) {
       },
     };
     const run = runTask(ctx, { ...models, maxRepairRounds: 0, deadlineSeconds: 0 }, { system: "SYS", history },
-      control.signal, () => {}, update => updates.push(update));
+      control.signal, () => {}, update => updates.push(update), new Set(["lookup"]));
     await started.promise;
     assert.equal(getEventListeners(control.signal, "abort").length, 1);
     control.abort(new DOMException("Expired", "TimeoutError"));
@@ -1536,7 +1587,7 @@ for (const n of [1, 8]) {
     assert.notEqual(first, "stuck");
     assert.equal(first.details.status, "partial");
     assert.match(first.content[0].text, /timed out|任务超时/);
-    assert.equal(dispatched, Math.min(4, n));
+    assert.equal(dispatched, n);
     assert.equal(getEventListeners(control.signal, "abort").length, 0);
     assert.equal(updates.length, count);
     assert.deepEqual(first.details.operations, []);

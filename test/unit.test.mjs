@@ -976,7 +976,7 @@ test("EvidenceLedger advances revision and invalidates prior reads on failed or 
   );
 });
 
-test("EvidenceLedger.executeReadBatch runs with bounded concurrency, commits in order, and caches snapshots", async t => {
+test("EvidenceLedger.executeReadBatch submits every read to Pi, commits in order, and caches snapshots", async t => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-orch-read-batch-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
 
@@ -1009,25 +1009,20 @@ test("EvidenceLedger.executeReadBatch runs with bounded concurrency, commits in 
   const snap0 = ledger.operationsSnapshot();
   assert.equal(snap0, ledger.operationsSnapshot());
 
+  const paths = ["dup.txt", "dup.txt", "err.txt", "a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
   const results = await ledger.executeReadBatch({
     ctx,
-    toolCalls: [
-      { type: "toolCall", id: "1", name: "read", arguments: { path: "dup.txt" } },
-      { type: "toolCall", id: "2", name: "read", arguments: { path: "dup.txt" } },
-      { type: "toolCall", id: "3", name: "read", arguments: { path: "err.txt" } },
-      { type: "toolCall", id: "4", name: "read", arguments: { path: "a.txt" } },
-    ],
+    toolCalls: paths.map((path, i) => ({ type: "toolCall", id: String(i + 1), name: "read", arguments: { path } })),
     nodeIndex: 0,
     acceptsImages: false,
     readTracker: tracker,
     signal,
     visibleEvidenceIds: visible,
-    concurrency: 2,
     onStart: () => {},
   });
 
-  assert.equal(peakInFlight, 2);
-  assert.deepEqual(results.map(r => r.record?.id), ["E1", "E2", "E3", "E4"]);
+  assert.equal(peakInFlight, paths.length);
+  assert.deepEqual(results.map(r => r.record.id), paths.map((_, i) => "E" + (i + 1)));
   assert.equal(results[0].folded, false);
   assert.equal(results[1].repeated, true);
   assert.equal(results[1].alreadyVisible, false); // E1 had not yet been sent to the model.
@@ -1037,12 +1032,12 @@ test("EvidenceLedger.executeReadBatch runs with bounded concurrency, commits in 
   assert.equal(results[2].isError, true);
   assert.ok(results[2].error);
   assert.equal(results[3].isError, false);
-  assert.deepEqual(ledger.operations.map(o => o.target), ["dup.txt", "dup.txt", "err.txt", "a.txt"]);
+  assert.deepEqual(ledger.operations.map(o => o.target), paths);
 
   const snap1 = ledger.operationsSnapshot();
   assert.notEqual(snap1, snap0);
   assert.equal(snap1, ledger.operationsSnapshot());
-  assert.deepEqual(ledger.nodeOperationCountsSnapshot(), [4]);
+  assert.deepEqual(ledger.nodeOperationCountsSnapshot(), [paths.length]);
 
   // Node 0 had 0 ops and node 1 gets ops -> snapshot must be dense [0, 2], never sparse [empty, 2]
   const sparseLedger = new EvidenceLedger();

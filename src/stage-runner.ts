@@ -9,7 +9,6 @@ import { appendStageExchange, createStageContextState, prepareRoleRequest, type 
 import { diagnosticText, modelFailure } from "./diagnostics.ts";
 import { formatEvidenceHeader } from "./evidence-checks.ts";
 import { ReadLoopTracker, type EvidenceLedger, type RecordedResult } from "./evidence.ts";
-import { READ_TOOLS } from "./host-tools.ts";
 import { requestStageModel } from "./model-call.ts";
 import { capturePlanReadVersions, type PlanReadRecord, type PreparedPlanTurn } from "./planner-thread.ts";
 import { modelName, type Profile, type Role } from "./profile.ts";
@@ -66,7 +65,7 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
   const config = stage.kind === "plan" ? stage.config : buildStageConfig(ctx, profile, snapshot, readOnlyTools, stage.kind);
   const preparedTurn = stage.kind === "plan" ? stage.preparedTurn : undefined;
   const {
-    kind, role, thinkingLevel, model, isReadAllowed, steering, allowedHostToolNames,
+    kind, role, thinkingLevel, model, isReadAllowed, steering, allowedHostToolNames, parallelReadNames,
     availableHostToolNames, control, completionTools, tools, systemPrompt, labels,
   } = config;
   let handoff = stage.handoff;
@@ -89,6 +88,7 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
   const completionNames = completionTools.map(tool => tool.name);
   const completionChoices = completionNames.join(" or ");
   const isCompletion = (call: ToolCall) => completionNames.includes(call.name);
+  const canBatchRead = (call: ToolCall) => !call.argumentsError && parallelReadNames.has(call.name);
   const contextState = preparedTurn?.contextState ?? createStageContextState();
   const planReads: PlanReadRecord[] = [];
   const loopGuard = new StageLoopGuard();
@@ -184,32 +184,32 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
       const trackPlan = stage.kind === "plan" && (preparedTurn || profile.executionMode === "ask");
       const readVersions = trackPlan && !mixedCompletion && !closeStage
         ? await capturePlanReadVersions(batch, ctx.cwd, signal) : undefined;
-      const canRunReadBatch =
-        batch.length > 1 &&
-        !mixedCompletion &&
-        !closeStage &&
-        batch.every(b => !isCompletion(b) && READ_TOOLS.has(b.name) && allowedHostToolNames.has(b.name) && !b.argumentsError);
-
-      if (canRunReadBatch) {
-        const reads = await ledger.executeReadBatch({
-          ...toolExecution, toolCalls: batch, visibleEvidenceIds,
-        });
-        for (const item of reads) {
-          results.push(item);
-          messages.push({
-            role: "toolResult",
-            toolCallId: item.toolCall.id,
-            toolName: item.toolCall.name,
-            content: item.content,
-            isError: item.isError,
-            timestamp: Date.now(),
-          });
+      // Compare every page in a batch against the same outbound request.
+      let deliveredPages: Map<string, Message> | undefined;
+      for (let i = 0; i < batch.length;) {
+        signal.throwIfAborted();
+        const start = i;
+        const toolCall = batch[i++];
+        // Only group adjacent reads. A later read must observe any intervening write or command.
+        if (!mixedCompletion && !closeStage && canBatchRead(toolCall)) {
+          while (i < batch.length && canBatchRead(batch[i])) i++;
         }
-      } else {
-        // Compare every page in a batch against the same outbound request.
-        let deliveredPages: Map<string, Message> | undefined;
-        for (const toolCall of batch) {
-          signal.throwIfAborted();
+        if (i > start + 1) {
+          const reads = await ledger.executeReadBatch({
+            ...toolExecution, toolCalls: batch.slice(start, i), visibleEvidenceIds,
+          });
+          for (const item of reads) {
+            results.push(item);
+            messages.push({
+              role: "toolResult",
+              toolCallId: item.toolCall.id,
+              toolName: item.toolCall.name,
+              content: item.content,
+              isError: item.isError,
+              timestamp: Date.now(),
+            });
+          }
+        } else {
           let isError = false;
           let content: (TextContent | ImageContent)[];
           let lookupPageKey: string | undefined;
@@ -269,8 +269,8 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
             (deliveredPages ??= new Map()).set(lookupPageKey, resultMessage);
           }
         }
-        if (deliveredPages) for (const [key, page] of deliveredPages) lookupPages.set(key, page);
       }
+      if (deliveredPages) for (const [key, page] of deliveredPages) lookupPages.set(key, page);
 
       if (readVersions?.size) {
         for (const { record, isError } of results) {

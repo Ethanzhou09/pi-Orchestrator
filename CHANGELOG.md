@@ -18,6 +18,7 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - Add `npm run typecheck` for strict TypeScript checks and `npm run benchmark` for offline progress serialization, workspace fingerprints, expanded terminal redraws and long conversations.
 
 ### Changed
+- Let Pi schedule consecutive read-only tool calls without the extension's four-call limit. Keep evidence in request order and wait for reads to finish before writes or shell commands.
 - Reuse token totals, message references and intact evidence IDs as a stage grows. Rebuild the index on compaction and keep prior requests independent. Add a 192K-token benchmark.
 - Adapt the picker to narrow terminals. Support exact pasted IDs, Home/End, reverse thinking-level cycling with Shift+Tab, and per-role filters that move with the selected model.
 - Keep the latest 32 operations in live JSON/RPC updates, with `operationOffset` and complete per-stage counts. After a full stage transition, `handoffReduced` marks updates with abbreviated messages and criteria. Final results and the interactive TUI retain all records.

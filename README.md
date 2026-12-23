@@ -95,12 +95,13 @@ Use `/orchestrator stats` to see approval decisions and total waiting time on th
 ### Long tasks and interruptions
 
 - **Per-role context and prompt caching.** Pi shows the smaller of the two model context windows. Each stage budgets against its own model’s window and output limit and keeps its own tool transcript. Within a Pi session, planning and review share the Planner’s model-specific `sessionId`. The Executor gets a separate ID even when both roles use the same model. As space runs low, the stage keeps evidence summaries and reuses the prompt prefix where it fits.
-- **Concurrent reads.** Up to four independent `read`, `grep`, `find` and `ls` calls can run at once. Results stay in call order. After a confirmed context overflow, Pi Orchestrator can shrink the window and repack up to twice.
+- **Context overflow.** After a confirmed context overflow, Pi Orchestrator can shrink the window and repack up to twice.
+- **Concurrent reads.** Within one model response, Pi Orchestrator submits consecutive read-only calls to Pi together. Pi schedules them without an extra concurrency cap from the extension. Evidence stays in call order. Tools marked `sequential`, shell commands and writes run in sequence.
 - **Repeated reads.** The model gets a warning if it rereads unchanged content already in context or immediately repeats the same abbreviated result. It can request a narrower range, follow a new lead, or reread an evicted result after other work. Two consecutive idle repeats prompt it to conclude the stage. Productive exploration has no total call limit. Reads and visible recovery pages count together. Repeated identical failures also trigger a warning and can end the stage, even if the model alternates between failed calls.
 - **Interrupted work.** After a timeout or steering, a dispatched operation may have taken effect. The next Planner can inspect its exact target or retrieve a long path, URL or command in read-only slices. Looking up this data never runs the command or visits the URL.
 - **Manual cancellation.** Pi can discard the final tool result. `/orchestrator status` and `/orchestrator audit` show the cancelled stage and up to six recent labels for tools that could have changed state. Check the workspace before retrying. A missing receipt is marked as unknown, even if the preceding task succeeded.
 - **Session recovery.** Pi records a checkpoint before work starts. On retry, the extension reuses the matching result from that task. If the result is missing or the command summary contradicts the saved operations, check the workspace before starting a new task.
-- **Tool access.** The Executor can use Pi’s enabled work tools. Planning and review have access to built-in read-only tools and custom or MCP tools marked `readOnlyHint: true`.
+- **Tool access.** The Executor can use Pi’s enabled work tools. Planning and review can use `read`, `grep`, `find`, `ls` and enabled custom or MCP tools marked `readOnlyHint: true`.
 
 ---
 
@@ -248,7 +249,7 @@ The extension reads and writes schema version `1`, preserves files with an unsup
 
 The workflow displays the wait before a provider retry. If the server’s `Retry-After` exceeds the configured `retry.provider.maxRetryDelayMs` ceiling, the call ends with an error.
 
-On a provider error, check the stage and model named in the reply. For authentication failures, check the provider key or use `/login`. If an output is cut short, narrow the task or select a model with a higher output limit. Cancellation stops waiting for stalled model streams and built-in reads. Inspect interrupted writes before retrying.
+On a provider error, check the stage and model named in the reply. For authentication failures, check the provider key or use `/login`. If an output is cut short, narrow the task or select a model with a higher output limit. Cancellation stops waiting for stalled model streams and reads, including trusted tools marked read-only. Inspect interrupted writes before retrying.
 
 **Credentials and session history.** The extension masks common credential fields in diagnostics and previews. Tools receive the original arguments. Pi can log raw nested tool arguments even on cancellation. After steering or a timeout, the next Planner can retrieve the interrupted command or target. Use environment variables or a credential manager to keep secrets out of commands and URLs. Review session files, logs and RPC output before sharing.
 
@@ -335,7 +336,7 @@ sequenceDiagram
 | [`src/task-audit.ts`](src/task-audit.ts) | Local task inspection and required command outcomes |
 | [`src/session-stats.ts`](src/session-stats.ts) | Deduplicated outcomes, repair effectiveness, time and usage for the current branch |
 | [`src/diagnostics.ts`](src/diagnostics.ts) | Bounded provider diagnostics, masking of common credential fields and recovery hints |
-| [`src/deadline.ts`](src/deadline.ts) | Task deadlines and cancellation while waiting for a provider or built-in reads |
+| [`src/deadline.ts`](src/deadline.ts) | Task deadlines and cancellation while waiting for a provider or read-only tools |
 | [`src/provider.ts`](src/provider.ts) | Local stream adapter and pairing of each orchestration call with its result |
 | [`src/transport.ts`](src/transport.ts) | Host request settings and per-role provider sessions |
 | [`src/task-input.ts`](src/task-input.ts) | Public conversation snapshot and exact targets or commands from interrupted operations |
@@ -350,7 +351,7 @@ sequenceDiagram
 | [`src/criteria.ts`](src/criteria.ts) | Lightweight criterion matching (`findCriterionCheck`), keyword extraction, and pass/evidence display resolution |
 | [`src/host-tools.ts`](src/host-tools.ts) | Built-in and annotated read-only tools, tool targets, and display labels |
 | [`src/evidence.ts`](src/evidence.ts) | Host tool dispatch, concurrent reads, recorded results, and workspace revisions |
-| [`src/concurrency.ts`](src/concurrency.ts) | Bounded parallel work with ordered results |
+| [`src/concurrency.ts`](src/concurrency.ts) | Concurrency limits for workspace fingerprinting and file version checks |
 | [`src/evidence-checks.ts`](src/evidence-checks.ts) | Evidence citations for direct answers and reviews, including receipts for required commands |
 | [`src/retry.ts`](src/retry.ts) | Transient stream/exception classification and bounded backoff retry helper (`callModelWithRetry`) |
 | [`src/workspace.ts`](src/workspace.ts) | Abortable Git-root-aware `workspaceFingerprint` (with large-repo circuit-breaker and non-Git fallback) plus targeted file snapshots for detecting tool side effects |
@@ -381,7 +382,7 @@ The offline benchmark measures small and large context windows, live progress se
 
 The test suite covers:
 - Long-run regressions: repeated failures versus productive exploration, steering after a file is written, bounded transcript retention and re-reading evicted evidence, and exact required-command verification
-- Unit tests (`test/unit.test.mjs`): stage-state transitions, criterion matching &amp; revision checks, `EvidenceLedger` mutation/throw/null-fingerprint soundness, bounded concurrent read batches, large repeated-read folding, abortable Git-root &amp; non-Git fingerprinting, transient retry logic, format helpers, and input cache-hit calculations
+- Unit tests (`test/unit.test.mjs`): stage-state transitions, criterion matching &amp; revision checks, `EvidenceLedger` mutation/throw/null-fingerprint soundness, concurrent reads with ordered results, large repeated-read folding, abortable Git-root &amp; non-Git fingerprinting, transient retry logic, format helpers, and input cache-hit calculations
 - Direct answers (`direct`, `direct-image`), read-only codebase analysis (`architecture`, `project-analysis`), clarification &amp; read/grep loop termination (`missing-file-clarify`, `read-loop`, `grep-loop`)
 - Full Plan → Execute → Review cycles (`success`, `en-success`), repair rework (`repair`), shell-based mutations (`shell-mutation`), large evidence/review outputs (`many-evidence-review`, `long-review`), historical image turns (`historical-image`), host tool blocking (`denied`, `en-denied`), and `--mode print`
 - Transient `429` retry recovery (`transient-retry`), planning errors (`plan-error`), non-consecutive format corrections (`non-consecutive-corrections`), per-role context window budgeting (`windows`, `oversize`), legacy `maxModelCalls` migration (`legacy-call-limit`), profile purity &amp; prefix-stable `StageContextState`, and expanded/collapsed cache-hit UI rendering

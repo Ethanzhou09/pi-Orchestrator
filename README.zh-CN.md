@@ -95,12 +95,13 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 ### 长任务与中断
 
 - **分角色上下文与提示词缓存。** Pi 显示两个模型中较小的上下文窗口。每个阶段按所用模型的窗口和输出上限计算预算，分别维护工具调用记录。在同一 Pi 会话中，规划与验收共用规划模型的 `sessionId`。执行者有独立的 ID，即使两个角色选择同一款模型也一样。上下文空间不足时会保留证据摘要，并尽量复用提示词前缀。
-- **并发读取。** 同批次的 `read`、`grep`、`find`、`ls` 最多并发执行 4 个，证据按调用顺序记录。供应商确认上下文溢出后，扩展最多两次缩小窗口并重新打包。
+- **上下文溢出。** 供应商确认上下文溢出后，扩展最多两次缩小窗口并重新打包。
+- **并发读取。** 同一次模型响应中连续的只读调用会一起交给 Pi 调度，扩展不额外限制并发数。证据按调用顺序记录。标为 `sequential` 的工具、Shell 命令和写入操作仍按顺序执行。
 - **重复读取提醒。** 已经看过的恢复片段和重复读取合并判断。重读上下文中仍完整可见的内容，或紧接着用相同参数读到同一份被截短的结果时，模型会收到提醒。连续两批都没有新信息时要求结束当前阶段。多个工具交替返回相同错误时，也会提示更换方法，持续失败则要求收尾。中间完成了其他工作后，仍可重读已移出窗口的内容。正常探索没有总调用次数上限。
 - **超时或转向。** 已下发的操作可能已生效。即使旧对话被裁剪，下一轮规划者也可以核对被中断操作的目标。超长路径、网址和命令可分段读取。查询历史数据不会执行命令或访问网址。
 - **手动取消。** 如果 Pi 丢弃了最终工具结果，可用 `/orchestrator status` 或 `/orchestrator audit` 查看取消时的阶段和最近最多六条可能影响工作区的操作标签。请先核对现场再决定是否重试。只有启动记录时，界面提示结果未知。
 - **会话恢复。** 扩展在当前分支保存任务起点。重试时只复用本次任务匹配的有效结果。结果丢失或命令摘要与实际操作记录矛盾时，先检查工作区再决定是否发起新任务，避免重复执行。
-- **工具范围。** 执行阶段可调用 Pi 启用的工作工具。规划与验收阶段使用内置只读工具及标注 `readOnlyHint: true` 的自定义或 MCP 工具。
+- **工具范围。** 执行阶段可调用 Pi 启用的工作工具。规划与验收阶段可使用 `read`、`grep`、`find`、`ls` 及已启用且标注 `readOnlyHint: true` 的自定义或 MCP 工具。
 
 ---
 
@@ -248,7 +249,7 @@ pi --model orchestrator \
 
 工作流会显示重试前的等待时间。如果服务端指定的 `Retry-After` 超过配置的 `retry.provider.maxRetryDelayMs` 上限，本次请求会报错结束。
 
-供应商报错时，回复会指出出错阶段和模型。鉴权失败时检查密钥或用 `/login` 重新登录。回复达到输出上限时，可以缩小任务范围，或选择输出上限更高的模型。取消后会停止等待卡住的模型流和内置只读工具。对中断的写入，请先核对结果再重试。
+供应商报错时，回复会指出出错阶段和模型。鉴权失败时检查密钥或用 `/login` 重新登录。回复达到输出上限时，可以缩小任务范围，或选择输出上限更高的模型。取消后会停止等待卡住的模型流和只读工具，包括受信任的只读扩展工具。对中断的写入，请先核对结果再重试。
 
 **凭证与会话记录。** 诊断和预览会遮盖常见凭证。工具仍收到原始参数。即使手动取消任务，Pi 也可能把嵌套工具的原始参数保存到会话文件。转向或超时后，下一轮规划者可以查询被中断的命令或操作目标。请通过环境变量或凭证管理器提供密钥，分享会话文件、日志和 RPC 输出前先检查内容。
 
@@ -335,7 +336,7 @@ sequenceDiagram
 | [`src/task-audit.ts`](src/task-audit.ts) | 本地查询任务详情，展示必跑命令的最终结果 |
 | [`src/session-stats.ts`](src/session-stats.ts) | 按用户消息去重，统计当前分支的结果、返工成效、耗时和用量 |
 | [`src/diagnostics.ts`](src/diagnostics.ts) | 限制供应商诊断文本长度、遮盖常见凭证字段并给出处理建议 |
-| [`src/deadline.ts`](src/deadline.ts) | 任务时限和模型、内置只读工具的取消处理 |
+| [`src/deadline.ts`](src/deadline.ts) | 任务时限和模型、只读工具的取消处理 |
 | [`src/provider.ts`](src/provider.ts) | 本地流适配器，将每次编排工具调用与对应的结果配对 |
 | [`src/transport.ts`](src/transport.ts) | 宿主请求配置与各角色的供应商会话管理 |
 | [`src/task-input.ts`](src/task-input.ts) | 提取公开对话快照，并保留被中断操作的原始目标或命令 |
@@ -350,7 +351,7 @@ sequenceDiagram
 | [`src/criteria.ts`](src/criteria.ts) | 轻量级验收条件匹配（`findCriterionCheck`）、关键词提取与“通过态/证据引用”分离解析 |
 | [`src/host-tools.ts`](src/host-tools.ts) | 识别内置和带只读标注的工具，提取操作目标和显示标签 |
 | [`src/evidence.ts`](src/evidence.ts) | 执行宿主工具、并发读取、记录结果并维护工作区修订版本 |
-| [`src/concurrency.ts`](src/concurrency.ts) | 控制并发数量并按提交顺序返回结果 |
+| [`src/concurrency.ts`](src/concurrency.ts) | 限制工作区指纹计算和文件版本检查的并发数 |
 | [`src/evidence-checks.ts`](src/evidence-checks.ts) | 校验直接答复和验收引用的证据，包括必跑命令的成功记录 |
 | [`src/retry.ts`](src/retry.ts) | 临时流错误/异常判定与有界退避重试器（`callModelWithRetry`） |
 | [`src/workspace.ts`](src/workspace.ts) | 支持取消信号的 Git 根目录工作区指纹（含大仓库熔断与非 Git 受限目录兜底）及目标文件快照，用于检测任意工具对工作区的变更 |
@@ -381,7 +382,7 @@ npm run benchmark
 
 测试矩阵覆盖：
 - 长任务回归：重复失败与正常探索、文件写入后转向、原始上下文有界保留及淘汰证据的重读、精确命令验收
-- 单元测试（`test/unit.test.mjs`）：阶段状态流转、验收条件匹配与修订版本校验、`EvidenceLedger` 写入/抛异常/熔断态变更判定、有界并发只读批处理、大段重复读取折叠、支持取消的 Git 根目录与非 Git 指纹、临时错误重试、格式化辅助及输入缓存命中率计算
+- 单元测试（`test/unit.test.mjs`）：阶段状态流转、验收条件匹配与修订版本校验、`EvidenceLedger` 写入/抛异常/熔断态变更判定、并发读取与结果顺序、大段重复读取折叠、支持取消的 Git 根目录与非 Git 指纹、临时错误重试、格式化辅助及输入缓存命中率计算
 - 直接问答（`direct`、`direct-image`）、只读源码/架构分析（`architecture`、`project-analysis`）、缺失文件澄清与读/搜循环收敛（`missing-file-clarify`、`read-loop`、`grep-loop`）
 - 完整 规划 → 执行 → 验收 闭环（`success`、`en-success`）、返工修复（`repair`）、Shell 副作用变更（`shell-mutation`）、大量证据/超长验收正文（`many-evidence-review`、`long-review`）、历史图片轮次（`historical-image`）、宿主拒绝工具（`denied`、`en-denied`）及 `--mode print` 输出
 - 临时 `429` 重试恢复（`transient-retry`）、规划阶段报错（`plan-error`）、非连续格式纠错（`non-consecutive-corrections`）、分角色上下文裁剪与溢出提示（`windows`、`oversize`）、旧版 `maxModelCalls` 迁移（`legacy-call-limit`）、配置无副作用读取、`StageContextState` 前缀稳定性与展开/折叠态缓存命中率 UI 渲染
