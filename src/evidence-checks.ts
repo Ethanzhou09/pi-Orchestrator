@@ -67,7 +67,9 @@ function commandReference(result: Pick<CommandCheck, "state" | "evidenceId">): s
   return result.state + " (" + result.evidenceId + "), no current proof";
 }
 
-export function prioritizeReviewEvidence(evidence: readonly Evidence[], criteria: string[], revision: number) {
+export function prioritizeReviewEvidence(
+  evidence: readonly Evidence[], criteria: string[], revision: number, alreadyVisible?: ReadonlySet<string>,
+) {
   const keywords = extractCriterionKeywords(criteria);
   const scored = evidence.map((e, index) => {
     const tier = !e.error && e.revision === revision ? 2 : !e.error ? 1 : 0;
@@ -80,7 +82,7 @@ export function prioritizeReviewEvidence(evidence: readonly Evidence[], criteria
   });
   // Sort ascending so highest-priority evidence sits last (kept first by backwards budget packing).
   scored.sort((a, b) => a.tier - b.tier || a.matches - b.matches || a.index - b.index);
-  const observations = scored.map(item => formatEvidenceObservation(item.e));
+  const observations = scored.map(({ e }) => alreadyVisible?.has(e.id) ? formatEvidenceHeader(e) : formatEvidenceObservation(e));
   const validIndex = scored
     .filter(item => item.tier === 2)
     .map(item => `${item.e.id} (${[item.e.tool, item.e.target].filter(Boolean).join(" ")})`);
@@ -112,7 +114,7 @@ export function checkReview(review: Review, plan: Plan, evidence: readonly Evide
     if (check && used.has(check)) throw new Error(checkFormat);
     const cited = check?.evidence.flatMap(ref => {
       const entry = evidenceById.get(ref);
-      return entry && !entry.error && !entry.interrupted ? [entry] : [];
+      return entry && !entry.error && !entry.interrupted && entry.revision === revision ? [entry] : [];
     }) ?? [];
     for (const binding of required) {
       const result = latestAttempt(binding, evidence, revision);
@@ -121,7 +123,7 @@ export function checkReview(review: Review, plan: Plan, evidence: readonly Evide
           (result.state === "passed" ? `Cite ${result.evidenceId} in ${id}.` : commandReference(result) + ". Revise or block."));
       }
     }
-    if (!check || cited.length !== check.evidence.length || (needsEvidence && !cited.some(e => e.revision === revision))) {
+    if (!check || cited.length !== check.evidence.length || (needsEvidence && !cited.length)) {
       throw new Error(
         "Missing valid evidence for " + id + ". Your checks must look like " +
         JSON.stringify({ criterion: id, evidence: [currentSuccessfulEvidence.at(-1)?.id ?? "E1"] }) +
@@ -129,7 +131,7 @@ export function checkReview(review: Review, plan: Plan, evidence: readonly Evide
       );
     }
     used.add(check);
-    if (cited.some(e => e.revision === revision && !e.mutated)) citedVerification = true;
+    if (cited.some(e => !e.mutated)) citedVerification = true;
   }
   if (revision > 0 && !citedVerification) {
     throw new Error("Cite a successful check of the final revision under the criterion it verifies. Available IDs: " +

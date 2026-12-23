@@ -1,8 +1,8 @@
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { CommandRequirement } from "./criteria.ts";
-import { diagnosticText } from "./diagnostics.ts";
+import { diagnosticText, displayText } from "./diagnostics.ts";
 import { EvidenceLedger } from "./evidence.ts";
-import { clip } from "./format.ts";
+import { appendControlExchange } from "./context.ts";
 import { t } from "./i18n.ts";
 import { canAsk, confirmPlan, planPreview, type Approval } from "./plan-approval.ts";
 import { currentPlanReadIds, hashText, hashTools, type PlannerThread, type PlannerThreadSignatureBase, type PreparedPlanTurn } from "./planner-thread.ts";
@@ -12,7 +12,7 @@ import { runStage, type PlanStageResult, type StageRuntime } from "./stage-runne
 import type { TaskSnapshot } from "./task-input.ts";
 import {
   capStreamPreview, cloneTotals, emptyUsage, isSteerAbort, previewHandoff, sumUsage,
-  type Activity, type BudgetInfo, type CallMetric, type FinishedDetails, type LiveActivity, type Milestone, type Operation, type Stage, type Totals,
+  type Activity, type BudgetInfo, type CallMetric, type ContextStatus, type FinishedDetails, type LiveActivity, type Milestone, type Operation, type Stage, type Totals,
 } from "./workflow-state.ts";
 
 export { SteerAbortError, sumUsage } from "./workflow-state.ts";
@@ -20,6 +20,8 @@ export type { Activity, BudgetInfo, CallMetric, FinishedDetails, Milestone, Mode
 export type RunTaskOptions = Pick<StageRuntime, "hostStreamOptions" | "resolveSessionId"> & {
   plannerThread?: PlannerThread;
   hostSessionId?: string;
+  previousTokens?: number;
+  restoreHistory?: () => TaskSnapshot["history"];
   onCancelled?: (stage: Stage, operations: readonly Operation[]) => void;
 };
 
@@ -51,6 +53,16 @@ export async function runTask(
   let bindings: CommandRequirement[] = [];
   let currentBudget: BudgetInfo | undefined;
   let contextReduced = false;
+  let contexts: ContextStatus["contexts"];
+  function contextStatus(): ContextStatus {
+    return {
+      ...(contexts ? { contexts } : {}),
+      ...(preparedTurn?.historyChange ? { historyChange: preparedTurn.historyChange } : {}),
+      ...(options.previousTokens !== undefined ? {
+        sessionTokens: options.previousTokens + totals.planner.usage.totalTokens + totals.executor.usage.totalTokens,
+      } : {}),
+    };
+  }
   let ledger = new EvidenceLedger();
   const callMetrics: CallMetric[] = [];
   const timeline: Milestone[] = [];
@@ -62,6 +74,7 @@ export async function runTask(
   let preparedTurn: PreparedPlanTurn | undefined;
   let planDecision: PlanStageResult | undefined;
   let lastReportSummary = "";
+  let delegated = false;
 
   function publish(activity: LiveActivity = {}) {
     liveActivity = activity;
@@ -83,6 +96,7 @@ export async function runTask(
       criteria: criteria ? [...criteria] : undefined,
       repairRound,
       currentBudget,
+      ...contextStatus(),
     });
   }
 
@@ -90,7 +104,7 @@ export async function runTask(
     currentStage = stage;
     currentBudget = undefined;
     timeline.push({
-      stage, title, model: modelName(stage === "execute" ? profile.executor : profile.planner), messages,
+      stage, title, model: modelName(stage === "execute" ? profile.executor : profile.planner), messages: messages.map(displayText),
       startedAt: timeline.length ? Date.now() : startedAt,
     });
     // Send full handoffs at each transition. Precompute compact copies for subsequent updates.
@@ -123,13 +137,14 @@ export async function runTask(
       repairRounds: repairRound,
       ...(contextReduced ? { contextReduced: true } : {}),
       callMetrics,
+      ...contextStatus(),
       ...extra,
     };
     if (status === "answered" || status === "accepted") {
-      // Only these validated terminal paths may expose reply text in tool card/RPC updates.
+      // Legacy clients still receive one validated snapshot, distinct from in-flight previews.
       publish({
         modelState: { phase: "generating", startedAt: liveActivity.modelState?.startedAt ?? Date.now() },
-        streamingPreview: capStreamPreview(text),
+        streamingPreview: capStreamPreview(displayText(text)),
       });
     }
     return { content: [{ type: "text" as const, text }], details, usage };
@@ -156,6 +171,7 @@ export async function runTask(
       response: planDecision.response,
       completionCall: planDecision.completionCall,
       completionResult,
+      delegated,
       planReads: planDecision.planReads,
       cwd: ctx.cwd,
     });
@@ -174,8 +190,8 @@ export async function runTask(
         status: "partial",
         ...(extra.verdict ? { verdict: extra.verdict } : {}),
         modifiedFiles: ledger.modifiedSummary(),
-        ...(lastReportSummary ? { executorSummary: clip(lastReportSummary, 1600) } : {}),
-        finalReply: clip(text, 2400),
+        ...(lastReportSummary ? { executorSummary: lastReportSummary } : {}),
+        finalReply: text,
       }),
     );
     return finish("partial", text, { ...extra, failureReason: diagnosticText(reason, 480) });
@@ -226,11 +242,27 @@ export async function runTask(
       hostStreamOptions: options.hostStreamOptions,
       resolveSessionId: options.resolveSessionId,
       totals,
-      recordMetric: metric => callMetrics.push(metric),
+      plannerHistory: preparedTurn && !preparedTurn.continued ? options.restoreHistory?.() : undefined,
+      recordMetric: metric => {
+        callMetrics.push(metric);
+        const input = metric.input + metric.cacheRead + metric.cacheWrite;
+        const tokens = metric.totalTokens ?? input + metric.output;
+        if (metric.summary || !metric.contextWindow || !tokens || metric.stopReason === "error" || metric.stopReason === "aborted") return;
+        contexts = { ...contexts, [metric.role]: {
+          window: metric.contextWindow, tokens, reduction: metric.reduction,
+          request: { input, output: metric.output, cacheRead: metric.cacheRead },
+        } };
+      },
       ledger,
+      fileReads: [],
       currentNodeIndex: () => timeline.length - 1,
       setBudget: budget => {
         currentBudget = budget;
+        const role = currentStage === "execute" ? "executor" : "planner";
+        contexts = { ...contexts, [role]: {
+          window: budget.contextWindow, tokens: budget.estimatedInput, estimated: true,
+          reduction: budget.reduction, request: contexts?.[role]?.request,
+        } };
         if (budget.contextReduced) contextReduced = true;
       },
       progress,
@@ -246,7 +278,7 @@ export async function runTask(
     const { plan } = planDecision;
     bindings = plan.requiredCommands ?? [];
     const previewPlan = executionMode === "auto" ? undefined : planPreview(plan, m);
-    currentCriteria = previewPlan?.criteria ?? plan.criteria;
+    currentCriteria = previewPlan?.criteria ?? plan.criteria.map(displayText);
     // No executor request (including repairs) can start before this decision.
     if (executionMode === "ask" && previewPlan) {
       if (canAsk(ctx)) {
@@ -274,6 +306,9 @@ export async function runTask(
       commitIfEligible(text, JSON.stringify({ status: "planned", executed: false }));
       return finish("planned", text);
     }
+    appendControlExchange(planDecision.contextState, planDecision.response, planDecision.completionCall,
+      JSON.stringify({ status: "delegated", executed: true }));
+    delegated = true;
     let refresh = false;
     if (approval?.decision === "approved" && ledger.entries.length) {
       const currentIds = await currentPlanReadIds(planDecision.planReads, ctx.cwd, signal);
@@ -298,6 +333,7 @@ export async function runTask(
 
       const review = await runStage(runtime, {
         kind: "review",
+        planner: planDecision,
         plan,
         workerReport: report.summary,
         handoff: planHandoff +
@@ -312,8 +348,7 @@ export async function runTask(
             status: "accepted",
             verdict: review.verdict,
             modifiedFiles: ledger.modifiedSummary(),
-            executorSummary: clip(lastReportSummary, 1600),
-            finalReply: clip(review.message, 2400),
+            executorSummary: lastReportSummary,
           }),
         );
         return finish("accepted", review.message, { checks: review.checks, verdict: review.verdict });
@@ -348,6 +383,6 @@ export async function runTask(
   } finally {
     stopHeartbeat();
     signal.removeEventListener("abort", stopHeartbeat);
-    if (!committed) options.plannerThread?.invalidate();
+    if (!committed) options.plannerThread?.invalidate("interrupted");
   }
 }

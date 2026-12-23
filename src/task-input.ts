@@ -8,6 +8,8 @@ export const RUN_TOOL = "orchestrate_run";
 export type TaskSnapshot = {
   system: string;
   history: Message[];
+  /** Positions of orchestrated results still visible in Pi's active projection after compaction. */
+  priorRuns?: { id: string; at: number }[];
   interruptedCommand?: InterruptedCommand;
   interruptedTargets?: InterruptedTarget[];
   interruptionSource?: "steered" | "partial";
@@ -62,13 +64,16 @@ export function captureTaskSnapshot(messages: Message[]): TaskSnapshot {
     if (message.role !== "toolResult") continue;
     if (message.toolName !== RUN_TOOL) {
       history.push({
-        role: "user", content: "[Earlier tool output: " + message.toolName + "]\n" + sliceText(messageText(message.content), 0, 4000),
+        role: "user", content: "[Earlier tool output: " + message.toolName + "]\n" + messageText(message.content),
         timestamp: message.timestamp,
       });
       continue;
     }
 
     const details = message.isError ? undefined : (message as { details?: RecoveryDetails }).details;
+    if (!message.isError && message.toolCallId && (!details || details.status === "accepted")) {
+      (snapshot.priorRuns ??= []).push({ id: message.toolCallId, at: history.length });
+    }
     appendInterruptedActions(snapshot, details);
     // A timeout already has a public reply. A steered turn often has no assistant text.
     if (details?.status === "steered") history.push({

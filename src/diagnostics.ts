@@ -27,6 +27,20 @@ export function maskCredentials(text: string, pattern = credential): string {
 
 const bidiControls = /[\u202a-\u202e\u2066-\u2069]/g;
 
+/** Multi-line display only. Preserve the original tool result and validated model handoff. */
+export function displayText(text: string): string {
+  // A snapshot can end inside an OSC title/hyperlink or a CSI escape. Hide the unfinished tail.
+  const clean = stripTerminalSequences(text)
+    .replace(/(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[\s\S]*$/, "")
+    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*$/, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "")
+    .replace(/\t/g, " ");
+  return maskCredentials(clean)
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_-]+/gi, "[redacted]")
+    .replace(/[\ud800-\udfff]/gu, "�");
+}
+
 /** Keep shell separators outside masked values. Treat quoted and escaped separators as data. */
 export function maskCommand(raw: string, shell: ShellTool): string {
   const text = stripTerminalSequences(raw).replace(bidiControls, "");

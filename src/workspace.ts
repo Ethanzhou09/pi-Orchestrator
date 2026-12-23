@@ -124,8 +124,10 @@ export function resolveToolPath(cwd: string, input: string): string {
 /** A missing or unresolved read target cannot vouch for a previous model response. */
 export async function readFileVersion(fullPath: string): Promise<string | undefined> {
   try {
-    const st = await stat(fullPath, { bigint: true });
-    if (!st.isFile()) return;
+    // Node versions supporting throwIfNoEntry avoid allocating an error for remote or missing paths.
+    const options = { bigint: true, throwIfNoEntry: false } as const;
+    const st = await stat(fullPath, options);
+    if (!st?.isFile()) return;
     // On coarse-timestamp filesystems, equal-length writes may share both timestamps.
     if (st.mtimeNs % 1_000_000n === 0n && st.ctimeNs % 1_000_000n === 0n) {
       if (st.size > BigInt(SMALL_FILE_BYTES)) return;

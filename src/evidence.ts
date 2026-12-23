@@ -10,7 +10,8 @@ import {
 } from "./evidence-checks.ts";
 import { clip, clipOneLine } from "./format.ts";
 import { WRITE_TOOLS, describeToolCall, extractWriteTargetPath, isShellTool, targetArgument } from "./host-tools.ts";
-import type { BatchProgress, Operation, Stage } from "./workflow-state.ts";
+import { toolUpdates } from "./live-stream.ts";
+import type { BatchProgress, LiveActivity, Operation, Stage } from "./workflow-state.ts";
 import { targetFileFingerprint, workspaceFingerprint, type WorkspaceFileCache } from "./workspace.ts";
 
 export { extractCriterionKeywords, findCriterionCheck } from "./criteria.ts";
@@ -103,6 +104,11 @@ export class ReadLoopTracker {
   }
 }
 
+function actionKey(call: ToolCall) {
+  // Timeout and presentation changes do not make a shell command a new operation.
+  return isShellTool(call.name) ? callKey(call.name, { command: call.arguments.command }) : callKey(call.name, call.arguments);
+}
+
 type ToolHost = Pick<ExtensionToolContext, "cwd" | "executeTool">;
 
 type ToolExecutionOptions = {
@@ -112,6 +118,7 @@ type ToolExecutionOptions = {
   readTracker: ReadLoopTracker;
   signal: AbortSignal;
   onStart: (label: string, detail?: string, batch?: BatchProgress) => void;
+  onProgress?: (change: LiveActivity) => void;
   visibleEvidenceIds?: ReadonlySet<string>;
   dedupMinChars?: number;
 };
@@ -148,11 +155,16 @@ function shellExitCode(call: ToolCall, outcome?: ToolOutcome): number | undefine
   }
 }
 
-async function dispatch(ctx: ToolHost, call: ToolCall, signal: AbortSignal): Promise<HostResult> {
+async function dispatch(
+  ctx: ToolHost, call: ToolCall, signal: AbortSignal, publish?: ToolExecutionOptions["onProgress"],
+): Promise<HostResult> {
+  const updates = publish && toolUpdates(call.name, signal, publish);
   try {
-    return { outcome: await ctx.executeTool(call.name, call.arguments, { signal }) };
+    return { outcome: await ctx.executeTool(call.name, call.arguments, { signal, onUpdate: updates?.onUpdate }) };
   } catch (err) {
     return { error: err instanceof Error ? err : new Error(String(err)) };
+  } finally {
+    updates?.finish();
   }
 }
 
@@ -168,6 +180,7 @@ export class EvidenceLedger {
   #revision = 0;
   #entries: Evidence[] = [];
   readonly #operations: Operation[] = [];
+  readonly #dispatchedActions = new Map<string, string>();
   readonly #nodeOpCounts: number[] = [];
   readonly #workspaceCache: WorkspaceFileCache = new Map();
   #opsSnapshot?: readonly Operation[];
@@ -175,6 +188,15 @@ export class EvidenceLedger {
 
   constructor(startEvidenceId = 1) {
     this.#startEvidenceId = Number.isInteger(startEvidenceId) && startEvidenceId >= 1 ? startEvidenceId : 1;
+  }
+
+  /** Freeze only fingerprints, including tools which threw after dispatch. Never retry an uncertain write. */
+  recoveryGuard() {
+    const earlier = new Map(this.#dispatchedActions);
+    return (call: ToolCall) => {
+      const id = earlier.get(actionKey(call));
+      if (id) throw new Error("Already dispatched as " + id + " before recovery. Check its outcome and continue without replaying it.");
+    };
   }
 
   get nextEvidenceId(): number {
@@ -252,7 +274,7 @@ export class EvidenceLedger {
       target: op.target,
       detail: op.detail,
       args: clip(JSON.stringify(toolCall.arguments), 2400),
-      result: clip(output, 4000),
+      result: output,
       error: isError,
       revision: this.#revision,
       mutated: advanceRevision,
@@ -320,8 +342,8 @@ export class EvidenceLedger {
     });
     const envelopeOutput = folded
       ? `[Unchanged content already shown in ${readCheck.previousEvidenceId}]`
-      : clip(output, 48000);
-    const outputReduced = folded || output.length > 48000 || (!acceptsImages && images.length > 0);
+      : output;
+    const outputReduced = folded || (!acceptsImages && images.length > 0);
     // A folded result may need to be restored if packing displaces its source.
     // Only an intact ID in the outbound request qualifies as a visible copy.
     if (readCheck.key && readCheck.digest) {
@@ -376,10 +398,11 @@ export class EvidenceLedger {
 
     // Reserve an ID only at dispatch. A still-running write may have changed disk before it returns.
     const operation = mayMutate ? this.#beginOperation(toolCall.name, nodeIndex, desc) : undefined;
+    if (operation !== undefined) this.#dispatchedActions.set(actionKey(toolCall), this.#operations[operation].id);
     const toolStart = performance.now();
     const host = mayMutate
-      ? await dispatch(ctx, toolCall, signal)
-      : await waitForReadOnly(signal, () => dispatch(ctx, toolCall, signal));
+      ? await dispatch(ctx, toolCall, signal, params.onProgress)
+      : await waitForReadOnly(signal, () => dispatch(ctx, toolCall, signal, params.onProgress));
     const durationMs = Math.round(performance.now() - toolStart);
     let advanceRevision = false;
     let workspaceChanged = false;
@@ -442,7 +465,7 @@ export class EvidenceLedger {
     const read = async (toolCall: ToolCall) => {
       signal.throwIfAborted();
       const start = performance.now();
-      const host = await dispatch(ctx, toolCall, signal);
+      const host = await dispatch(ctx, toolCall, signal, params.onProgress);
       const durationMs = Math.round(performance.now() - start);
       completed++;
       const now = Date.now();
@@ -467,9 +490,9 @@ export class EvidenceLedger {
     });
   }
 
-  observationsForStage(stage: Stage, criteria?: string[]): { observations: string[]; validIndex: string[] } {
+  observationsForStage(stage: Stage, criteria?: string[], alreadyVisible?: ReadonlySet<string>) {
     if (stage === "review") {
-      return prioritizeReviewEvidence(this.#entries, criteria ?? [], this.#revision);
+      return prioritizeReviewEvidence(this.#entries, criteria ?? [], this.#revision, alreadyVisible);
     }
     return { observations: this.#entries.map(formatEvidenceObservation), validIndex: [] };
   }
@@ -502,7 +525,7 @@ export class EvidenceLedger {
     const modified = this.#entries.filter(e => e.mutated);
     const uniqueTargets = [...new Set(modified.map(e => [e.tool, e.target].filter(Boolean).join(" ")).filter(Boolean))];
     if (!uniqueTargets.length) return "(none)";
-    return uniqueTargets.slice(0, 20).join(", ") + (uniqueTargets.length > 20 ? ` (+${uniqueTargets.length - 20} more)` : "");
+    return uniqueTargets.join(", ");
   }
 
   validateDirectAnswer(

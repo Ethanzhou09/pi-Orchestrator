@@ -127,6 +127,7 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
       } else {
         assert.deepEqual(result.details.operations.map(op => op.tool), ["read", "read", "read"]);
         assert.match(publicText, scenario === "architecture" ? /Renderer/ : /Entry point/);
+        if (scenario === "architecture") assert.ok(updates.some(u => u.answerPreview && publicText.startsWith(u.answerPreview)));
       }
       return;
     }
@@ -852,8 +853,8 @@ test("StageContextState keeps prefix immutable across turns and tracks intactEvi
           assert.equal(req3.intactEvidenceIds.has("E1"), true);
           assert.equal(req3.intactEvidenceIds.has("E2"), true);
 
-          // Push past usable budget (2200 window) to trigger high-water compaction while preserving prefix0
-          appendStageExchange(state, makeTurn("E3", "C".repeat(5000)));
+          // Exceed the 2200-token window under Pi AI’s native estimator while preserving prefix0.
+          appendStageExchange(state, makeTurn("E3", "C".repeat(5600)));
           const req4 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], state, 2200);
           assert.deepEqual(req4.context.messages.slice(0, prefix0.length), prefix0);
           assert.equal(req4.intactEvidenceIds.has("E3"), true);
@@ -1355,6 +1356,11 @@ for (const mode of ["plan", "ask", "auto"]) {
     assert.match(result.summary, mode === "auto" ? /Executor summarized/ : /Planner summarized/);
     assert.equal(events.filter(confirmation).length, 0);
     assert.equal(modeReceipt(events).length, 2);
+    const next = await promptAndSettle("Continue after compacting.");
+    assert.equal(next.at(-1).content[0].text, "After compaction.");
+    assert.equal(modeReceipt(events).at(-1).historyChange, "manual");
+    await command("prompt", {message: "/orchestrator status"});
+    assert.match(notice(events), /manual compaction/i);
   });
 }
 
@@ -1498,3 +1504,66 @@ for (const scenario of ["audit-blocked", "audit-repair"]) {
     assert.equal(modeReceipt(events).length, 2);
   });
 }
+
+test("RPC streams genuine public answer snapshots and live Bash output through the outer tool", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-live-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const env = { ...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"), PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    PI_ORCHESTRATOR_LANG: "en", ORCHESTRATOR_TEST: "live-run" };
+  const { promptAndSettle, events, command } = startRpc(t, cwd, env, [
+    "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session", "-e", root, "-e", join(root, "test/models.ts"),
+    "--model", "orchestrator", "--orchestrator-planner", "fixture-p/p", "--orchestrator-executor", "fixture-e/e",
+  ]);
+  const snapshots = () => events.filter(e => e.type === "tool_execution_update" && e.toolName === "orchestrate_run")
+    .map(e => e.partialResult);
+  const [start, answer] = await promptAndSettle("Explain recursion.");
+  assert.equal(start.stopReason, "toolUse");
+  const full = answer.content[0].text;
+  assert.match(full, /first paragraph.*base case/);
+  const preview = snapshots().filter(p => p.details.answerPreview);
+  assert.ok(new Set(preview.map(p => p.details.answerPreview)).size > 1);
+  assert.ok(preview.every(p => full.startsWith(p.details.answerPreview) && p.content[0].text.includes(p.details.answerPreview)));
+  assert.ok(preview[0].details.answerPreview.length < full.length);
+  assert.equal(events.filter(e => e.type === "message_update" && e.assistantMessageEvent.type === "text_delta")
+    .map(e => e.assistantMessageEvent.delta).join(""), full);
+  const [, reviewed] = await promptAndSettle("Run the build check.");
+  assert.equal(reviewed.content[0].text, "Build checked.");
+  const logs = snapshots().filter(p => p.details.toolProgress?.name === "bash");
+  assert.ok(logs.length >= 2, JSON.stringify(logs.map(p => p.details.toolProgress)));
+  assert.match(logs[0].content[0].text, /Building now/);
+  assert.doesNotMatch(logs[0].details.toolProgress.output, /PASS 42/);
+  assert.match(logs.at(-1).details.toolProgress.output, /PASS 42/);
+  const bashEnd = events.findIndex(e => e.type === "tool_execution_end" && e.toolName === "bash");
+  assert.ok(events.findIndex(e => e.partialResult === logs[0]) < bashEnd);
+  assert.deepEqual([...new Set(snapshots().map(p => p.details.stage))], ["plan", "execute", "review"]);
+  const { messages } = await command("get_messages");
+  assert.doesNotMatch(JSON.stringify(messages), /answerPreview|toolProgress|streamingPreview/);
+  assert.deepEqual(messages.filter(m => m.role === "assistant" && m.stopReason === "stop").map(m => m.content[0].text),
+    [full, "Build checked."]);
+});
+
+test("RPC continues an accepted engineering turn after reopen and isolates the forked branch", async t => {
+  const { args, cwd, env, sample } = modeFixture(t, "accepted-resume", "auto");
+  writeFileSync(sample, "EXECUTOR_SOURCE");
+  args.splice(args.indexOf("--no-session"), 1, "--session", join(cwd, "project.jsonl"));
+  const first = startRpc(t, cwd, env, args);
+  const complete = await first.promptAndSettle("Inspect sample.");
+  assert.equal(complete.at(-1).content[0].text, "SAVED_ANSWER");
+  const accepted = modeReceipt(first.events)[0];
+  assert.equal(accepted.status, "accepted");
+  const next = startRpc(t, cwd, { ...env, ORCHESTRATOR_REOPEN: "1" }, args);
+  const restored = await next.promptAndSettle("PREVIOUS_BRANCH follow-up");
+  assert.equal(restored.at(-1).content[0].text, "PREVIOUS_BRANCH restored.");
+  const receipt = modeReceipt(next.events).at(-1);
+  assert.equal(receipt.historyChange, "restore");
+  assert.equal(receipt.totals.planner.calls, 2);
+  assert.equal(receipt.sessionTokens, accepted.sessionTokens + receipt.totals.planner.usage.totalTokens);
+  const { messages } = await next.command("get_fork_messages");
+  const fork = await next.command("fork", { entryId: messages.find(m => m.text.includes("PREVIOUS_BRANCH")).entryId });
+  assert.equal(fork.cancelled, false);
+  const branch = await next.promptAndSettle("NEW_BRANCH follow-up");
+  assert.equal(branch.at(-1).content[0].text, "Branch restored.");
+  const forked = modeReceipt(next.events).at(-1);
+  assert.equal(forked.historyChange, "branch");
+  assert.equal(forked.sessionTokens, accepted.sessionTokens + forked.totals.planner.usage.totalTokens);
+});

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mapConcurrent } from "./concurrency.ts";
 import type { AssistantMessage, Message, Tool, ToolCall } from "@earendil-works/pi-ai";
 import {
-  appendStageExchange, appendStageUserTurn, collectStateEvidenceIds, collectStateIntactEvidenceIds,
+  appendControlExchange, appendStageUserTurn, settleDelegation, collectStateEvidenceIds, collectStateIntactEvidenceIds,
   createStageContextState, type StageContextState,
 } from "./context.ts";
 import { readFileVersion, resolveToolPath } from "./workspace.ts";
@@ -41,13 +41,16 @@ export async function capturePlanReadVersions(calls: readonly ToolCall[], cwd: s
 }
 
 async function versionsForPaths(paths: Set<string>, cwd: string, signal: AbortSignal) {
-  const entries = await mapConcurrent([...paths], FRESHNESS_CONCURRENCY, signal, async path => {
-    let version: string | undefined;
-    try { version = await readFileVersion(resolveToolPath(cwd, path)); }
+  const current = new Map<string, string | undefined>();
+  async function capture(path: string) {
+    try { current.set(path, await readFileVersion(resolveToolPath(cwd, path))); }
     catch { /* Leave malformed paths to the host tool's own validation. */ }
-    return [path, version] as const;
-  });
-  return new Map(entries);
+  }
+  signal.throwIfAborted();
+  if (paths.size === 1) await capture(paths.values().next().value!);
+  else if (paths.size) await mapConcurrent([...paths], FRESHNESS_CONCURRENCY, signal, capture);
+  signal.throwIfAborted();
+  return current;
 }
 
 /** A user may have edited files while reading the plan. Compare each read with its own dispatch version. */
@@ -56,12 +59,15 @@ export async function currentPlanReadIds(reads: readonly PlanReadRecord[], cwd: 
   return new Set(reads.filter(read => current.get(read.targetPath) === read.version).map(read => read.evidenceId));
 }
 
+export type HistoryChange = "restore" | "branch" | "model" | "profile" | "manual" | "threshold" | "overflow" | "interrupted";
 export type PreparedPlanTurn = {
+  historyChange?: HistoryChange;
   continued: boolean;
   historyHashes: readonly string[];
   contextState: StageContextState;
   startEvidenceId: number;
   priorValidReadIds: Set<string>;
+  priorReads?: PlanReadRecord[];
   staleNotice?: string;
 };
 
@@ -73,6 +79,7 @@ export type CommitPlanTurnParams = {
   response: AssistantMessage;
   completionCall: ToolCall;
   completionResult: string;
+  delegated?: boolean;
   planReads: readonly PlanReadRecord[];
   cwd: string;
 } & (Pick<PreparedPlanTurn, "historyHashes"> | { publicHistory: readonly Message[] });
@@ -145,6 +152,7 @@ function signatureMatches(
  */
 export class PlannerThread {
   #signature?: PlannerThreadSignature;
+  #historyChange?: HistoryChange;
   #contextState?: StageContextState;
   #nextEvidenceId = 1;
   readonly #trackedFiles = new Map<string, TrackedFileEntry>();
@@ -153,7 +161,8 @@ export class PlannerThread {
     return Boolean(this.#signature && this.#contextState);
   }
 
-  invalidate(): void {
+  invalidate(reason?: HistoryChange): void {
+    this.#historyChange = reason;
     this.#signature = undefined;
     this.#contextState = undefined;
     this.#nextEvidenceId = 1;
@@ -162,7 +171,7 @@ export class PlannerThread {
 
   syncHostSession(hostSessionId?: string): void {
     if (this.#signature && this.#signature.hostSessionId !== hostSessionId) {
-      this.invalidate();
+      this.invalidate("restore");
     }
   }
 
@@ -177,9 +186,17 @@ export class PlannerThread {
     // without hashing older messages and image payloads a second time.
     const historyHashes = params.publicHistory.map(hashPublicMessage);
     if (!this.#signature || !this.#contextState || !signatureMatches(this.#signature, params.signature, historyHashes)) {
+      const previous = this.#signature;
+      const historyChange = this.#historyChange ?? (!previous
+        ? historyHashes.length > 1 ? "restore" : undefined
+        : previous.hostSessionId !== params.signature.hostSessionId ? "restore"
+        : previous.plannerModel !== params.signature.plannerModel ? "model"
+        : previous.systemHash !== params.signature.systemHash || previous.toolsKey !== params.signature.toolsKey ||
+          previous.thinkingLevel !== params.signature.thinkingLevel || previous.cwd !== params.signature.cwd ? "profile" : "branch");
       this.invalidate();
       return {
         continued: false,
+        ...(historyChange ? { historyChange } : {}),
         historyHashes,
         contextState: createStageContextState(),
         startEvidenceId: 1,
@@ -203,10 +220,14 @@ export class PlannerThread {
 
     const intact = collectStateIntactEvidenceIds(this.#contextState);
     const priorValidReadIds = new Set<string>();
+    const priorReads: PlanReadRecord[] = [];
     for (const entry of this.#trackedFiles.values()) {
       for (const id of entry.evidenceIds) {
-        if (intact.has(id)) priorValidReadIds.add(id);
-        else entry.evidenceIds.delete(id);
+        if (!intact.has(id)) entry.evidenceIds.delete(id);
+        else {
+          priorValidReadIds.add(id);
+          priorReads.push({ evidenceId: id, targetPath: entry.displayPath, version: entry.version });
+        }
       }
     }
     let staleNotice: string | undefined;
@@ -226,22 +247,14 @@ export class PlannerThread {
       contextState: this.#contextState,
       startEvidenceId: this.#nextEvidenceId,
       priorValidReadIds,
+      priorReads,
       ...(staleNotice ? { staleNotice } : {}),
     };
   }
 
   commitTurn(params: CommitPlanTurnParams): void {
-    appendStageExchange(params.contextState, [
-      params.response,
-      {
-        role: "toolResult",
-        toolCallId: params.completionCall.id,
-        toolName: params.completionCall.name,
-        content: [{ type: "text", text: params.completionResult }],
-        isError: false,
-        timestamp: Date.now(),
-      },
-    ]);
+    if (params.delegated) settleDelegation(params.contextState, params.completionCall, params.completionResult);
+    else appendControlExchange(params.contextState, params.response, params.completionCall, params.completionResult);
 
     const intact = collectStateIntactEvidenceIds(params.contextState);
     const present = collectStateEvidenceIds(params.contextState);

@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { toolUpdates } from "../src/live-stream.ts";
 import { PlannerThread } from "../src/planner-thread.ts";
 import { runTask } from "../src/run.ts";
 import { emptyUsage } from "../src/workflow-state.ts";
@@ -16,7 +17,7 @@ const profile = { planner: model("planner"), executor: model("executor"), maxRep
 const snapshot = { system: "Fixture", history: [{ role: "user", content: "Inspect the files.", timestamp: 0 }] };
 const call = (name, args, i) => ({ type: "toolCall", name, arguments: args, id: "tool-" + i });
 
-async function measure(reads, longReport, plannerWindow) {
+async function measure(reads, longReport, plannerWindow, threaded = false) {
   let count = 0, updates = 0, bytes = 0, peak = 0;
   const config = longReport ? {
     ...profile, maxRepairRounds: 3,
@@ -64,7 +65,7 @@ async function measure(reads, longReport, plannerWindow) {
     updates++;
     bytes += size;
     peak = Math.max(peak, size);
-  });
+  }, new Set(), threaded ? { plannerThread: new PlannerThread(), hostSessionId: "bench" } : {});
   const ms = performance.now() - start;
   assert.equal(result.details.status, longReport ? "accepted" : "answered", result.content[0].text);
   assert.equal(result.details.operations.length, reads);
@@ -87,6 +88,11 @@ for (const reads of [500, 1000, 2000]) {
   for (let i = 0; i < 5; i++) runs.push(await measure(reads, undefined, 192000));
   console.log(JSON.stringify(runs.sort((a, b) => a.ms - b.ms)[2]));
 }
+
+// The extension always provides a PlannerThread. This path includes version sampling and commit.
+const threaded = [];
+for (let i = 0; i < 5; i++) threaded.push(await measure(1000, undefined, 192000, true));
+console.log(JSON.stringify({ threaded: true, ...threaded.sort((a, b) => a.ms - b.ms)[2] }));
 
 const longReport = "开始。" + "测试结果已经写入 tests/results.json，文件导出通过，现有的 smoke test 还需要补充几项验证。\n".repeat(200) + "报告末尾。";
 await measure(200, longReport);
@@ -203,3 +209,34 @@ for (const images of [0, 6]) {
   const followUpMs = Number(durations.sort((a, b) => a - b)[7].toFixed(2));
   console.log(JSON.stringify({ previousTurns: 200, images, followUpMs }));
 }
+
+// A single command can produce far more snapshots than the terminal can draw.
+// Include serialization of each published snapshot, never retain a log of the burst.
+function measureBurst() {
+  const toolSnapshots = 100000;
+  const prefix = "build output line\n".repeat(4096);
+  let peak = 0, redraws = 0, first, last;
+  const updates = toolUpdates("bash", new AbortController().signal, event => {
+    const bytes = Buffer.byteLength(JSON.stringify(event));
+    peak = Math.max(peak, bytes);
+    redraws++;
+    first ??= event.toolProgress.output;
+    last = event.toolProgress.output;
+  });
+  const before = process.memoryUsage().heapUsed;
+  let maxHeap = before;
+  const start = performance.now();
+  for (let i = 0; i < toolSnapshots; i++) {
+    updates.onUpdate({ content: [{type: "text", text: prefix + "token=PRIVATE\ncheck " + i}] });
+    if (i % 1000 === 0) maxHeap = Math.max(maxHeap, process.memoryUsage().heapUsed);
+  }
+  updates.finish();
+  const ms = performance.now() - start;
+  assert.ok(first.endsWith("check 0") && last.endsWith("check 99999"));
+  assert.doesNotMatch(first + last, /PRIVATE/);
+  assert.ok(redraws <= 2 + Math.ceil(ms / 100), "rapid updates should be coalesced");
+  assert.ok(peak < 8192);
+  return { toolSnapshots, redraws, peak, sampledHeapGrowthMiB: Number(((maxHeap - before) / 2 ** 20).toFixed(2)), ms: Number(ms.toFixed(2)) };
+}
+const bursts = Array.from({length: 6}, measureBurst).slice(1).sort((a, b) => a.ms - b.ms);
+console.log(JSON.stringify(bursts[2]));

@@ -14,7 +14,7 @@ import { taskAuditText } from "./task-audit.ts";
 import { branchStatsText, pairStatsText } from "./session-stats.ts";
 import { executionModes, parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
 import { summarizeCallDiagnostics, summarizeTotalsCacheHit, usageCostText, type Activity } from "./workflow-state.ts";
-import { liveUsage, performanceLines, workingMessage } from "./workflow.ts";
+import { contextLines, liveUsage, performanceLines, workingMessage } from "./workflow.ts";
 
 export { parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
 
@@ -221,6 +221,10 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
       if (interrupted?.length) lines.push(m.run.verifyInterrupted, ...interrupted.map(op => "  " + actionLabel(op)));
       for (const line of performanceLines(details, m)) lines.push("  " + line);
     }
+    if (details.historyChange && Object.hasOwn(m.workflow.rebuild, details.historyChange)) {
+      lines.push("  " + m.workflow.rebuilt + " · " + m.workflow.rebuild[details.historyChange]);
+    }
+    for (const line of contextLines(details, m)) lines.push("  " + line);
     for (const [label, roleTotals] of [
       [m.ext.statusRolePlanner, details.totals.planner],
       [m.ext.statusRoleExecutor, details.totals.executor],

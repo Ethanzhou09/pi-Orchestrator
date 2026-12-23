@@ -2,12 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { cleanupSessionResources, PI_ATTRIBUTION, type Api, type ClientIdentity, type Model, type Transport } from "@earendil-works/pi-ai";
-import { CONFIG_DIR_NAME, getAgentDir, VERSION, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, getAgentDir, SettingsManager, VERSION, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Role } from "./profile.ts";
 
-export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 300_000;
+const defaults = SettingsManager.inMemory();
+export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = defaults.getHttpIdleTimeoutMs();
 export const DISABLED_TIMEOUT_MS = 2_147_483_647;
-export const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
+export const DEFAULT_MAX_RETRY_DELAY_MS = defaults.getProviderRetrySettings().maxRetryDelayMs;
 export const MAX_SESSION_ID_LENGTH = 64;
 
 const VALID_TRANSPORTS = new Set<Transport>(["auto", "sse", "websocket", "websocket-cached"]);
@@ -19,6 +20,8 @@ export type HostStreamOptions = {
   maxRetryDelayMs: number;
   maxRetries?: number;
   identity: ClientIdentity;
+  thinkingBudgets?: ReturnType<SettingsManager["getThinkingBudgets"]>;
+  compactionFor?: SettingsManager["getCompactionSettings"];
 };
 
 export type ResolvedSessionId = {
@@ -46,19 +49,24 @@ export function parseTimeoutSettingMs(value: unknown): number | undefined {
 
 /** Resolve Pi stream transport, timeout, retry-delay ceiling, and client identity from settings JSON. */
 export function parseHostStreamSettings(raw: unknown): HostStreamOptions {
-  const obj = isPlainObject(raw) ? raw : {};
-  const transport = typeof obj.transport === "string" && VALID_TRANSPORTS.has(obj.transport as Transport)
-    ? (obj.transport as Transport)
-    : "auto";
-  const httpIdle = parseTimeoutSettingMs(obj.httpIdleTimeoutMs) ?? DEFAULT_HTTP_IDLE_TIMEOUT_MS;
-  const retry = isPlainObject(obj.retry) ? obj.retry : undefined;
-  const providerRetry = retry && isPlainObject(retry.provider) ? retry.provider : undefined;
-  const rawTimeout = parseTimeoutSettingMs(providerRetry?.timeoutMs) ?? httpIdle;
+  return streamSettings(SettingsManager.inMemory(isPlainObject(raw) ? raw : {}));
+}
+
+function streamSettings(settings: SettingsManager): HostStreamOptions {
+  const thinkingBudgets = settings.getThinkingBudgets();
+  const configured = settings.getTransport();
+  const transport = VALID_TRANSPORTS.has(configured) ? configured : defaults.getTransport();
+  const providerRetry = settings.getProviderRetrySettings();
+  // Keep the permissive legacy handling for old configs where Pi throws on invalid timeout values.
+  let httpIdle = DEFAULT_HTTP_IDLE_TIMEOUT_MS;
+  let websocketConnectTimeoutMs: number | undefined;
+  try { httpIdle = settings.getHttpIdleTimeoutMs(); } catch { /* use Pi's default */ }
+  try { websocketConnectTimeoutMs = settings.getWebSocketConnectTimeoutMs(); } catch { /* no override */ }
+  const rawTimeout = parseTimeoutSettingMs(providerRetry.timeoutMs) ?? httpIdle;
   const timeoutMs = rawTimeout === 0 ? DISABLED_TIMEOUT_MS : rawTimeout;
-  const websocketConnectTimeoutMs = parseTimeoutSettingMs(obj.websocketConnectTimeoutMs);
-  const maxRetryDelayMs = parseTimeoutSettingMs(providerRetry?.maxRetryDelayMs) ?? DEFAULT_MAX_RETRY_DELAY_MS;
-  const configuredRetries = providerRetry?.maxRetries;
-  const maxRetries = retry?.enabled === false ? 0
+  const maxRetryDelayMs = parseTimeoutSettingMs(providerRetry.maxRetryDelayMs) ?? DEFAULT_MAX_RETRY_DELAY_MS;
+  const configuredRetries = providerRetry.maxRetries;
+  const maxRetries = !settings.getRetryEnabled() ? 0
     : typeof configuredRetries === "number" && Number.isSafeInteger(configuredRetries) && configuredRetries >= 0
       ? configuredRetries : undefined;
   const identity: ClientIdentity = {
@@ -73,6 +81,8 @@ export function parseHostStreamSettings(raw: unknown): HostStreamOptions {
     maxRetryDelayMs,
     ...(maxRetries !== undefined ? { maxRetries } : {}),
     identity,
+    ...(thinkingBudgets ? { thinkingBudgets } : {}),
+    compactionFor: model => settings.getCompactionSettings(model),
   };
 }
 
@@ -98,22 +108,9 @@ export async function loadHostStreamOptions(options?: {
     readJsonObject(join(agentDir, "settings.json")),
     options?.projectTrusted && options.cwd ? readJsonObject(join(options.cwd, CONFIG_DIR_NAME, "settings.json")) : undefined,
   ]);
-  let merged = globalSettings;
-  if (projectSettings) {
-    const globalRetry = isPlainObject(globalSettings.retry) ? globalSettings.retry : undefined;
-    const projectRetry = isPlainObject(projectSettings.retry) ? projectSettings.retry : undefined;
-    const globalProvider = globalRetry && isPlainObject(globalRetry.provider) ? globalRetry.provider : undefined;
-    const projectProvider = projectRetry && isPlainObject(projectRetry.provider) ? projectRetry.provider : undefined;
-    merged = { ...globalSettings, ...projectSettings };
-    if (globalRetry || projectRetry) {
-      merged.retry = {
-        ...(globalRetry ?? {}),
-        ...(projectRetry ?? {}),
-        ...(globalProvider || projectProvider ? { provider: { ...(globalProvider ?? {}), ...(projectProvider ?? {}) } } : {}),
-      };
-    }
-  }
-  return parseHostStreamSettings(merged);
+  const settings = SettingsManager.inMemory(globalSettings);
+  if (projectSettings) settings.applyOverrides(projectSettings);
+  return streamSettings(settings);
 }
 
 export async function resolveHostStreamOptionsForContext(

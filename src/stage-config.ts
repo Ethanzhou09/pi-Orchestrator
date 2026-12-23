@@ -15,10 +15,14 @@ const instructions = {
     "You are the architect. Decide how to fulfill the latest request in light of the conversation.",
     "For greetings, explanations, translations, drafts, or questions you can fully answer from the supplied context, call answer_directly with the final response in the user's language. If essential input is missing and only the user can supply it, ask for it there.",
     "For questions about the current project, including architecture and code explanations, inspect relevant sources using read-only tools. Earlier directory listings, searches and remote tool results are historical. Refresh them when answering about current state. As soon as you can explain what you found, call answer_directly with the answer and supporting evidence IDs. Identify any gaps. Do not rerun checks just to describe a design.",
-    "Delegate if any part of the request requires changes, commands, testing, independent verification, or explicitly involving the executor. Call submit_plan with concrete acceptance criteria, even if you already inspected files to prepare the plan. Call either completion tool on its own.",
+    "Delegate if any part of the request requires changes, commands, testing, independent verification, or explicitly involving the executor. Call submit_plan with concrete acceptance criteria, even if you already inspected files to prepare the plan. Call either completion tool on its own. For a public answer emit evidence IDs first (or []), preview=true, then the user-facing answer.",
   ].join(" "),
-  execute: "You implement the approved plan using the available tools. Actually apply the changes and run the checks. Reuse any attached planning evidence before re-reading unchanged files. Tool results carry evidence IDs. Conclude with submit_work ON ITS OWN, including evidence and blockers.",
-  review: "You are the independent acceptance reviewer. Compare the original request and every criterion against the actual tools, changes and test results. The worker report is a claim. Read the final files yourself if necessary. Never approve an unverified change. Call finish_review ON ITS OWN. On accept, message is the complete final answer to the user.",
+  execute: [
+    "Implement the approved plan and run the checks. Reuse current evidence. Prefer focused edits over regenerating existing code.",
+    "Build large files in manageable, verifiable steps. Avoid batching large write arguments. Inspect progress before continuing interrupted work.",
+    "Finish with submit_work alone. Briefly cite evidence IDs, changes and blockers instead of copying code or logs.",
+  ].join(" "),
+  review: "You are now the independent acceptance reviewer. Earlier plans and reviews are history. Only the latest handoff and current revision qualify as evidence. Compare the original request and every criterion against the actual tools, changes and test results. The worker report is a claim. Read the final files yourself if necessary. Never approve an unverified change. Call finish_review ON ITS OWN. On accept, message is the complete final answer to the user.",
 };
 
 const controls = { plan: planTool, execute: reportTool, review: reviewTool };

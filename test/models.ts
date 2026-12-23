@@ -13,17 +13,56 @@ function accept(evidence: string, message = "Reviewed fixture.") {
 
 export default function(pi: ExtensionAPI) {
   const scenario = process.env.ORCHESTRATOR_TEST;
-  const speed = scenario === "terminal" ? 90 : 100000;
+  const speed = scenario === "terminal" ? 90 : scenario === "live-run" ? 120 : 100000;
   const squeezeHistory = scenario === "steer-after-long-shell-write" || scenario === "steer-after-custom-write";
   const smallPlanner = scenario === "many-evidence-review" || squeezeHistory;
   const plannerWindow = smallPlanner ? 8000 : 96000;
   const plannerMax = smallPlanner ? 2048 : 32000;
   const plannerModel = {id: "p", reasoning: scenario === "terminal", contextWindow: plannerWindow, maxTokens: plannerMax};
   const planner = fauxProvider({provider: "fixture-p", api: "fixture-p", tokensPerSecond: speed,
+    ...(scenario === "architecture" || scenario === "live-run" ? {tokenSize: {min: 1, max: 1}} : {}),
     models: scenario === "transport-model-switch" ? [plannerModel, {...plannerModel, id: "p-next"}] : [plannerModel]});
   const worker = fauxProvider({provider: "fixture-e", api: "fixture-e", tokensPerSecond: speed, models: [{id: "e", input: ["text"], contextWindow: 32000, maxTokens: 10000}]});
   pi.registerProvider(planner.provider);
   pi.registerProvider(worker.provider);
+  if (scenario === "accepted-resume") {
+    if (!process.env.ORCHESTRATOR_REOPEN) {
+      planner.setResponses([
+        call("submit_plan", {kind: "work", steps: ["SAVED_PLAN"], criteria: ["SAVED_CRITERION"]}),
+        accept("E1", "SAVED_ANSWER"),
+      ]);
+      worker.setResponses([call("read", {path: "sample.txt"}), report("SAVED_REPORT")]);
+      return;
+    }
+    const follow: FauxResponseFactory = context => {
+      const text = JSON.stringify(context.messages);
+      for (const marker of ["SAVED_PLAN", "SAVED_CRITERION", "SAVED_ANSWER", "SAVED_REPORT"]) {
+        if (text.split(marker).length !== 2) throw Error("lost or duplicated " + marker);
+      }
+      if (text.includes("EXECUTOR_SOURCE")) throw Error("replayed tool output");
+      if (text.includes("NEW_BRANCH")) {
+        if (text.includes("PREVIOUS_BRANCH")) throw Error("fork included an abandoned turn");
+        return call("answer_directly", {answer: "Branch restored."});
+      }
+      if (context.messages.at(-1)?.role !== "toolResult") return call("answer_directly", {evidence: ["E1"], answer: "STALE_PROOF"});
+      return call("answer_directly", {answer: "PREVIOUS_BRANCH restored."});
+    };
+    planner.setResponses([follow, follow, follow]);
+    return;
+  }
+  if (scenario === "live-run") {
+    planner.setResponses([
+      call("answer_directly", {evidence: [], preview: true,
+        answer: "The first paragraph introduces a recursive function. The second paragraph explains why a base case is necessary."}),
+      call("submit_plan", {kind: "work", steps: ["Run the build check"], criteria: ["Check the result"]}),
+      accept("E1", "Build checked."),
+    ]);
+    worker.setResponses([
+      call("bash", {command: "printf 'Building now\\n'; sleep 0.35; printf 'PASS 42\\n'"}),
+      report("Build succeeded in E1."),
+    ]);
+    return;
+  }
   if (scenario === "pair-stats") {
     const plan = () => call("submit_plan", {kind: "work", steps: ["Inspect sample.txt"], criteria: ["Read the file"]});
     const inspect = () => call("read", {path: "sample.txt"});
@@ -124,7 +163,9 @@ export default function(pi: ExtensionAPI) {
   if (scenario === "mode-compaction") {
     const direct = call("answer_directly", {answer: "Read-only reply."});
     const summary = (role: string) => reply([fauxText(role + " summarized this session.")], {stopReason: "stop"});
-    planner.setResponses([direct, direct, summary("Planner"), summary("Planner")]);
+    const after: FauxResponseFactory = context => getCurrentTools(context.messages).some(tool => tool.name === "answer_directly")
+      ? call("answer_directly", {answer: "After compaction."}) : summary("Planner");
+    planner.setResponses([direct, direct, after, after, after]);
     worker.setResponses([summary("Executor"), summary("Executor")]);
     return;
   }
@@ -256,7 +297,7 @@ export default function(pi: ExtensionAPI) {
         const last = context.messages.at(-1);
         if (last?.role !== "toolResult" || last.isError || last.content[0]?.type !== "text") throw Error("missing file contents");
         const {output, evidenceId} = JSON.parse(last.content[0].text);
-        return call("answer_directly", {answer: output.trim(), evidence: [evidenceId]});
+        return call("answer_directly", {evidence: [evidenceId], preview: true, answer: output.trim()});
       },
     ]);
     return;
@@ -395,7 +436,7 @@ export default function(pi: ExtensionAPI) {
   }
   if (scenario === "oversize") {
     pi.on("context", event => ({messages: event.messages.map(m => m.role === "user"
-      ? {...m, content: "这是必须保留的当前请求。".repeat(4800)} : m)}));
+      ? {...m, content: "这是必须保留的当前请求。".repeat(10000)} : m)}));
   }
   if (squeezeHistory) {
     // Make the optional public history too large to pack, including the old steering summary.

@@ -1,4 +1,7 @@
 import type { AssistantMessageDiagnostic, Usage } from "@earendil-works/pi-ai";
+import { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
+import type { ReductionReason } from "./context.ts";
+import type { HistoryChange } from "./planner-thread.ts";
 import type { Review } from "./contracts.ts";
 import { criterionIdMatches } from "./criteria.ts";
 import { diagnosticText } from "./diagnostics.ts";
@@ -26,10 +29,28 @@ export type Operation = {
   /** Original shell command of an interrupted dispatch. Read-only handoff data, not a receipt or display label. */
   interruptedCommand?: string;
 };
-export type BudgetInfo = { model: string; estimatedInput: number; contextWindow: number; contextReduced?: true };
+export type BudgetInfo = {
+  model: string;
+  estimatedInput: number;
+  contextWindow: number;
+  maxTokens?: number;
+  contextReduced?: true;
+  reduction?: ReductionReason;
+};
+export type ContextStatus = {
+  historyChange?: HistoryChange;
+  sessionTokens?: number;
+  contexts?: Partial<Record<Role, {
+    window: number;
+    tokens: number;
+    estimated?: true;
+    reduction?: ReductionReason;
+    request?: { input: number; output: number; cacheRead: number };
+  }>>;
+};
 export type RetryInfo = { attempt: number; maxAttempts: number; reason: string; retryAt?: number };
 export type ModelPhase = "waiting" | "thinking" | "generating";
-export type ModelState = { phase: ModelPhase; startedAt: number };
+export type ModelState = { phase: ModelPhase; startedAt: number; chars?: number; tool?: string };
 export const MAX_STREAM_PREVIEW_CHARS = 4000;
 export type UsageTotal = { calls: number; usage: Usage; unknownCost?: boolean };
 export type Totals = Record<Role, UsageTotal & { model: string }>;
@@ -54,7 +75,13 @@ export type CallMetric = {
   callIndex: number;
   /** One-based retry number within a provider request. Absent on the initial attempt. */
   retryAttempt?: number;
+  summary?: true;
   role: Role;
+  estimatedInput?: number;
+  totalTokens?: number;
+  contextWindow?: number;
+  maxTokens?: number;
+  reduction?: ReductionReason;
   model: string;
   input: number;
   output: number;
@@ -66,7 +93,7 @@ export type CallMetric = {
   diagnostics?: CallDiagnostic[];
 };
 
-export type Activity = {
+export type Activity = ContextStatus & {
   status: "running";
   executionMode?: ExecutionMode;
   approvalStartedAt?: number;
@@ -88,14 +115,19 @@ export type Activity = {
   repairRound: number;
   currentBudget?: BudgetInfo;
   retrying?: RetryInfo;
+  recovery?: "length" | "overflow";
+  summarizing?: true;
   modelState?: ModelState;
+  /** Transient display only. Never used as tool evidence or a final reply. */
+  answerPreview?: string;
+  toolProgress?: { name: string; chars: number; output?: string };
   /** A bounded preview of a fully completed, validated reply, never of draft stream events. */
   streamingPreview?: string;
 };
 
-export type LiveActivity = Pick<Activity, "operation" | "operationDetail" | "operationStartedAt" | "batchProgress" | "modelState" | "retrying" | "streamingPreview" | "approvalStartedAt">;
+export type LiveActivity = Pick<Activity, "operation" | "operationDetail" | "operationStartedAt" | "batchProgress" | "modelState" | "answerPreview" | "toolProgress" | "retrying" | "recovery" | "summarizing" | "streamingPreview" | "approvalStartedAt">;
 
-export type FinishedDetails = {
+export type FinishedDetails = ContextStatus & {
   status: "answered" | "planned" | "accepted" | "partial" | "steered";
   executionMode?: ExecutionMode;
   approval?: Approval;
@@ -215,7 +247,14 @@ export function usableReceipt(details: FinishedDetails): boolean {
   if (details.approval !== undefined && (!nonnegative(details.approval?.waitMs) ||
     !["approved", "declined", "interrupted", "unavailable"].includes(details.approval.decision))) return false;
   if (details.totals != null && (!usableRole(details.totals.planner) || !usableRole(details.totals.executor))) return false;
-  if (![details.durationMs, details.repairRounds, details.startedAt].every(n => n === undefined || nonnegative(n))) return false;
+  if (![details.durationMs, details.repairRounds, details.startedAt, details.sessionTokens].every(n => n === undefined || nonnegative(n))) return false;
+  for (const role of ["planner", "executor"] as const) {
+    const ctx = details.contexts?.[role];
+    if (ctx === undefined) continue;
+    if (!nonnegative(ctx?.window) || !nonnegative(ctx.tokens)) return false;
+    const req = ctx.request;
+    if (req !== undefined && ![req?.input, req?.output, req?.cacheRead].every(nonnegative)) return false;
+  }
   const { operations, timeline, callMetrics, criteria, checks, failureReason } = details;
   if (failureReason !== undefined && typeof failureReason !== "string") return false;
   return (operations == null || (Array.isArray(operations) && operations.every(op => typeof op?.tool === "string"
@@ -233,12 +272,14 @@ export function usableReceipt(details: FinishedDetails): boolean {
 }
 
 export function sumUsage(total: ReportedUsage, item: ReportedUsage): void {
-  if (item.totalTokens || item.cost.total || item.cost.totalFromProvider) {
+  const billed = calculateContextTokens(item);
+  if (billed || item.cost.total || item.cost.totalFromProvider) {
     const first = !total.totalTokens && !total.cost.total;
     if ((first || total.cost.totalFromProvider) && item.cost.totalFromProvider) total.cost.totalFromProvider = true;
     else if (total.cost.totalFromProvider) total.cost.totalFromProvider = false;
   }
-  for (const key of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) total[key] += item[key];
+  total.totalTokens += billed;
+  for (const key of ["input", "output", "cacheRead", "cacheWrite"] as const) total[key] += item[key];
   for (const key of ["reasoning", "imageOutput", "cacheWrite1h"] as const) if (item[key] !== undefined) total[key] = (total[key] ?? 0) + item[key];
   for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) total.cost[key] += item.cost[key];
 }

@@ -1788,7 +1788,8 @@ test("small reviewers see a labeled excerpt of top evidence even when the comple
   const packet = req.context.messages.at(-1).content;
   assert.match(packet, /\[E200\] read sample\.txt \(rev 2, ok\)\nSTART200 .*abbreviated.* END200/s);
   assert.match(packet, /Current-revision valid evidence: .*E200/);
-  assert.ok(req.estimatedInput + req.maxTokens <= 2048 * 0.95);
+  assert.equal(req.maxTokens, model.maxTokens);
+  assert.ok(req.estimatedInput + req.maxTokens <= model.contextWindow);
   assert.deepEqual([...req.intactEvidenceIds], []);
 });
 

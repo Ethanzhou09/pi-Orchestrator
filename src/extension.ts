@@ -10,7 +10,8 @@ import {
 } from "./profile.ts";
 import { localProvider, type ModelLimits } from "./provider.ts";
 import { runTask } from "./run.ts";
-import { applyRecovery, cancellationEntry, cancellationRecord, replayResult, startEntry } from "./session-recovery.ts";
+import { applyRecovery, cancellationEntry, cancellationRecord, replayResult, restoredPlannerHistory, startEntry } from "./session-recovery.ts";
+import { summarizeBranch } from "./session-stats.ts";
 import { RUN_TOOL, type TaskSnapshot } from "./task-input.ts";
 import { resolveHostStreamOptionsForContext, RoleSessionPool } from "./transport.ts";
 import { modelPairLabels, workingMessage, workflowCallView, workflowView, type WorkflowDetails } from "./workflow.ts";
@@ -141,7 +142,11 @@ export default function orchestrator(pi: ExtensionAPI) {
     return true;
   }
 
-  pi.on("session_start", async (_, ctx) => {
+  pi.on("session_compact", event => plannerThread.invalidate(event.reason ?? "manual"));
+  pi.on("session_tree", () => plannerThread.invalidate("branch"));
+  pi.on("session_start", async (event, ctx) => {
+    if (event.reason === "resume" || event.reason === "reload") plannerThread.invalidate("restore");
+    else if (event.reason === "fork") plannerThread.invalidate("branch");
     const hostSessionId = ctx.sessionManager?.getSessionId?.();
     roleSessions.syncHostSession(hostSessionId);
     plannerThread.syncHostSession(hostSessionId);
@@ -179,6 +184,7 @@ export default function orchestrator(pi: ExtensionAPI) {
     const chosen = selected(event.model);
     activate(chosen);
     if (!chosen) {
+      if (plannerThread.isActive) plannerThread.invalidate("model");
       syncIdleStatus(ctx);
       return;
     }
@@ -266,7 +272,9 @@ export default function orchestrator(pi: ExtensionAPI) {
             const nextWorking = workingMessage(activity, m);
             if (nextWorking !== lastWorking) ctx.ui.setWorkingMessage(nextWorking);
             lastWorking = nextWorking;
-            update?.({ content: [{ type: "text", text: nextWorking }], details: activity });
+            const publicOutput = activity.answerPreview ?? activity.toolProgress?.output;
+            const text = publicOutput ? nextWorking + "\n" + publicOutput : nextWorking;
+            update?.({ content: [{ type: "text", text }], details: activity });
           },
           readOnlyTools,
           {
@@ -274,6 +282,8 @@ export default function orchestrator(pi: ExtensionAPI) {
             resolveSessionId: (role, model) => roleSessions.sessionIdFor(role, model, hostSessionId),
             plannerThread,
             hostSessionId,
+            previousTokens: summarizeBranch(branch).usage.totalTokens,
+            restoreHistory: () => restoredPlannerHistory(snapshot, branch),
             onCancelled(stage, operations) {
               try {
                 if (ctx.sessionManager.getSessionId() !== hostSessionId) return;

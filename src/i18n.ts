@@ -151,6 +151,24 @@ const zh = {
     modelThinking: "正在思考",
     modelGenerating: "正在生成",
     modelReplyReady: "回复已就绪",
+    summarizing: "Pi 正在总结早期规划记录",
+    answerPreview: "正文预览 · 生成中",
+    streamed: (n: number) => n + " 字符",
+    resume: { length: "输出被截断，正在拆分并继续", overflow: "上下文溢出，正在压缩重试" },
+    estimated: "估算",
+    sessionTotal: "当前分支累计",
+    lastRequest: "上次请求 输入/输出",
+    contextReasons: {
+      threshold: "达到 Pi 压缩阈值", capacity: "窗口空间不足", overflow: "供应商报告溢出",
+      length: "输出提前结束", images: "模型不支持历史图片", output: "工具结果已缩略",
+    },
+    rebuild: {
+      restore: "恢复会话", branch: "切换分支或历史改变", model: "模型改变", profile: "角色环境或工具改变",
+      interrupted: "上轮中断", threshold: "Pi 自动压缩", overflow: "Pi 溢出压缩", manual: "手动压缩",
+    },
+    rebuilt: "已重建规划上下文",
+    files: "写入的文件",
+    reviewing: "正在核对验收条件",
     criteriaHeader: "验收条件",
     usageHeader: "角色用量",
     usageRow: (label: string, model: string, calls: number, inp: string, out: string, cache: string, cost: string) =>
@@ -319,6 +337,7 @@ const zh = {
   },
   context: {
     missingRequest: "缺少本轮用户请求。",
+    noOutputRoom: "Pi 仅能为本次回复分配 1 个 token。请核对模型窗口和输出上限，或改用更大的窗口。",
     windowTooSmall: ({ model, window, modelWindow, used, inputLimit, reserve }: ContextLimit) =>
       `${model} 预计输入约 ${used} token，超过本次输入上限 ${inputLimit}。` +
       (window < modelWindow ? `溢出重试时，窗口从 ${modelWindow} 缩小到 ${window} token。` : `窗口为 ${window} token。`) +
@@ -431,6 +450,24 @@ const en: typeof zh = {
     modelThinking: "Thinking",
     modelGenerating: "Generating",
     modelReplyReady: "Reply ready",
+    summarizing: "Pi is summarizing earlier decisions",
+    answerPreview: "Answer preview · generating",
+    streamed: (n: number) => n + " chars",
+    resume: { length: "Output truncated, continuing in smaller steps", overflow: "Context overflow, compacting and retrying" },
+    estimated: "estimated",
+    sessionTotal: "Branch total",
+    lastRequest: "Last request in/out",
+    contextReasons: {
+      threshold: "Pi compaction threshold", capacity: "window capacity", overflow: "provider overflow",
+      length: "early length stop", images: "unsupported images", output: "abbreviated tool output",
+    },
+    rebuild: {
+      restore: "session restored", branch: "branch or history changed", model: "model changed", profile: "role environment or tools changed",
+      interrupted: "previous run interrupted", threshold: "Pi automatic compaction", overflow: "Pi overflow recovery", manual: "manual compaction",
+    },
+    rebuilt: "Planner context rebuilt",
+    files: "Files written",
+    reviewing: "Checking acceptance criteria",
     criteriaHeader: "Acceptance Criteria",
     usageHeader: "Role Usage",
     usageRow: (label: string, model: string, calls: number, inp: string, out: string, cache: string, cost: string) =>
@@ -599,6 +636,7 @@ const en: typeof zh = {
   },
   context: {
     missingRequest: "Missing current user request.",
+    noOutputRoom: "Pi can allocate only 1 token to this reply. Check the model window and output limit or select a larger window.",
     windowTooSmall: ({ model, window, modelWindow, used, inputLimit, reserve }: ContextLimit) =>
       `${model} needs about ${used} input tokens, above the current input limit of ${inputLimit}. ` +
       (window < modelWindow ? `The overflow retry reduced the window from ${modelWindow} to ${window} tokens. ` : `The window is ${window} tokens. `) +

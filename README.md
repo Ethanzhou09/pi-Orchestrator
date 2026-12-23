@@ -94,8 +94,10 @@ Use `/orchestrator stats` to see approval decisions and total waiting time on th
 
 ### Long tasks and interruptions
 
-- **Per-role context and prompt caching.** Pi shows the smaller of the two model context windows. Each stage budgets against its own model’s window and output limit and keeps its own tool transcript. Within a Pi session, planning and review share the Planner’s model-specific `sessionId`. The Executor gets a separate ID even when both roles use the same model. As space runs low, the stage keeps evidence summaries and reuses the prompt prefix where it fits.
-- **Context overflow.** After a confirmed context overflow, Pi Orchestrator can shrink the window and repack up to twice.
+- **Project memory.** Planning, review and follow-up requests share a Planner transcript on the active Pi branch. It retains the original request, accepted plan, work report, changes, verdict and public answer while they fit. A still-visible, complete file read can be cited again after a version check. A restart, tree change, model change or host compaction rebuilds from visible history and matching accepted receipts. Refresh evidence after a rebuild.
+- **Separate roles.** The Executor gets public history and the current assignment, with its own tools and model-specific `sessionId`. Planning and review share the Planner's ID but have different completion tools. Pi's outer context indicator uses the smaller window. Each role uses its own model's physical window.
+- **When context fills.** Pi settings, including model overrides, control compaction. The extension uses the SDK's normalized token estimates and output clamp. It keeps tool calls paired with results and preserves the current request. When Pi's threshold evicts earlier decisions, the Planner may make one additional, metered summary request. Ending a turn alone does not trigger compaction.
+- **Truncated responses.** A `length` response cannot run tools or finish a stage. The role gets one continuation per stage to split large operations and reuse recorded results. A confirmed overflow allows up to two repacks at the same window size. The recovery guard rejects identical previously dispatched writes and shell commands, including uncertain outcomes. Check any side effects if recovery stops.
 - **Concurrent reads.** Within one model response, Pi Orchestrator submits consecutive read-only calls to Pi together. Pi schedules them without an extra concurrency cap from the extension. Evidence stays in call order. Tools marked `sequential`, shell commands and writes run in sequence.
 - **Repeated reads.** The model gets a warning if it rereads unchanged content already in context or immediately repeats the same abbreviated result. It can request a narrower range, follow a new lead, or reread an evicted result after other work. Two consecutive idle repeats prompt it to conclude the stage. Productive exploration has no total call limit. Reads and visible recovery pages count together. Repeated identical failures also trigger a warning and can end the stage, even if the model alternates between failed calls.
 - **Interrupted work.** After a timeout or steering, a dispatched operation may have taken effect. The next Planner can inspect its exact target or retrieve a long path, URL or command in read-only slices. Looking up this data never runs the command or visits the URL.
@@ -130,9 +132,11 @@ Run `/orchestrator` to configure both roles. Below 62 columns, the picker shows 
 
 ### Live Workflow &amp; Expanded Audit View
 
-The collapsed view shows up to three recent stages, progress on slow read batches and the cost of usage reported so far. The latest tool result stays visible while the model responds. Narrow terminals prioritize filenames, line ranges and command exit codes.
+The collapsed view shows the active role and model, recent stages, tools, slow batch progress, usage and rolling command output. Read, search and file edit updates show activity and sizes without echoing source text. Bash, build, test, custom and MCP tools can show a sanitized log tail when they send Pi progress updates. A silent tool still shows its elapsed time.
 
-Press `Ctrl+O` for the full timeline, tool durations, acceptance checks and per-role usage. Stage times include waits and repairs, with parallel reads counted once. Completed cards retain the original pairing when you switch models. If two model IDs match, the title includes their providers.
+For a question or read-only analysis, the Planner can stream a **provisional answer** through the card. This requires incremental tool arguments with evidence first, `preview: true` and the public answer last. Legacy or single-chunk responses still work. The card hides private model text, reasoning and review drafts. Pi delivers one official assistant reply after validation. Engineering work must pass review before it can be reported as accepted.
+
+Press `Ctrl+O` for the full timeline, repairs, files written, tool durations, checks and separate context readings. Each role shows its latest input/output and input cache hit rate when available. A pending request shows an estimate. The branch total counts orchestration usage across valid receipts, including this task. Stage time counts overlapping reads once.
 
 <div align="center">
 <img src="docs/assets/tui-workflow.svg" alt="Pi Orchestrator Workflow View" width="92%" />
@@ -196,6 +200,10 @@ pi --model orchestrator \
 > If you pass a strict `--tools` whitelist, include `orchestrate_run` alongside the host tools your task needs (e.g., `--tools orchestrate_run,read,edit,write,bash`).
 
 **JSON and RPC clients.** Each `tool_execution_update.partialResult.details` is a snapshot.
+Filter for `toolName === "orchestrate_run"`. Replace the previous snapshot on each event. Only the final assistant message belongs in the chat transcript.
+
+- `modelState` reports phase, elapsed-time origin and optional character count or tool name. `answerPreview` and `toolProgress.output` are transient rolling text. `streamingPreview` remains a compatibility snapshot after validation. A later error, cancellation or steering can discard a preview. `pi -p` prints only the final reply.
+- `contexts.planner` and `contexts.executor` report `tokens`, `window`, optional `estimated`, latest `request` and a `reduction` reason. `sessionTokens` is cumulative for the branch. `historyChange` explains a rebuild. `summarizing` and `recovery` indicate summary work or a bounded continuation. The final `callMetrics` includes any summary attempt.
 
 - `executionMode` records the effective setting. In `ask`, `approvalStartedAt` marks the wait. RPC clients receive an `extension_ui_request` with method `confirm`. Reply with `{"type":"extension_ui_response","id":"<request id>","confirmed":true}` to proceed. A negative response or dismissal keeps the plan. With no deadline, the wait lasts until a reply or interruption. Use `plan` if your client cannot handle dialogs.
 - The final receipt records `approval.decision` and `approval.waitMs` when applicable. Decisions are `approved`, `declined`, `unavailable` or `interrupted`. The `planned` status means no execution took place. It has a separate count in `/orchestrator stats`. Only `accepted` means delegated work passed review.
@@ -249,7 +257,7 @@ The extension reads and writes schema version `1`, preserves files with an unsup
 
 The workflow displays the wait before a provider retry. If the server’s `Retry-After` exceeds the configured `retry.provider.maxRetryDelayMs` ceiling, the call ends with an error.
 
-On a provider error, check the stage and model named in the reply. For authentication failures, check the provider key or use `/login`. If an output is cut short, narrow the task or select a model with a higher output limit. Cancellation stops waiting for stalled model streams and reads, including trusted tools marked read-only. Inspect interrupted writes before retrying.
+On a provider error, check the stage and model named in the reply. For authentication failures, check the provider key or use `/login`. If a continuation also reaches the limit, try a focused change or a model with more output room. Cancellation stops waiting for stalled model streams and reads, including trusted tools marked read-only. Inspect interrupted writes before retrying.
 
 **Credentials and session history.** The extension masks common credential fields in diagnostics and previews. Tools receive the original arguments. Pi can log raw nested tool arguments even on cancellation. After steering or a timeout, the next Planner can retrieve the interrupted command or target. Use environment variables or a credential manager to keep secrets out of commands and URLs. Review session files, logs and RPC output before sharing.
 
@@ -285,7 +293,7 @@ sequenceDiagram
             T-->>O: Tool result + Evidence ID (E1..En)
             O-->>PL: JSON envelope { evidenceId, isError, output }
         end
-        PL-->>O: answer_directly(answer, evidence?)
+        PL-->>O: answer_directly(evidence?, preview?, answer)
     else Workspace action or verification needed
         PL-->>O: submit_plan(kind, steps, criteria C1..Cn)
         break Plan only, declined or approval unavailable
@@ -319,10 +327,10 @@ sequenceDiagram
 
 ### Core Design Principles
 
-1. **Single Public Reply Boundary**: Pi's `message_update` streams assistant text directly to clients. To prevent private planning drafts or unverified executor claims from leaking into the session transcript, `extension.ts` routes normal turns through a deterministic local stream adapter (`provider.ts`) that emits only a `toolCall` to `orchestrate_run` and streams the final verified text only once after `orchestrate_run` returns. (`reason === "direct"` calls such as compaction use the Executor in `auto` and the Planner in `ask` and `plan` modes.)
-2. **Typed Internal Contracts (`contracts.ts`)**: Plain assistant text inside any internal stage never mutates state or finishes a stage — models must invoke `answer_directly`, `submit_plan`, `submit_work`, or `finish_review` (each validated via TypeBox).
-3. **Evidence &amp; Revision Integrity (`evidence.ts`, `workspace.ts`, `evidence-checks.ts`)**: Targeted snapshots track `edit` and `write`; abortable Git or directory fingerprints track shell and other potentially mutating tools. Unknown side effects invalidate prior evidence. `checkReview()` requires current-revision evidence for each work criterion, a fresh non-mutating check after workspace changes, and every bound command's exact shell and successful host receipt under its own criterion.
-4. **Role-Isolated Context &amp; Cache-Friendly Packing (`context.ts`, `stage-runner.ts`)**: `StageContextState` appends whole exchanges with cached token estimates and releases payloads that are replaced or evicted. `prepareRoleRequest()` preserves the latest exchange and reuses the prefix when possible. Its `intactEvidenceIds` describes the outgoing context, not every result ever read in the stage.
+1. **Public delivery.** `orchestrate_run` owns the tool context. Its progress channel can display real deltas while the call is open. The local provider can send the official text only after the tool returns, so it emits that text once. Pi's own `reason === "direct"` compaction requests use the Executor in `auto` and the Planner in `ask` or `plan`.
+2. **Stage boundaries.** TypeBox validates `answer_directly`, `submit_plan`, `submit_work` and `finish_review`. Only the active stage's completion tools are available.
+3. **Evidence.** Explicit writes advance the revision. Shell and custom tools use workspace fingerprints. Unknown effects invalidate old evidence. Every cited result must be successful and current. Acceptance after a change also requires a non-mutating verification and all bound commands.
+4. **Usage.** A changed prefix invalidates affected usage anchors only in replay copies. The original provider usage, costs and cache counts stay in the task ledger. Only complete results in the outgoing request count as intact evidence.
 
 ### Module Map
 
@@ -346,7 +354,8 @@ sequenceDiagram
 | [`src/stage-config.ts`](src/stage-config.ts) | Role model, tool permissions, instructions, and planner completion rules for each stage |
 | [`src/stage-runner.ts`](src/stage-runner.ts) | Model and tool calls within one stage, private transcript, and completion validation |
 | [`src/stage-loop-guard.ts`](src/stage-loop-guard.ts) | Detects idle reads, repeated recovery lookups and interleaved tool failures |
-| [`src/model-call.ts`](src/model-call.ts) | Model requests, stream phase updates, retry waits and per-attempt usage and timing |
+| [`src/model-call.ts`](src/model-call.ts) | Pi registry requests and summaries, retry waits and per-attempt usage and timing |
+| [`src/live-stream.ts`](src/live-stream.ts) | Public answer previews, activity counts and throttled tool output |
 | [`src/workflow-state.ts`](src/workflow-state.ts) | Pure workflow state types, `Usage` &amp; input cache-hit aggregation (`summarizeInputCacheHit` / `summarizeTotalsCacheHit`), `SteerAbortError`, and deterministic stage-chip state resolution |
 | [`src/criteria.ts`](src/criteria.ts) | Lightweight criterion matching (`findCriterionCheck`), keyword extraction, and pass/evidence display resolution |
 | [`src/host-tools.ts`](src/host-tools.ts) | Built-in and annotated read-only tools, tool targets, and display labels |
@@ -355,7 +364,7 @@ sequenceDiagram
 | [`src/evidence-checks.ts`](src/evidence-checks.ts) | Evidence citations for direct answers and reviews, including receipts for required commands |
 | [`src/retry.ts`](src/retry.ts) | Transient stream/exception classification and bounded backoff retry helper (`callModelWithRetry`) |
 | [`src/workspace.ts`](src/workspace.ts) | Abortable Git-root-aware `workspaceFingerprint` (with large-repo circuit-breaker and non-Git fallback) plus targeted file snapshots for detecting tool side effects |
-| [`src/context.ts`](src/context.ts) | Per-role token estimation, prefix-stable `StageContextState`, high-water batch compaction, `intactEvidenceIds` tracking, and overflow shrinking |
+| [`src/context.ts`](src/context.ts) | Native estimation and compaction, paired role history and intact evidence tracking |
 | [`src/contracts.ts`](src/contracts.ts) | TypeBox schemas for `answer_directly`, `submit_plan`, `submit_work`, and `finish_review` |
 | [`src/profile.ts`](src/profile.ts) | Pure candidate model resolution (zero locale side effects), role swapping/validation, config version guards, atomic `orchestrator.json` persistence, and settings updates |
 | [`src/picker.ts`](src/picker.ts) | TUI model selection, filtering, keyboard and mouse input |
@@ -380,7 +389,9 @@ npm run benchmark
 
 The offline benchmark measures small and large context windows, live progress serialization, workspace hashing, expanded terminal redraws and long conversations. See the [measurement method and sample results](docs/orchestrator/verification.md). No API keys are needed.
 
-The test suite covers:
+The suite includes these scenarios.
+
+- `test/runtime.test.mjs` checks SDK payloads before HTTP, recovery without action replay, incremental previews, live tool output, ten consecutive engineering turns, Pi summaries and branch restoration. The benchmark includes a burst of 100,000 tool updates.
 - Long-run regressions: repeated failures versus productive exploration, steering after a file is written, bounded transcript retention and re-reading evicted evidence, and exact required-command verification
 - Unit tests (`test/unit.test.mjs`): stage-state transitions, criterion matching &amp; revision checks, `EvidenceLedger` mutation/throw/null-fingerprint soundness, concurrent reads with ordered results, large repeated-read folding, abortable Git-root &amp; non-Git fingerprinting, transient retry logic, format helpers, and input cache-hit calculations
 - Direct answers (`direct`, `direct-image`), read-only codebase analysis (`architecture`, `project-analysis`), clarification &amp; read/grep loop termination (`missing-file-clarify`, `read-loop`, `grep-loop`)

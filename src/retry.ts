@@ -60,7 +60,7 @@ export async function callModelWithRetry<TResponse extends { stopReason: string;
   maxRetries?: number;
   delayMs?: (attempt: number) => number;
   invoke: () => Promise<TResponse>;
-  isTransient?: (message: string) => boolean;
+  isTransient?: (message: string, response?: TResponse) => boolean;
   isOverflow: (response: TResponse) => boolean;
   onCall: () => void;
   onUsage: (usage: Usage) => void;
@@ -69,7 +69,7 @@ export async function callModelWithRetry<TResponse extends { stopReason: string;
 }): Promise<TResponse> {
   const maxRetries = params.maxRetries ?? MAX_TRANSIENT_RETRIES;
   const delayMs = params.delayMs ?? retryDelayMs;
-  const isTransient = params.isTransient ?? isTransientStreamError;
+  const isTransient = params.isTransient ?? ((text: string) => isTransientStreamError(text));
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     params.signal.throwIfAborted();
@@ -82,7 +82,7 @@ export async function callModelWithRetry<TResponse extends { stopReason: string;
       if (
         response.stopReason === "error" &&
         !params.isOverflow(response) &&
-        isTransient(response.errorMessage || "") &&
+        isTransient(response.errorMessage || "", response) &&
         attempt < maxRetries
       ) {
         retryReason = response.errorMessage || "transient error";

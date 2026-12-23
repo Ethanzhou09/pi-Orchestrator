@@ -14,9 +14,13 @@ import {
 
 export type { WorkflowDetails };
 function modelPhaseLabel(activity: Activity, m: ReturnType<typeof t>) {
+  if (activity.summarizing) return m.workflow.summarizing;
   if (activity.streamingPreview) return m.workflow.modelReplyReady;
-  if (activity.modelState?.phase === "thinking") return m.workflow.modelThinking;
-  if (activity.modelState?.phase === "generating") return m.workflow.modelGenerating;
+  if (activity.answerPreview) return m.workflow.answerPreview;
+  const { phase, chars, tool } = activity.modelState ?? {};
+  const suffix = (tool ? " · " + plain(tool) : "") + (chars ? " · " + m.workflow.streamed(chars) : "");
+  if (phase === "thinking") return m.workflow.modelThinking + suffix;
+  if (phase === "generating") return m.workflow.modelGenerating + suffix;
   return m.workflow.modelWaiting;
 }
 
@@ -33,12 +37,14 @@ function retryWait(activity: Activity, m: ReturnType<typeof t>) {
 function operationSuffix(activity: Activity, m: ReturnType<typeof t>) {
   const batch = activity.batchProgress;
   const count = batch ? " · " + m.workflow.batchCount(batch.completed, batch.total) : "";
-  return count + elapsedSuffix(activity.operationStartedAt);
+  const output = activity.toolProgress ? " · " + m.workflow.streamed(activity.toolProgress.chars) : "";
+  return count + output + elapsedSuffix(activity.operationStartedAt);
 }
 
 export function workingMessage(activity: Activity, m = t()): string {
   if (activity.approvalStartedAt !== undefined) return m.mode.waiting + elapsedSuffix(activity.approvalStartedAt);
   const base = m.workflow.working[activity.stage];
+  if (activity.recovery) return base + " · " + m.workflow.resume[activity.recovery];
   if (activity.retrying) return m.ext.retryWorking(base, activity.retrying.attempt, activity.retrying.maxAttempts) + retryWait(activity, m);
   if (activity.operation) return base + " · " + plain(activity.operation) + operationSuffix(activity, m);
   if (activity.modelState) return base + " · " + modelPhaseLabel(activity, m) + elapsedSuffix(activity.modelState.startedAt);
@@ -221,10 +227,35 @@ export function liveUsage(details: Activity, m = t()): string[] {
     if (cost) metricParts.push(reported.some(hasUnknownCost) ? cost : m.workflow.costSoFar(cost));
   }
   if (details.currentBudget) {
-    metricParts.push(m.workflow.contextBudget(formatTokens(details.currentBudget.estimatedInput), formatTokens(details.currentBudget.contextWindow)));
-    if (details.currentBudget.contextReduced) metricParts.push(m.workflow.contextReduced);
+    const live = details.contexts?.[details.stage === "execute" ? "executor" : "planner"];
+    const budget = m.workflow.contextBudget(formatTokens(live?.tokens ?? details.currentBudget.estimatedInput), formatTokens(details.currentBudget.contextWindow));
+    metricParts.push(live?.estimated ? budget + " (" + m.workflow.estimated + ")" : budget);
+    if (details.currentBudget.contextReduced) {
+      const reason = details.currentBudget.reduction;
+      metricParts.push(reason ? m.workflow.contextReduced + " · " + m.workflow.contextReasons[reason] : m.workflow.contextReduced);
+    }
   }
   return metricParts;
+}
+
+export function contextLines(details: WorkflowDetails, m = t()) {
+  const lines: string[] = [];
+  for (const role of ["planner", "executor"] as const) {
+    const live = details.contexts?.[role];
+    if (!live) continue;
+    const label = role === "planner" ? m.ext.statusRolePlanner : m.ext.statusRoleExecutor;
+    const request = live.request;
+    lines.push([
+      label + " " + m.workflow.contextBudget(formatTokens(live.tokens), formatTokens(live.window)),
+      live.estimated && m.workflow.estimated,
+      request && m.workflow.lastRequest + " " + formatTokens(request.input) + "/" + formatTokens(request.output),
+      request?.input && m.workflow.cacheHitRate(Math.round(100 * request.cacheRead / request.input),
+        formatTokens(request.cacheRead), formatTokens(request.input)),
+      live.reduction && Object.hasOwn(m.workflow.contextReasons, live.reduction) && m.workflow.contextReasons[live.reduction],
+    ].filter(Boolean).join(" · "));
+  }
+  if (details.sessionTokens !== undefined) lines.push(m.workflow.sessionTotal + " " + formatTokens(details.sessionTokens) + " tok");
+  return lines;
 }
 
 function renderHeader(
@@ -300,7 +331,8 @@ function renderTimeline(
     const opCount = details.nodeOperationCounts !== undefined
       ? (details.nodeOperationCounts[index] ?? 0) : operations?.length ?? countNodeOperations(details.operations, index);
     const count = opCount ? theme.fg("dim", " · " + m.workflow.toolCallsCount(opCount)) : "";
-    const modelLabel = expanded ? theme.fg("dim", "  " + plain(node.model)) : "";
+    const modelLabel = expanded ? theme.fg("dim", "  " + plain(node.model)) :
+      current && running ? theme.fg("dim", "  " + fitMiddle(shortModelId(node.model), Math.max(0, width - visibleWidth(node.title) - 6))) : "";
     const color = current && running
       ? "accent"
       : current && details.status === "partial"
@@ -469,6 +501,8 @@ export function workflowView(
         const last = details.operations.at(-1);
         if (details.approvalStartedAt !== undefined) {
           pushWrapped(theme.fg("accent", "    ⋯ " + workingMessage(details, m)));
+        } else if (details.recovery) {
+          pushWrapped(theme.fg("warning", "    ↻ " + m.workflow.resume[details.recovery]));
         } else if (details.retrying) {
           pushWrapped(theme.fg("warning", "    ↻ " + m.workflow.retrying(details.retrying.attempt, details.retrying.maxAttempts, plain(details.retrying.reason)) + retryWait(details, m)));
         } else if (details.operation) {
@@ -479,13 +513,17 @@ export function workflowView(
           const prefix = width < 40 ? "  → " : "    → ";
           const label = theme.fg("accent", prefix + fitMiddle(details.operation, room - visibleWidth(prefix)));
           lines.push(truncateToWidth(label, room, "…") + theme.fg("dim", suffix));
+          if (details.toolProgress?.output) {
+            renderStreamingPreview(details.toolProgress.output.split("\n").slice(expanded ? -16 : -3).join("\n"), expanded, width, theme, lines);
+          }
         } else if (details.modelState) {
           if (!expanded && !details.streamingPreview && last?.node === timeline.length - 1) {
             lines.push(renderOperationLine(last, false, width, theme));
           }
           const label = modelPhaseLabel(details, m) + elapsedSuffix(details.modelState.startedAt);
           pushWrapped(theme.fg("dim", "    ⋯ " + label));
-          if (details.streamingPreview) renderStreamingPreview(details.streamingPreview, expanded, width, theme, lines);
+          const preview = details.answerPreview ?? details.streamingPreview;
+          if (preview) renderStreamingPreview(preview, expanded, width, theme, lines);
         } else if (!expanded && last?.node === timeline.length - 1) {
           lines.push(renderOperationLine(last, false, width, theme));
         }
@@ -506,6 +544,18 @@ export function workflowView(
         renderFinishedStatus(details, context, theme, m, pushWrapped);
       }
 
+      if (details.historyChange && Object.hasOwn(m.workflow.rebuild, details.historyChange) && (running || expanded)) {
+        pushWrapped(theme.fg("dim", m.workflow.rebuilt + " · " + m.workflow.rebuild[details.historyChange]));
+      }
+      if (expanded) {
+        if (running && details.stage === "review" && details.criteria?.length) {
+          pushWrapped(theme.fg("muted", m.workflow.reviewing));
+          for (const [i, criterion] of details.criteria.entries()) pushWrapped("  ○ C" + (i + 1) + " " + plain(criterion));
+        }
+        const written = new Set(details.operations.filter(op => op.workspaceEffect === "write" && op.target).map(op => plain(op.target!)));
+        if (written.size) pushWrapped(theme.fg("muted", m.workflow.files + " · " + [...written].join(", ")));
+        for (const line of contextLines(details, m)) pushWrapped(theme.fg("dim", "  " + line));
+      }
       if (!expanded && (timeline.length > 1 || details.operations.length || details.criteria?.length)) {
         pushWrapped(context.keyHint("app.tools.expand", m.workflow.expandHint));
       }

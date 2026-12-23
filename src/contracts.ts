@@ -1,14 +1,14 @@
 import { Type, type Static } from "typebox";
 
 const text = Type.String({minLength: 1, maxLength: 8000});
-const summaryText = Type.String({minLength: 1, maxLength: 16000});
 const list = (item: typeof text) => Type.Array(item, {minItems: 1, maxItems: 24});
 
 export const answerTool = {
   name: "answer_directly",
-  description: "Answer a question or ask for clarification. For read-only analysis of the workspace, cite the successful evidence IDs supporting the answer before writing the answer. Delegate tasks that require action.",
+  description: "Answer or clarify. For a public reply call this alone. Emit evidence (empty for ordinary questions), then preview=true, then answer. Delegate tasks requiring action.",
   parameters: Type.Object({
     evidence: Type.Optional(Type.Array(Type.String({description: "Observed read-only evidence IDs supporting the answer (or failed read IDs when reporting missing files/gaps or asking for clarification)."}))),
+    preview: Type.Optional(Type.Boolean({description: "Allows live display of only the public answer. Never preview private drafts."})),
     answer: Type.String({minLength: 1}),
   }),
 };
@@ -28,7 +28,7 @@ export const planTool = {
 export const reportTool = {
   name: "submit_work",
   description: "Finish this attempt. Give the user and reviewer a concise summary of actual changes, observed evidence IDs, and outstanding work in the user's language.",
-  parameters: Type.Object({summary: summaryText}),
+  parameters: Type.Object({summary: Type.String({minLength: 1})}),
 };
 export const reviewTool = {
   name: "finish_review",

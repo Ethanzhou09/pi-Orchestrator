@@ -5,6 +5,9 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Show live public answer previews when the Planner streams opted-in `answer_directly` arguments. Forward bounded, sanitized progress snapshots from Bash, test, build, custom and MCP tools. Keep a single validated assistant reply.
+- Show Planner and Executor context usage, estimates, last request input/output, branch totals and reasons for compaction or rebuilding in the workflow and `/orchestrator status`.
+- Exercise the public SDK payload before HTTP, ten engineering turns, streaming RPC and JSON, native summaries, and a 100,000-update benchmark.
 - Inspect the most recent task with `/orchestrator audit` or earlier tasks with `audit 2` and higher numbers. See the original model pairing, mode, approval, acceptance evidence, required command outcomes, key workspace operations and blockers without calling a model.
 - Show first-pass acceptance, results after repairs, average time excluding approval waits and final command outcomes in `/orchestrator stats`.
 - Compare the original Planner and Executor combinations with `/orchestrator stats pairs`. Cost per accepted task includes unsuccessful delegated work and is shown only when pricing is complete.
@@ -18,6 +21,8 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - Add `npm run typecheck` for strict TypeScript checks and `npm run benchmark` for offline progress serialization, workspace fingerprints, expanded terminal redraws and long conversations.
 
 ### Changed
+- Share a continuous planning and review transcript while keeping the Executor isolated. Restore accepted work from receipts still visible on the active Pi branch. Preserve long reports, answers and reads when the model window allows.
+- Use Pi's settings, token estimates, output clamp, compaction threshold and cut point. When earlier Planner decisions would be lost at that threshold, try one metered Pi summary. Keep the physical window unchanged during overflow recovery.
 - Let Pi schedule consecutive read-only tool calls without the extension's four-call limit. Keep evidence in request order and wait for reads to finish before writes or shell commands.
 - Reuse token totals, message references and intact evidence IDs as a stage grows. Rebuild the index on compaction and keep prior requests independent. Add a 192K-token benchmark.
 - Adapt the picker to narrow terminals. Support exact pasted IDs, Home/End, reverse thinking-level cycling with Shift+Tab, and per-role filters that move with the selected model.
@@ -28,6 +33,10 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - **Blank interactive input keeps the stored setting (`src/commands.ts`, `src/settings.ts`)**: the interactive `/orchestrator config` prompt now parses numeric answers with `parseInteractiveNumber`, so an empty or whitespace-only timeout answer keeps the current deadline instead of coercing `""` to `0` and silently disabling the limit; only an explicit `0` does. Non-integer input still raises the validation error.
 
 ### Fixed
+- Prevent stale usage from collapsing SDK requests to a single output token after repacking. Copy only affected messages for replay and preserve provider billing, cache reads and costs.
+- Reject whole truncated or malformed batches. Continue once after `length`, preserving existing evidence and guarding against duplicate actions. Stop after two context overflow retries.
+- Revalidate cited local files at delivery, including reads after a write in one batch. Reject stale citations even alongside current evidence.
+- Strip unfinished terminal sequences and mask common credential patterns from live output and displayed handoffs.
 - Require the latest exact command attempt to pass on the final revision. Send failed or missing command evidence back to the Executor during repairs.
 - Discard contradictory command summaries from audit and statistics. When delivering a saved result, check the recorded operations and match it to this task’s start marker before replaying it.
 - Preserve interrupted-operation lookups after timeouts and host compaction. Show incomplete or cancelled tasks instead of an older success.
@@ -50,7 +59,7 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - Keep an incremental stage transcript and release compacted or evicted payloads, including old images, without dropping the latest call/result exchange.
 - Require exact, current-revision successful shell receipts for bound commands without treating quoted UI labels as commands.
 - Stop repeated reads of the same already-visible interrupted-command slice from looping the plan stage forever under an unlimited deadline: a first idle repeat warns, a sustained one collapses the stage to completion tools. Distinct pages and slices that packing already dropped stay allowed, so recovering a long interrupted shell script still works. Lookup slices never become workspace evidence.
-- Keep rejected reply drafts out of every TUI/Activity update when a valid-looking answer gains another tool call or the stream fails, while still reporting the model phase and the validated final reply.
+- Keep private model text and unapproved review drafts out of workflow updates. Clear provisional previews on failure, cancellation or a conflicting tool call. Never commit provisional text as a final assistant answer.
 
 ## [0.1.1] - 2026-11-28
 

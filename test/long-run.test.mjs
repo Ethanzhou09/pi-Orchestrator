@@ -5,6 +5,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { normalizeContext } from "@earendil-works/pi-ai";
+import { estimateContextTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { appendStageExchange, collectIntactEvidenceIds, createStageContextState, prepareRoleRequest } from "../src/context.ts";
 import { requiredCommandsForPlan } from "../src/criteria.ts";
 import { checkReview, DEDUP_READ_MIN_CHARS, EvidenceLedger, READ_TOOLS, ReadLoopTracker } from "../src/evidence.ts";
@@ -434,7 +436,7 @@ test("C3: small stage windows retain only the packed exchanges and release old i
     const tc = read(`file-${i}`);
     const toolResult = {
       role: "toolResult", toolCallId: tc.id, toolName: tc.name, isError: false, timestamp: 0,
-      content: [{ type: "text", text: JSON.stringify({ evidenceId: latestId, isError: false, output: (`RAW${i}:`).repeat(520) }) }],
+      content: [{ type: "text", text: JSON.stringify({ evidenceId: latestId, isError: false, output: (`RAW${i}:`).repeat(660) }) }],
     };
     if (i === 0) toolResult.content.push({ type: "image", mimeType: "image/png", data: "OLD_IMAGE_A".repeat(5000) });
     appendStageExchange(state, [reply(current, tc), toolResult], [`[${latestId}] read file-${i}`]);
@@ -521,7 +523,7 @@ test("a new large read cannot leave other results in its batch pointing to short
 test("overflow repacking recovers folded text under the new ID without reviving dropped source messages", () => {
   const state = createStageContextState();
   const current = model("executor", 12000);
-  const first = "AAA " + "文档📚".repeat(820) + " ZZZ";
+  const first = "AAA " + "文档📚".repeat(1800) + " ZZZ";
   function add(id, output, prior) {
     const tool = read("doc.txt");
     const envelope = { evidenceId: id, output, isError: false, ...(prior ? { outputReduced: true } : {}) };
@@ -1187,6 +1189,7 @@ test("follow-ups refresh listings and files changed during the original read", a
   const answer = (text, refs) => call("answer_directly", { answer: text, evidence: refs });
   const script = [
     [read("@note"), call("ls", { path: "." })], answer("Old view", ["E1", "E2"]),
+    answer("Listing only", ["E2"]),
     answer("Stale listing", ["E2"]), answer("Stale content", ["E1"]),
     read("@note"), answer("new", ["E3"]),
   ];
@@ -1208,11 +1211,13 @@ test("follow-ups refresh listings and files changed during the original read", a
   const run = history => runTask(ctx, profile, { system: "Fixture", history }, new AbortController().signal,
     () => {}, () => {}, new Set(), { plannerThread: thread });
   const first = await run(history);
-  assert.equal(first.content[0].text, "Old view");
+  // Even the initial answer must reject a file which changed while read() was running.
+  assert.equal(first.content[0].text, "Listing only");
+  assert.equal(queries, 3);
   const previous = { ...reply(models.planner, [{ type: "text", text: first.content[0].text }]), stopReason: "stop" };
   const next = await run([...history, previous, { role: "user", content: "Check again", timestamp: 1 }]);
   assert.equal(next.content[0].text, "new");
-  assert.equal(queries, 6);
+  assert.equal(queries, 7);
 });
 
 test("provider errors preserve the stage, mask credentials and never deliver a truncated answer", async t => {
@@ -1366,15 +1371,20 @@ test("budget errors use the active retry window and reserve no notice for a sing
   const current = model("small", 4096);
   const prepare = (length, window) => prepareRoleRequest(current, "Fixture", [],
     [{ role: "user", content: "x".repeat(length), timestamp: 0 }], "Answer", [], createStageContextState(), window);
-  const request = prepare(4000, 4096);
-  const capacity = 4096 - Math.ceil(4096 * 0.05) - current.maxTokens;
-  const atLimit = prepare(4000 + (capacity - request.estimatedInput) * 4, 4096);
+  // This custom transport has a window smaller than the SDK safety margin.
+  // Find the exact native token boundary without encoding a chars/token constant.
+  const overhead = prepare(0, 4096).estimatedInput;
+  const capacity = current.contextWindow - current.maxTokens;
+  let length = 0;
+  while (estimateTextTokens("x".repeat(length + 1)) <= capacity - overhead) length++;
+  const atLimit = prepare(length, 4096);
   assert.equal(atLimit.contextReduced, false);
   assert.equal(atLimit.estimatedInput, capacity);
   assert.equal(atLimit.maxTokens, current.maxTokens);
+  assert.throws(() => prepare(length + 1, 4096));
   for (const window of [4096, 2252]) {
-    const usable = window - Math.ceil(window * 0.05);
-    const reserve = Math.min(current.maxTokens, Math.floor(usable / 8));
+    const usable = window;
+    const reserve = current.maxTokens;
     assert.throws(() => prepare(20000, window), error => {
       for (const value of ["fixture/small", "4096", window, reserve, usable - reserve, "/orchestrator"]) {
         assert.ok(error.message.includes(String(value)), error.message);
@@ -1388,7 +1398,7 @@ test("budget errors use the active retry window and reserve no notice for a sing
 test("context packing uses the available space for CJK, JSON escapes and emoji without splitting surrogate pairs", () => {
   const current = { ...model("p", 4096), maxTokens: 512 };
   for (const raw of [
-    "中文设计说明".repeat(2000), "x" + "🐱".repeat(10000) + "y", "\"\\\n".repeat(10000),
+    "中文设计说明".repeat(3300), "x" + "🐱".repeat(10000) + "y", "\"\\\n".repeat(10000),
     "标题".repeat(2000) + "x".repeat(19000) + "中文".repeat(2000),
   ]) {
     const state = createStageContextState();
@@ -1405,7 +1415,9 @@ test("context packing uses the available space for CJK, JSON escapes and emoji w
     assert.match(envelope.output, /^START.+abbreviated.+END$/s);
     assert.ok(envelope.output.length > 3000);
     assert.ok(request.estimatedInput > 3200);
-    assert.ok(request.estimatedInput + request.maxTokens <= Math.floor(4096 * 0.95));
+    assert.equal(request.estimatedInput, estimateContextTokens(normalizeContext(request.context)).tokens);
+    assert.equal(request.maxTokens, current.maxTokens);
+    assert.ok(request.estimatedInput + request.maxTokens <= current.contextWindow);
     assert.equal(request.intactEvidenceIds.size, 0);
     assertPaired(request.context.messages);
   }
@@ -1419,7 +1431,7 @@ test("oversize fresh reads displace optional history, and omitting oversized too
     const prepare = () => prepareRoleRequest(current, "Fixture", [], [previous, ...history], "Read", [], state);
     assert.ok(prepare().context.messages.includes(previous));
     const tc = read("note.md");
-    const output = withImage ? "REPORT.".repeat(500) : "中文设计说明".repeat(2000);
+    const output = withImage ? "REPORT.".repeat(500) : "中文设计说明".repeat(3300);
     const content = [{ type: "text", text: JSON.stringify({ evidenceId: "E1", isError: false, output }) }];
     if (withImage) content.push({ type: "image", mimeType: "image/png", data: "A".repeat(2_000_000) });
     appendStageExchange(state, [reply(current, tc), {
@@ -1434,7 +1446,9 @@ test("oversize fresh reads displace optional history, and omitting oversized too
       assert.ok(envelope.output.startsWith(output));
       assert.match(envelope.output, /images omitted/);
     } else assert.ok(envelope.output.length > 3000);
-    assert.ok(request.estimatedInput + request.maxTokens <= Math.floor(4096 * 0.95));
+    assert.equal(request.estimatedInput, estimateContextTokens(normalizeContext(request.context)).tokens);
+    assert.equal(request.maxTokens, current.maxTokens);
+    assert.ok(request.estimatedInput + request.maxTokens <= current.contextWindow);
     assert.equal(request.intactEvidenceIds.size, 0);
     assertPaired(request.context.messages);
   }
