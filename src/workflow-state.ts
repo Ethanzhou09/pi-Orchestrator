@@ -1,5 +1,5 @@
 import type { AssistantMessageDiagnostic, Usage } from "@earendil-works/pi-ai";
-import { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { calculateContextTokens } from "@earendil-works/pi-coding-agent";
 import type { ReductionReason } from "./context.ts";
 import type { HistoryChange } from "./planner-thread.ts";
 import type { Review } from "./contracts.ts";

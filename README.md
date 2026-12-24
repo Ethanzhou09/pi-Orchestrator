@@ -63,6 +63,8 @@ pi update --extensions
 pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 ```
 
+If startup reports `Cannot find module` for `@earendil-works/pi-ai/utils/estimate` or `@earendil-works/pi-ai/api/simple-options`, run the single-extension update above and restart Pi. The Git installation uses the host’s Pi packages. You do not need to install dependencies inside the checkout.
+
 Updates preserve your saved settings. To use the current defaults of three repair rounds and no task deadline, run `/orchestrator config repair 3 timeout 0`.
 
 ---
@@ -378,6 +380,7 @@ sequenceDiagram
 | [`src/evidence-checks.ts`](src/evidence-checks.ts) | Evidence citations for direct answers and reviews, including receipts for required commands |
 | [`src/retry.ts`](src/retry.ts) | Transient stream/exception classification and bounded backoff retry helper (`callModelWithRetry`) |
 | [`src/workspace.ts`](src/workspace.ts) | Abortable Git-root-aware `workspaceFingerprint` (with large-repo circuit-breaker and non-Git fallback) plus targeted file snapshots for detecting tool side effects |
+| [`src/pi-budget.ts`](src/pi-budget.ts) | Resolve public budget helpers from the matching host SDK and use Pi’s built-in estimates in standalone installations |
 | [`src/context.ts`](src/context.ts) | Native estimation and compaction, paired role history and intact evidence tracking |
 | [`src/contracts.ts`](src/contracts.ts) | TypeBox schemas for `answer_directly`, `submit_plan`, `submit_work`, and `finish_review` |
 | [`src/profile.ts`](src/profile.ts) | Pure candidate model resolution (zero locale side effects), role swapping/validation, config version guards, atomic `orchestrator.json` persistence, and settings updates |
@@ -405,6 +408,7 @@ The offline benchmark measures small and large context windows, live progress se
 
 The suite includes these scenarios.
 
+- `test/installed.test.mjs` starts Pi from a managed Git checkout outside the development tree. It checks registration, streaming and token estimates with and without a separate SDK installation.
 - `test/delivery.test.mjs` blocks further generation until the client observes the first delta. Integration tests cover terminal, JSON, RPC and plain print, including interruption, usage and session recovery.
 - `test/runtime.test.mjs` checks SDK payloads before HTTP, recovery without action replay, incremental previews, live tool output, ten consecutive engineering turns, Pi summaries and branch restoration. The benchmark includes a burst of 100,000 tool updates.
 - Long-run regressions: repeated failures versus productive exploration, steering after a file is written, bounded transcript retention and re-reading evicted evidence, and exact required-command verification

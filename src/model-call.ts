@@ -1,11 +1,10 @@
 import { cleanupSessionResources, isContextOverflow, isRetryableAssistantError, type Api, type AssistantMessage, type AssistantMessageEvent, type Context, type Message, type Model, type ModelThinkingLevel, type ProviderResponse } from "@earendil-works/pi-ai";
-import { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
-import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
-import { generateSummaryWithUsage, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { calculateContextTokens, generateSummaryWithUsage, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { waitForReadOnly } from "./deadline.ts";
 import { modelUpdates } from "./live-stream.ts";
 import { modelFailure } from "./diagnostics.ts";
 import { t } from "./i18n.ts";
+import { limits } from "./pi-budget.ts";
 import { modelName, type Role } from "./profile.ts";
 import { callModelWithRetry, isTransientStreamError, retryDelayFromHeaders, retryDelayMs } from "./retry.ts";
 import { DEFAULT_MAX_RETRY_DELAY_MS, type HostStreamOptions } from "./transport.ts";
@@ -169,7 +168,7 @@ export async function summarizePlannerHistory(
       messages, model, undefined, undefined, undefined, signal,
       "Keep user intent, project decisions, changes, acceptance outcomes and unresolved issues. Do not claim that old evidence is current.",
       undefined, thinking, async (_, context, options) => {
-        const maxTokens = clampMaxTokensToContext(model, context, model.maxTokens);
+        const maxTokens = limits?.clampMaxTokensToContext(model, context, model.maxTokens) ?? model.maxTokens;
         if (maxTokens <= 1 || !options?.sessionId) throw new Error("Summary has no output room or routing session.");
         sessionId = options.sessionId;
         const { response, source } = await requestStageModel({

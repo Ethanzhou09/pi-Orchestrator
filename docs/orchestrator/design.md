@@ -189,6 +189,10 @@ TUI 运行中保留全部工具记录，按操作对象和交接文字数组复�
 
 ### 4.2 预算、压缩和统计
 
+**安装环境。** Pi 在托管的 Git 安装中跳过同级依赖的自动安装。扩展加载器提供 `pi-ai` 等包的主入口，只映射部分子路径。`src/pi-budget.ts` 从 `getPackageDir()` 定位宿主使用的 `pi-ai`，检查版本，只使用其 `exports` 公布的估算和限额接口。运行时不要求扩展目录有 `node_modules`，也不写死 SDK 内部文件路径。
+
+独立可执行版可能只提供内置模块。此时通过 `pi-coding-agent` 的 `estimateTokens` 估算消息，对仍有效的前缀使用 `calculateContextTokens` 读取上报用量。没有 SDK 预估上限时，交由供应商适配器执行最终预算限制，继续检查 `onPayload`。两种预估口径可能有差异，账单只采信真实响应。
+
 1. 从 Pi 的 `SettingsManager` 读取模型覆盖项、`compaction`、思考预算、传输和重试设置。仅加载受信任项目的配置。模型注册表负责供应商选择、授权、推理策略及最终请求构造。
 2. 使用 `normalizeContext`、`estimateContextTokens` 和 `estimateMessageTokens`，计入系统提示、工具定义、图像及工具信封。没有有效用量锚点时增量累加同一估算函数的结果。存在锚点时，由 Pi 选择适用于该前缀的最后一次真实用量并估算尾部。重放其他角色的历史或改变前缀时，只在受影响的重放副本上使旧统计失效。
 3. 使用 `shouldCompact`、`findCutPoint` 和模型自己的 `reserveTokens`、`keepRecentTokens`。触发点取 Pi 阈值、实际容量不足或有证据的恢复请求。过小窗口无法容纳 Pi 默认预留时，只在实际空间不足时处理。关闭自动压缩仍须服从物理容量和提供方限制。
@@ -251,6 +255,7 @@ TUI 运行中保留全部工具记录，按操作对象和交接文字数组复�
 | `src/host-tools.ts`、`src/evidence.ts`、`src/workspace.ts`、`src/concurrency.ts` | 识别工具及其目标，分批提交只读调用，限制工作区指纹计算和文件版本检查的并发数，记录结果和证据修订版本。 |
 | `src/contracts.ts`、`src/evidence-checks.ts` | 定义阶段交接契约，依据当前修订和命令执行记录校验提交的证据引用。 |
 | `src/model-call.ts`、`src/retry.ts`、`src/diagnostics.ts`、`src/deadline.ts` | 调用实体模型，处理取消和临时错误重试，记录每次尝试的耗时与用量，遮盖诊断中的常见凭证字段。 |
+| `src/pi-budget.ts` | 加载匹配宿主版本的公开预算接口，处理只有内置模块的安装环境。 |
 | `src/context.ts` | 接入 Pi 估算、限额与压缩，维护角色内消息配对、可见证据与用量有效性。 |
 | `src/delivery.ts` | 隔离无工具的公开回复请求，复核文件版本，转发文本并生成交付记录。 |
 | `src/live-stream.ts` | 处理原生增量与嵌套工具快照，限制预览内容与刷新频率。 |

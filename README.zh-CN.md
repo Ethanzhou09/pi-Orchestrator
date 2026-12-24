@@ -63,6 +63,8 @@ pi update --extensions
 pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 ```
 
+如果启动时报 `Cannot find module`，缺少 `@earendil-works/pi-ai/utils/estimate` 或 `@earendil-works/pi-ai/api/simple-options`，请在终端执行上面的单独更新命令，然后重新启动 Pi。Git 安装的扩展使用 Pi 提供的依赖，无需进入扩展目录运行 `npm install`。
+
 升级后，已保存的设置继续生效。如需采用当前默认值（最多返工 3 轮，任务不限时），运行 `/orchestrator config repair 3 timeout 0`。
 
 ---
@@ -377,6 +379,7 @@ sequenceDiagram
 | [`src/evidence-checks.ts`](src/evidence-checks.ts) | 校验直接答复和验收引用的证据，包括必跑命令的成功记录 |
 | [`src/retry.ts`](src/retry.ts) | 临时流错误/异常判定与有界退避重试器（`callModelWithRetry`） |
 | [`src/workspace.ts`](src/workspace.ts) | 支持取消信号的 Git 根目录工作区指纹（含大仓库熔断与非 Git 受限目录兜底）及目标文件快照，用于检测任意工具对工作区的变更 |
+| [`src/pi-budget.ts`](src/pi-budget.ts) | 使用宿主同版本 SDK 公开的预算接口，独立可执行版使用 Pi 内置估算 |
 | [`src/context.ts`](src/context.ts) | 原生用量估算与压缩、角色消息配对、完整证据追踪 |
 | [`src/contracts.ts`](src/contracts.ts) | `answer_directly`、`submit_plan`、`submit_work`、`finish_review` 的 TypeBox 参数契约 |
 | [`src/profile.ts`](src/profile.ts) | 纯函数式候选模型解析（无语言环境副作用）、角色互换与校验、配置版本校验、原子化写入 `orchestrator.json` 及运行参数更新 |
@@ -404,6 +407,7 @@ npm run benchmark
 
 回归测试覆盖以下场景。
 
+- `test/installed.test.mjs` 从开发仓库外的独立 Git 安装目录启动 Pi，分别在有无外部 SDK 文件时检查注册、正文流和预算估算。
 - `test/delivery.test.mjs` 要求客户端先收到第一段，模型才允许继续生成。集成测试覆盖终端、JSON、RPC、纯文本打印、中断、计量和会话恢复。
 - `test/runtime.test.mjs` 检查发送前的 SDK 请求参数、恢复防重放、增量正文与工具输出、连续十轮工程任务、Pi 摘要及会话重建。基准测试包含十万次连续工具更新。
 - 长任务回归：重复失败与正常探索、文件写入后转向、原始上下文有界保留及淘汰证据的重读、精确命令验收

@@ -36,6 +36,7 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - **Blank interactive input keeps the stored setting (`src/commands.ts`, `src/settings.ts`)**: the interactive `/orchestrator config` prompt now parses numeric answers with `parseInteractiveNumber`, so an empty or whitespace-only timeout answer keeps the current deadline instead of coercing `""` to `0` and silently disabling the limit; only an explicit `0` does. Non-integer input still raises the validation error.
 
 ### Fixed
+- Fix startup after `pi install git:github.com/Ethanzhou09/pi-Orchestrator` when Pi does not expose the SDK estimate or output-limit subpaths. Use the matching host SDK when accessible and support standalone binaries through Pi’s root exports.
 - Prevent stale usage from collapsing SDK requests to a single output token after repacking. Copy only affected messages for replay and preserve provider billing, cache reads and costs.
 - Reject whole truncated or malformed batches. Continue once after `length`, preserving existing evidence and guarding against duplicate actions. Stop after two context overflow retries.
 - Revalidate cited local files at delivery, including reads after a write in one batch. Reject stale citations even alongside current evidence.

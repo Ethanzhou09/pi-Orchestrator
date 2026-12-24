@@ -1,9 +1,8 @@
 import { createInitialSystemMessage, normalizeContext, type Api, type Context, type Message, type Model, type Tool, type ToolCall } from "@earendil-works/pi-ai";
-import { clampMaxTokensToContext, MIN_ANSWER_TOKENS } from "@earendil-works/pi-ai/api/simple-options";
-import { estimateContextTokens, estimateMessageTokens as size, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { DEFAULT_COMPACTION_SETTINGS, DEFAULT_MAX_BYTES, findCutPoint, shouldCompact, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { clipOneLine, sliceText } from "./format.ts";
 import { t } from "./i18n.ts";
+import { estimateInput, estimateMessageTokens as size, estimateTextTokens, limits } from "./pi-budget.ts";
 import { modelName } from "./profile.ts";
 import { emptyUsage } from "./workflow-state.ts";
 
@@ -568,13 +567,13 @@ export function prepareRoleRequest(
   // Pi's configured reserve can be larger than a small local model's entire context.
   // For those models only pack on actual capacity pressure, using their declared output ceiling.
   const effectiveModel = window === model.contextWindow ? model : { ...model, contextWindow: window };
-  const nativeRoom = clampMaxTokensToContext(effectiveModel, normalizeContext({ messages: [] }), window);
+  const nativeRoom = limits?.clampMaxTokensToContext(effectiveModel, normalizeContext({ messages: [] }), window) ?? window;
   const tiny = nativeRoom <= 1;
   const capacity = tiny ? window : nativeRoom;
   const compactAt = settings.enabled && settings.reserveTokens < window ? window - settings.reserveTokens : undefined;
   // Pi exposes an answer floor for shared thinking/output budgets. Use that floor
   // for pressure detection only. The actual request is capped by the provider SDK.
-  const answerRoom = tiny ? model.maxTokens : Math.min(MIN_ANSWER_TOKENS, model.maxTokens);
+  const answerRoom = tiny ? model.maxTokens : Math.min(limits?.MIN_ANSWER_TOKENS ?? 0, model.maxTokens);
   const available = capacity > answerRoom ? capacity - answerRoom : capacity - 1;
   const inputLimit = Math.min(compactAt ?? available, available);
   const tooLarge = (used: number) => new Error(t().context.windowTooSmall({
@@ -585,7 +584,7 @@ export function prepareRoleRequest(
   // Without a usage anchor, Pi sums estimateMessageTokens over the normalized transcript.
   // Cache that exact sum on append. With an anchor, leave selection and timestamps to Pi.
   const estimate = () => trail.hasUsage
-    ? estimateContextTokens(normalizeContext({ systemPrompt, tools, messages: trail.messages })).tokens
+    ? estimateInput(normalizeContext({ systemPrompt, tools, messages: trail.messages }))
     : systemCost + trail.cost;
   let estimatedInput = estimate();
   const threshold = compactAt !== undefined && shouldCompact(estimatedInput, window, settings);
@@ -620,9 +619,9 @@ export function prepareRoleRequest(
   const context: Context = { systemPrompt, tools, messages: trail.messages.slice() };
   // The SDK estimates again on the actual normalized transcript. Its safety margin can
   // vary with the input size even when the declared maximum fits the nominal window.
-  const maxTokens = tiny ? Math.min(model.maxTokens, window - estimatedInput)
+  const maxTokens = tiny || !limits ? Math.min(model.maxTokens, window - estimatedInput)
     : model.maxTokens <= answerRoom && estimatedInput <= available ? model.maxTokens
-    : clampMaxTokensToContext(effectiveModel, normalizeContext(context), model.maxTokens);
+    : limits.clampMaxTokensToContext(effectiveModel, normalizeContext(context), model.maxTokens);
   if (maxTokens <= 1) throw tooLarge(estimatedInput);
   return {
     context, maxTokens, estimatedInput,
