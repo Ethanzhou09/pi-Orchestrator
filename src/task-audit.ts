@@ -33,6 +33,23 @@ function keyOperations(operations: readonly Operation[]) {
   return operations.filter(op => selected.has(op));
 }
 
+/** Work can have passed validation before the user received an answer. */
+export function taskStatusLabel(details: FinishedDetails, m = t()) {
+  return details.status === "answered" && (details.delivery === "pending" || details.delivery === "interrupted")
+    ? m.ext.verified : m.ext.statusNames[details.status] ?? details.status;
+}
+
+export function deliveryLine(details: FinishedDetails, m = t()) {
+  if (!details.delivery) return "";
+  const reply = details.callMetrics?.findLast(call => call.delivery);
+  return [
+    m.ext.delivery[details.delivery],
+    details.deliveryMs !== undefined && formatDuration(details.deliveryMs),
+    reply?.firstTextMs !== undefined && Number.isFinite(reply.firstTextMs) && m.ext.firstText(formatDuration(reply.firstTextMs)),
+    reply?.textDeltas !== undefined && Number.isSafeInteger(reply.textDeltas) && m.ext.textDeltas(reply.textDeltas),
+  ].filter(Boolean).join(" · ");
+}
+
 /** Display only public receipt fields. No user text, model drafts, raw tool payloads or tool dispatch. */
 export function taskAuditText(entries: readonly SessionEntry[], position = 1, m = t()): string {
   const task = latestTask(entries, position);
@@ -40,9 +57,10 @@ export function taskAuditText(entries: readonly SessionEntry[], position = 1, m 
   if (task.kind !== "finished") return recoveryLines(task, m, position).join("\n");
   const { details } = task;
   const stage = { plan: m.workflow.stagePlan, execute: m.workflow.stageExecute, review: m.workflow.stageReview }[details.stage];
-  const lines = [[m.audit.title(position), m.ext.statusNames[details.status], stage,
+  const lines = [[m.audit.title(position), taskStatusLabel(details, m), stage,
     details.durationMs != null && formatDuration(details.durationMs),
     details.repairRounds && m.ext.statsRepairs(details.repairRounds)].filter(Boolean).join(" · ")];
+  if (details.delivery) lines.push(deliveryLine(details, m));
   const { executionMode, approval, totals } = details;
   const roleLabel = (label: string, role: { model: string; calls: number }) =>
     label + " " + diagnosticText(role.model, 100) + (role.calls ? "" : " (" + m.workflow.unused + ")");

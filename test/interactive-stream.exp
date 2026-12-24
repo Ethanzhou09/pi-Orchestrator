@@ -1,0 +1,25 @@
+# Cancel as soon as the first part of a real assistant response is painted.
+set timeout 8
+set stty_init "rows 22 columns 64"
+log_user 0
+proc see {pattern} {
+    expect {
+        -re $pattern {return}
+        timeout {puts stderr "Timed out waiting for $pattern"; exit 1}
+        eof {puts stderr "Pi exited while waiting for $pattern"; exit 1}
+    }
+}
+set root [lindex $argv 0]
+spawn -noecho pi -na -ne -ns -np -nc --no-mcp --session [file join [pwd] stream.jsonl] -e $root -e [file join $root test models.ts] --model orchestrator --orchestrator-planner fixture-p/p --orchestrator-executor fixture-e/e
+see {Orchestrator · p}
+send -- "Explain recursion."
+after 80
+send -- "\r"
+see {Unfinished body}
+send -- "\033"
+after 400
+send -- "/orchestrator audit"
+after 80
+send -- "\r"
+see {Draft discarded}
+send -- "\004"

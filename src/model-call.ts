@@ -59,24 +59,26 @@ export type StageRequest = {
   window: number;
   signal: AbortSignal;
   hostOptions?: HostStreamOptions;
-  totals: Totals;
+  totals: Totals[Role];
   record: (metric: Omit<CallMetric, "callIndex">) => void;
   publish: (activity: LiveActivity) => void;
   onRetry: (retry: RetryInfo) => void;
   allowAnswer?: (evidence: string[]) => boolean;
   summary?: boolean;
+  /** Present only for the dedicated, tool-free request after the receipt. Never replay a public delta. */
+  onPublicEvent?: (event: AssistantMessageEvent) => void;
 };
 
 export async function requestStageModel(params: StageRequest) {
   const { model, role, stage, signal, hostOptions } = params;
   const { compactionFor: _compactionFor, ...providerOptions } = hostOptions ?? {};
-  const totals = params.totals[role];
+  const totals = params.totals;
   let httpResponse: ProviderResponse | undefined;
   let source!: ReturnType<StageRequest["registry"]["streamSimple"]>;
   let attempt = 0;
   const response = await callModelWithRetry<AssistantMessage>({
     signal,
-    maxRetries: params.summary ? 0 : hostOptions?.maxRetries,
+    maxRetries: params.summary || params.onPublicEvent ? 0 : hostOptions?.maxRetries,
     isTransient: (message, result) => {
       const status = httpResponse?.status;
       if (httpResponse && new Headers(httpResponse.headers).get("x-should-retry")?.toLowerCase() === "false") return false;
@@ -108,12 +110,13 @@ export async function requestStageModel(params: StageRequest) {
         source = params.registry.streamSimple(model, params.context, {
           ...providerOptions,
           ...(params.summary ? { cacheRetention: "none", disableContinuation: true } as const : {}),
+          ...(params.onPublicEvent ? { disableContinuation: true } : {}),
           maxRetries: 0, signal, sessionId: params.sessionId, maxTokens: params.maxTokens,
           reasoning: params.thinking === "off" ? undefined : params.thinking,
           onPayload: checkOutputLimit,
           onResponse: response => { httpResponse = response; },
         });
-        const update = modelUpdates(startedAt, params.publish, new Set(params.context.tools?.map(tool => tool.name)), params.allowAnswer);
+        const update = params.onPublicEvent ?? modelUpdates(startedAt, params.publish, new Set(params.context.tools?.map(tool => tool.name)), params.allowAnswer);
         result = await waitForResponse(source, signal, event => {
           if (event.type !== "start" && event.type !== "done" && event.type !== "error") firstEventMs ??= elapsed();
           update(event);

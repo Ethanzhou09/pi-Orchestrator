@@ -1,12 +1,15 @@
 import type { Message } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { DeliveryRecord } from "./delivery.ts";
 import { diagnosticText } from "./diagnostics.ts";
 import { isReadOnlyTool } from "./host-tools.ts";
 import { t } from "./i18n.ts";
+import { ENTRY } from "./profile.ts";
 import { appendInterruptedActions, RUN_TOOL, type TaskSnapshot } from "./task-input.ts";
-import { usableReceipt, type FinishedDetails, type Operation, type Stage } from "./workflow-state.ts";
+import { cloneTotals, sumUsage, usableReceipt, usableRole, type FinishedDetails, type Operation, type Stage } from "./workflow-state.ts";
 
 export const startEntry = "pi-orchestrator.started";
+export const deliveryEntry = "pi-orchestrator.delivery";
 export const cancellationEntry = "pi-orchestrator.cancelled";
 const maxActions = 6;
 type Cancellation = { runId: string; stage: Stage; actions: string[] };
@@ -35,13 +38,55 @@ function readCancellation(data: unknown): Cancellation | undefined {
   return { runId: record.runId, stage: record.stage!, actions: record.actions.map(item => diagnosticText(item, 160)) };
 }
 
-export function receipt(entry: SessionEntry) {
+/** The tool result is immutable by the time the public request runs. Join its
+ * usage only to this run on the selected branch. Never persist the streamed body here. */
+export function readDelivery(entry: SessionEntry) {
+  if (entry.type !== "custom" || entry.customType !== deliveryEntry) return;
+  const item = entry.data as DeliveryRecord | undefined;
+  if (!item || typeof item.runId !== "string" || !item.runId || !usableRole(item.planner) ||
+      ![0, 1].includes(item.planner.calls) || !Number.isFinite(item.durationMs) || item.durationMs < 0 ||
+      !["streamed", "single", "fallback", "interrupted"].includes(item.status)) return;
+  const metric = item.metric;
+  const deltas = metric?.textDeltas;
+  if (item.planner.calls === 0 && (metric || item.planner.usage.totalTokens ||
+      item.status === "streamed" || item.status === "single")) return;
+  if (item.planner.calls && (!metric || metric.delivery !== true || metric.role !== "planner" ||
+      metric.model !== item.planner.model || !["plan", "review"].includes(metric.stage) ||
+      metric.totalTokens !== item.planner.usage.totalTokens ||
+      typeof deltas !== "number" || !Number.isSafeInteger(deltas) || deltas < 0 ||
+      (item.status === "streamed" && deltas < 2) || (item.status === "single" && deltas > 1) ||
+      (item.status === "fallback" && deltas !== 0) ||
+      (deltas > 0 && (metric.firstTextMs === undefined || !Number.isFinite(metric.firstTextMs) ||
+        metric.firstTextMs < 0 || metric.firstTextMs > item.durationMs)) ||
+      ![metric.durationMs, metric.contextWindow, metric.totalTokens, metric.input, metric.output, metric.cacheRead, metric.cacheWrite]
+        .every(n => typeof n === "number" && Number.isFinite(n) && n >= 0))) return;
+  return item;
+}
+
+export function includeDelivery(details: FinishedDetails, item: DeliveryRecord): FinishedDetails {
+  if (details.delivery !== "pending" || item.planner.model !== details.totals.planner.model ||
+      (item.metric && item.metric.stage !== details.stage)) return details;
+  const totals = cloneTotals(details.totals);
+  totals.planner.calls += item.planner.calls;
+  sumUsage(totals.planner.usage, item.planner.usage);
+  if (item.planner.unknownCost) totals.planner.unknownCost = true;
+  const metric = item.metric;
+  return {
+    ...details, totals, delivery: item.status, deliveryMs: item.durationMs, durationMs: (details.durationMs ?? 0) + item.durationMs,
+    ...(details.sessionTokens === undefined ? {} : { sessionTokens: details.sessionTokens + item.planner.usage.totalTokens }),
+    ...(metric ? { callMetrics: [...(details.callMetrics ?? []), metric] } : {}),
+  };
+}
+
+export function receipt(entry: SessionEntry, delivery?: DeliveryRecord) {
   if (entry.type !== "message") return;
   const message = entry.message;
   if (message.role !== "toolResult" || message.toolName !== RUN_TOOL || message.isError) return;
   const details = message.details as FinishedDetails | undefined;
   if (!details?.totals || !usableReceipt(details)) return;
-  return { kind: "finished" as const, details, toolCallId: message.toolCallId };
+  const { toolCallId } = message;
+  const completed = delivery && delivery.runId === toolCallId ? includeDelivery(details, delivery) : details;
+  return { kind: "finished" as const, details: completed, toolCallId };
 }
 
 /** A retry may deliver the result after this turn's start marker, never dispatch the same work twice. */
@@ -59,6 +104,27 @@ export function replayResult(entries: readonly SessionEntry[], userEntryId: stri
     if (entry.message.isError) break;
     const result = receipt(entry);
     if (!result) throw new Error(t().provider.invalidResult);
+    if (result.details.delivery === "pending") {
+      // Use the completed assistant text on replay, never a partial prefix or a
+      // conflicting second generation. Only inspect this receipt's immediate reply.
+      let sent: DeliveryRecord | undefined;
+      for (let j = i + 1; j < entries.length; j++) {
+        const next = entries[j];
+        if (next.type !== "message") {
+          const record = readDelivery(next);
+          if (record?.runId === runId) sent = record;
+          continue;
+        }
+        const message = next.message;
+        if (sent && sent.status !== "interrupted" && message.role === "assistant" && message.provider === ENTRY &&
+            message.stopReason === "stop" && message.content.length === 1 && message.content[0].type === "text" &&
+            message.content[0].text.trim()) {
+          return { content: [message.content[0]], details: includeDelivery(result.details, sent) };
+        }
+        break;
+      }
+      if (sent?.status === "interrupted") throw new Error(t().provider.interrupted);
+    }
     return { content: entry.message.content, details: result.details };
   }
   throw new Error(t().ext.interruptedPrevious);
@@ -69,16 +135,19 @@ type LatestTask = IncompleteRun | NonNullable<ReturnType<typeof receipt>>;
 /** A more recent run without a receipt must not be presented as an older success. Only scan this branch. */
 export function latestTask(entries: readonly SessionEntry[], position = 1): LatestTask | undefined {
   let cancelled: Cancellation | undefined;
+  let delivery: DeliveryRecord | undefined;
   let skipTurn = false;
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (entry.type === "message" && entry.message.role === "user") {
       skipTurn = false;
       cancelled = undefined;
+      delivery = undefined;
       continue;
     }
     if (skipTurn) continue;
-    const result = receipt(entry);
+    delivery ??= readDelivery(entry);
+    const result = receipt(entry, delivery);
     if (result) {
       if (--position === 0) return result;
       skipTurn = true; // A replay and its start marker belong to one user turn.

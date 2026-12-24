@@ -134,7 +134,9 @@ Run `/orchestrator` to configure both roles. Below 62 columns, the picker shows 
 
 The collapsed view shows the active role and model, recent stages, tools, slow batch progress, usage and rolling command output. Read, search and file edit updates show activity and sizes without echoing source text. Bash, build, test, custom and MCP tools can show a sanitized log tail when they send Pi progress updates. A silent tool still shows its elapsed time.
 
-For a question or read-only analysis, the Planner can stream a **provisional answer** through the card. This requires incremental tool arguments with evidence first, `preview: true` and the public answer last. Legacy or single-chunk responses still work. The card hides private model text, reasoning and review drafts. Pi delivers one official assistant reply after validation. Engineering work must pass review before it can be reported as accepted.
+**The final answer streams by default** in the terminal, JSON and RPC modes. Once a direct answer passes validation or delegated work passes review, the Planner makes one extra request without tools. Pi displays its text as it arrives in one assistant message. The card keeps planning, reasoning and review drafts private. A provider that sends the whole answer at once still produces one update.
+
+This adds a model call and can increase cost and time to first text. The Planner is instructed to preserve the verified facts and limitations. Its wording receives no second review. To deliver the exact validated answer, use `/orchestrator config stream off` or pass `--orchestrator-stream off` for one process. In that mode, direct answers may still show a labeled preview in the card. Plain `pi -p`, plans and incomplete work skip the extra call. For streaming output in a script, use `pi --mode json --model orchestrator -p "Explain this project"`.
 
 Press `Ctrl+O` for the full timeline, repairs, files written, tool durations, checks and separate context readings. Each role shows its latest input/output and input cache hit rate when available. A pending request shows an estimate. The branch total counts orchestration usage across valid receipts, including this task. Stage time counts overlapping reads once.
 
@@ -160,6 +162,7 @@ Press `Ctrl+O` for the full timeline, repairs, files written, tool durations, ch
 | `/orchestrator swap` | Swap the saved Planner and Executor models. Temporary CLI overrides stay in effect for this process and stay out of the saved pairing |
 | `/orchestrator config` | Choose execution mode, language, repair limit or deadline interactively |
 | `/orchestrator config mode <auto\|ask\|plan>` | Save the execution mode for future tasks. Can be combined with other inline settings |
+| `/orchestrator config stream <on\|off>` | Enable or disable the extra Planner request for final text. Check the effective setting with `/orchestrator status` |
 | `/orchestrator config repair <n> timeout <s> lang <l>` | Update repair rounds, timeout (`0` disables the limit), and/or UI language inline |
 
 Tab completes partial arguments. A fully typed command submits on Enter. `help`, `status`, `audit` and `stats` run locally without model calls.
@@ -180,7 +183,7 @@ Use `--orchestrator-mode` for a process-only override. For example, preview a ch
 pi --model orchestrator --orchestrator-mode plan -p "Fix empty pages in paginate.ts and run the tests"
 ```
 
-Print and JSON modes cannot request approval. In `ask` mode they return the plan without starting the Executor. A successful CLI exit can therefore mean a plan was delivered. Check the receipt's `status` before treating work as accepted.
+Print and JSON modes cannot request approval. In `ask` mode they return the plan without starting the Executor. A successful CLI exit can therefore mean a plan was delivered. Check the receipt's `status` before treating work as accepted. In JSON mode, also check the final assistant `stopReason`. Pi can report a configuration error in the event stream even with exit code 0.
 
 Once a profile is saved, run Pi non-interactively with `--model orchestrator`:
 
@@ -202,7 +205,9 @@ pi --model orchestrator \
 **JSON and RPC clients.** Each `tool_execution_update.partialResult.details` is a snapshot.
 Filter for `toolName === "orchestrate_run"`. Replace the previous snapshot on each event. Only the final assistant message belongs in the chat transcript.
 
-- `modelState` reports phase, elapsed-time origin and optional character count or tool name. `answerPreview` and `toolProgress.output` are transient rolling text. `streamingPreview` remains a compatibility snapshot after validation. A later error, cancellation or steering can discard a preview. `pi -p` prints only the final reply.
+- `modelState` reports phase, elapsed-time origin and optional character count or tool name. `toolProgress.output` is a rolling log. With streaming off, `answerPreview` and `streamingPreview` are transient card updates.
+- For the reply, append each `message_update.assistantMessageEvent.delta` of type `text_delta`. On `message_end` with `stopReason: "stop"`, **replace** the live text with the final message. Discard the live text on `error` or `aborted`. Already displayed text cannot be recalled. An ordinary provider failure before any text falls back to the validated answer. Once output starts, there is no retry or second answer.
+- A tool receipt with `details.delivery: "pending"` predates the public request. Its text is the validated fallback. The session entry `pi-orchestrator.delivery` records the outcome, reported usage, time to first text and native delta count where available. Status, audit and stats join it to the same run on the current branch. Use `/orchestrator status` or `/orchestrator audit` to check delivery time, time to first text and the number of deltas.
 - `contexts.planner` and `contexts.executor` report `tokens`, `window`, optional `estimated`, latest `request` and a `reduction` reason. `sessionTokens` is cumulative for the branch. `historyChange` explains a rebuild. `summarizing` and `recovery` indicate summary work or a bounded continuation. The final `callMetrics` includes any summary attempt.
 
 - `executionMode` records the effective setting. In `ask`, `approvalStartedAt` marks the wait. RPC clients receive an `extension_ui_request` with method `confirm`. Reply with `{"type":"extension_ui_response","id":"<request id>","confirmed":true}` to proceed. A negative response or dismissal keeps the plan. With no deadline, the wait lasts until a reply or interruption. Use `plan` if your client cannot handle dialogs.
@@ -222,6 +227,7 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
 {
   "version": 1,
   "executionMode": "auto",
+  "streamFinal": true,
   "planner": {
     "provider": "anthropic",
     "id": "claude-opus-4-6",
@@ -242,6 +248,7 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
 | --- | --- | --- | --- |
 | `planner` / `executor` | `{ provider, id, thinkingLevel }` | — | Physical model references and reasoning levels (reuses Pi credentials) |
 | `executionMode` | `"auto"` \| `"ask"` \| `"plan"` | `"auto"` | Automatic execution, approval before delegation or plan only |
+| `streamFinal` | Boolean | `true` | Stream final answers with one extra Planner call in supported modes. Existing profiles default to on. |
 | `maxRepairRounds` | Integer `0–5` | `3` | Maximum rework rounds after `verdict: "revise"` |
 | `deadlineSeconds` | Integer `0` or `1–3600` | `0` | Total task timeout in seconds. `0` means no time limit, so long exploratory tasks keep running until they finish, are cancelled, or are steered |
 | `locale` | `"en" \| "zh" \| "auto"` | `"en"` | UI display language (`"auto"` detects OS locale; `PI_ORCHESTRATOR_LANG=zh\|en` overrides for a single process) |
@@ -253,7 +260,7 @@ The extension reads and writes schema version `1`, preserves files with an unsup
 | Trigger | Default behavior on `main` | Setting |
 | --- | --- | --- |
 | The Reviewer returns `revise` | The Executor addresses the unmet criteria and submits the work for review again. Up to 3 repairs give at most 4 reviews including the initial review. | `maxRepairRounds` in `orchestrator.json` |
-| A model request hits a transient error, such as HTTP 429 | The orchestrator retries that call up to 2 times, for at most 3 attempts. | `retry.provider.maxRetries` in Pi’s `settings.json`. Set `retry.enabled` to `false` to disable these retries. |
+| A planning, execution or review request hits a transient error, such as HTTP 429 | The orchestrator retries that call up to 2 times, for at most 3 attempts. | `retry.provider.maxRetries` in Pi’s `settings.json`. Set `retry.enabled` to `false` to disable these retries. |
 
 The workflow displays the wait before a provider retry. If the server’s `Retry-After` exceeds the configured `retry.provider.maxRetryDelayMs` ceiling, the call ends with an error.
 
@@ -321,13 +328,19 @@ sequenceDiagram
     end
 
     O-->>A: Terminal toolResult (answered | planned | accepted | partial | steered)
-    A-->>P: Stream single public assistant message
-    P-->>U: Final reply
+    alt Streaming enabled and answered or accepted
+        A->>PL: Public conversation + verified answer, no tools
+        PL-->>A: Native text deltas
+        A-->>P: Forward each delta
+    else Other results or plain print
+        A-->>P: Return the validated result once
+    end
+    P-->>U: One assistant reply
 ```
 
 ### Core Design Principles
 
-1. **Public delivery.** `orchestrate_run` owns the tool context. Its progress channel can display real deltas while the call is open. The local provider can send the official text only after the tool returns, so it emits that text once. Pi's own `reason === "direct"` compaction requests use the Executor in `auto` and the Planner in `ask` or `plan`.
+1. **Public delivery.** `orchestrate_run` reports live progress. Its return value authorizes the local provider to stream the final answer in the next assistant turn. The public request has no access to the internal role transcripts or action tools. Pi's own `reason === "direct"` compaction requests use the Executor in `auto` and the Planner in `ask` or `plan`.
 2. **Stage boundaries.** TypeBox validates `answer_directly`, `submit_plan`, `submit_work` and `finish_review`. Only the active stage's completion tools are available.
 3. **Evidence.** Explicit writes advance the revision. Shell and custom tools use workspace fingerprints. Unknown effects invalidate old evidence. Every cited result must be successful and current. Acceptance after a change also requires a non-mutating verification and all bound commands.
 4. **Usage.** A changed prefix invalidates affected usage anchors only in replay copies. The original provider usage, costs and cache counts stay in the task ledger. Only complete results in the outgoing request count as intact evidence.
@@ -355,6 +368,7 @@ sequenceDiagram
 | [`src/stage-runner.ts`](src/stage-runner.ts) | Model and tool calls within one stage, private transcript, and completion validation |
 | [`src/stage-loop-guard.ts`](src/stage-loop-guard.ts) | Detects idle reads, repeated recovery lookups and interleaved tool failures |
 | [`src/model-call.ts`](src/model-call.ts) | Pi registry requests and summaries, retry waits and per-attempt usage and timing |
+| [`src/delivery.ts`](src/delivery.ts) | Tool-free Planner request, file version checks, text deltas and delivery accounting |
 | [`src/live-stream.ts`](src/live-stream.ts) | Public answer previews, activity counts and throttled tool output |
 | [`src/workflow-state.ts`](src/workflow-state.ts) | Pure workflow state types, `Usage` &amp; input cache-hit aggregation (`summarizeInputCacheHit` / `summarizeTotalsCacheHit`), `SteerAbortError`, and deterministic stage-chip state resolution |
 | [`src/criteria.ts`](src/criteria.ts) | Lightweight criterion matching (`findCriterionCheck`), keyword extraction, and pass/evidence display resolution |
@@ -387,10 +401,11 @@ npm test
 npm run benchmark
 ```
 
-The offline benchmark measures small and large context windows, live progress serialization, workspace hashing, expanded terminal redraws and long conversations. See the [measurement method and sample results](docs/orchestrator/verification.md). No API keys are needed.
+The offline benchmark measures small and large context windows, live progress serialization, delivery of up to 10,000 assistant deltas, workspace hashing, expanded terminal redraws and long conversations. See the [measurement method and sample results](docs/orchestrator/verification.md). No API keys are needed.
 
 The suite includes these scenarios.
 
+- `test/delivery.test.mjs` blocks further generation until the client observes the first delta. Integration tests cover terminal, JSON, RPC and plain print, including interruption, usage and session recovery.
 - `test/runtime.test.mjs` checks SDK payloads before HTTP, recovery without action replay, incremental previews, live tool output, ten consecutive engineering turns, Pi summaries and branch restoration. The benchmark includes a burst of 100,000 tool updates.
 - Long-run regressions: repeated failures versus productive exploration, steering after a file is written, bounded transcript retention and re-reading evicted evidence, and exact required-command verification
 - Unit tests (`test/unit.test.mjs`): stage-state transitions, criterion matching &amp; revision checks, `EvidenceLedger` mutation/throw/null-fingerprint soundness, concurrent reads with ordered results, large repeated-read folding, abortable Git-root &amp; non-Git fingerprinting, transient retry logic, format helpers, and input cache-hit calculations

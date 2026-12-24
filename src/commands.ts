@@ -10,7 +10,7 @@ import {
 } from "./profile.ts";
 import type { ModelLimits } from "./provider.ts";
 import { actionLabel, latestTask, recoveryLines } from "./session-recovery.ts";
-import { taskAuditText } from "./task-audit.ts";
+import { taskAuditText, taskStatusLabel } from "./task-audit.ts";
 import { branchStatsText, pairStatsText } from "./session-stats.ts";
 import { executionModes, parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
 import { summarizeCallDiagnostics, summarizeTotalsCacheHit, usageCostText, type Activity } from "./workflow-state.ts";
@@ -102,10 +102,15 @@ export function getOrchestratorCompletions(argumentPrefix: string, cachedCandida
       const opts = [
         { value: base + "lang ", label: "lang <auto|zh|en>", description: m.ext.autocomplete.lang },
         { value: base + "mode ", label: "mode <auto|ask|plan>", description: m.mode.label },
+        { value: base + "stream ", label: "stream <on|off>", description: m.ext.streamLabel },
         { value: base + "repair ", label: "repair <0-5>", description: m.ext.autocomplete.repair },
         { value: base + "timeout ", label: "timeout <0|1-3600>", description: m.ext.autocomplete.timeout },
       ];
       return last ? fuzzyFilter(opts, last, item => item.label) : opts;
+    }
+    if (parts.at(-2) === "stream") {
+      const choices = ["on", "off"].map(v => ({ value: base + v, label: v, description: v === "on" ? m.ext.streamOn : m.ext.streamOff }));
+      return last ? fuzzyFilter(choices, last, item => item.label) : choices;
     }
     if (parts.at(-2) === "mode") {
       const modes = executionModes.map(v => ({ value: base + v, label: v, description: m.mode.names[v] }));
@@ -137,6 +142,7 @@ export type OrchestratorCommandDeps = {
   setLastConfig: (config: Profile) => void;
   getActivity: () => Activity | undefined;
   getModeOverride: () => string | undefined;
+  getStreamOverride: () => string | undefined;
   getRoleOverrides: () => string[];
   getCachedCandidates: () => string[];
   setCachedCandidates: (names: string[]) => void;
@@ -153,6 +159,10 @@ function modeNotice(deps: OrchestratorCommandDeps) {
   return executionModes.some(mode => mode === override) ? t().mode.override(override) : t().ext.invalidMode;
 }
 
+function streamLabel(enabled: boolean, m = t()) {
+  return m.ext.streamLabel + " · " + (enabled ? m.ext.streamOn : m.ext.streamOff);
+}
+
 function helpText(m = t()) {
   const labels = m.ext.autocomplete;
   return [
@@ -161,6 +171,7 @@ function helpText(m = t()) {
     ...(["status", "audit", "stats", "pairs", "swap", "config"] as const).map(name =>
       "/orchestrator " + (name === "pairs" ? "stats pairs" : name) + " · " + labels[name]),
     m.ext.configUsage,
+    "stream on · " + m.ext.streamOn,
     executionModes.map(mode => mode + " · " + m.mode.names[mode]).join("   "),
   ].join("\n");
 }
@@ -190,6 +201,7 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
       m.ext.statusPlanner(roleInfo(current.planner)),
       m.ext.statusExecutor(roleInfo(current.executor)),
       m.mode.label + " · " + current.executionMode + " · " + m.mode.names[current.executionMode],
+      streamLabel(current.streamFinal, m),
       m.ext.statusShared(formatTokens(limits.contextWindow), current.maxRepairRounds, current.deadlineSeconds, current.locale, resolveLanguage(current.locale)),
     );
   } else {
@@ -202,6 +214,7 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
   if (flags.length) lines.push(m.ext.roleOverrides(flags.join(" ")));
   const mode = modeNotice(deps);
   if (mode) lines.push(mode);
+  if (deps.getStreamOverride() !== undefined) lines.push(m.ext.streamOverride);
   const language = languageNotice(current?.locale);
   if (language) lines.push(language);
   if (latest && latest.kind !== "finished") lines.push(...recoveryLines(latest, m));
@@ -213,9 +226,10 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
       if (operations) usage.push(m.workflow.toolCallsCount(operations));
       if (usage.length) lines.push("  " + usage.join(" · "));
     } else {
-      const statusText = m.ext.statusNames[details.status] ?? details.status;
+      const statusText = taskStatusLabel(details, m);
       const dur = details.durationMs !== undefined ? " · " + formatDuration(details.durationMs) : "";
       lines.push(m.ext.statusLastTask(statusText, dur));
+      if (details.delivery === "pending") lines.push("  " + m.ext.delivery.pending);
       if (details.status === "partial") lines.push(m.audit.hint);
       const interrupted = details.operations?.filter(op => op.state === "interrupted");
       if (interrupted?.length) lines.push(m.run.verifyInterrupted, ...interrupted.map(op => "  " + actionLabel(op)));
@@ -286,9 +300,16 @@ async function promptInteractiveConfig(ctx: ExtensionContext): Promise<SettingsP
   const repairOpt = m.ext.configRepairOption(current.maxRepairRounds);
   const timeoutOpt = m.ext.configTimeoutOption(current.deadlineSeconds);
   const modeOpt = m.mode.label + " · " + (executionModes.includes(current.executionMode) ? current.executionMode : "?");
-  const picked = await ctx.ui.select(m.ext.configPromptTitle, [langOpt, repairOpt, timeoutOpt, modeOpt]);
+  const streamOpt = streamLabel(current.streamFinal, m);
+  const picked = await ctx.ui.select(m.ext.configPromptTitle, [langOpt, repairOpt, timeoutOpt, modeOpt, streamOpt]);
   if (!picked) return undefined;
 
+  if (picked === streamOpt) {
+    const choices = [m.ext.streamOn, m.ext.streamOff];
+    if (!current.streamFinal) choices.reverse();
+    const selected = await ctx.ui.select(m.ext.streamLabel, choices);
+    return selected ? { streamFinal: selected === m.ext.streamOn } : undefined;
+  }
   if (picked === modeOpt) {
     const modes = [...executionModes].sort((a, b) => Number(b === current.executionMode) - Number(a === current.executionMode));
     const choices = modes.map(mode => mode + " · " + m.mode.names[mode]);
@@ -325,6 +346,10 @@ async function handleConfig(tokens: string[], ctx: ExtensionContext, deps: Orche
   if (updated) deps.syncIdleStatus(ctx, updated);
   m = t();
   const parts: string[] = [];
+  if (patch.streamFinal !== undefined) {
+    parts.push(streamLabel(patch.streamFinal, m));
+    if (deps.getStreamOverride() !== undefined) parts.push(m.ext.streamOverride);
+  }
   if (patch.locale !== undefined) parts.push(m.ext.langLabel(patch.locale));
   if (patch.maxRepairRounds !== undefined) parts.push(m.ext.repairLabel(patch.maxRepairRounds));
   if (patch.deadlineSeconds !== undefined) parts.push(m.ext.timeoutLabel(patch.deadlineSeconds));

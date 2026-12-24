@@ -3,7 +3,7 @@ import { diagnosticText } from "./diagnostics.ts";
 import { commandStates, type CommandCheck } from "./evidence-checks.ts";
 import { formatCost, formatDuration, formatTokens } from "./format.ts";
 import { t } from "./i18n.ts";
-import { latestTask, receipt } from "./session-recovery.ts";
+import { includeDelivery, latestTask, readDelivery, receipt } from "./session-recovery.ts";
 import {
   emptyUsage, hasUnknownCost, sumUsage, summarizeInputCacheHit, summarizePerformance, usageCostText, type FinishedDetails, type UsageTotal,
 } from "./workflow-state.ts";
@@ -72,7 +72,18 @@ function executionLines(stats: ReturnType<typeof executionStats>, m: ReturnType<
 function* branchReceipts(entries: readonly SessionEntry[]) {
   let userId: string | undefined;
   const counted = new Set<string>();
+  let pending: ReturnType<typeof receipt>;
   for (const entry of entries) {
+    if (pending) {
+      const item = readDelivery(entry);
+      if (item?.runId === pending.toolCallId) {
+        yield includeDelivery(pending.details, item);
+        pending = undefined;
+      } else if (entry.type === "message") {
+        yield pending.details;
+        pending = undefined;
+      }
+    }
     if (entry.type !== "message") continue;
     const message = entry.message;
     if (message.role === "user") userId = entry.id;
@@ -82,8 +93,10 @@ function* branchReceipts(entries: readonly SessionEntry[]) {
     const key = userId ?? toolCallId;
     if (counted.has(key)) continue;
     counted.add(key);
-    yield details;
+    if (details.delivery === "pending") pending = result;
+    else yield details;
   }
+  if (pending) yield pending.details;
 }
 
 /** Compare only delegated work. Never attribute old tasks to the currently selected models. */

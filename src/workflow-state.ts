@@ -76,6 +76,10 @@ export type CallMetric = {
   /** One-based retry number within a provider request. Absent on the initial attempt. */
   retryAttempt?: number;
   summary?: true;
+  delivery?: true;
+  /** Provider text events only. Reasoning and transport activity do not count. */
+  textDeltas?: number;
+  firstTextMs?: number;
   role: Role;
   estimatedInput?: number;
   totalTokens?: number;
@@ -129,6 +133,9 @@ export type LiveActivity = Pick<Activity, "operation" | "operationDetail" | "ope
 
 export type FinishedDetails = ContextStatus & {
   status: "answered" | "planned" | "accepted" | "partial" | "steered";
+  /** A verified result exists. Delivery runs in the following host turn. */
+  delivery?: "pending" | "streamed" | "single" | "fallback" | "interrupted";
+  deliveryMs?: number;
   executionMode?: ExecutionMode;
   approval?: Approval;
   stage: Stage;
@@ -203,7 +210,7 @@ const nonnegative = (n: unknown) => typeof n === "number" && Number.isFinite(n) 
 const strings = (items: unknown) => Array.isArray(items) && items.every(item => typeof item === "string");
 const validStage = (stage?: Stage) => stage === undefined || stage === "plan" || stage === "execute" || stage === "review";
 
-function usableRole(role?: Totals[Role]): boolean {
+export function usableRole(role?: Totals[Role]): boolean {
   if (!role?.usage?.cost || typeof role.model !== "string" || !nonnegative(role.calls)) return false;
   const usage: ReportedUsage = role.usage;
   const cost = usage.cost;
@@ -243,11 +250,13 @@ function consistentCommandChecks({ commandChecks, operations, criteria, checks, 
 /** Guard persisted records before rendering or adding them to branch totals. Older versions omit some sections. */
 export function usableReceipt(details: FinishedDetails): boolean {
   if (!["answered", "planned", "accepted", "partial", "steered"].includes(details.status)) return false;
+  if (details.delivery !== undefined && (!["pending", "streamed", "single", "fallback", "interrupted"].includes(details.delivery) ||
+    !["answered", "accepted"].includes(details.status))) return false;
   if (!validStage(details.stage) || (details.executionMode !== undefined && !executionModes.includes(details.executionMode))) return false;
   if (details.approval !== undefined && (!nonnegative(details.approval?.waitMs) ||
     !["approved", "declined", "interrupted", "unavailable"].includes(details.approval.decision))) return false;
   if (details.totals != null && (!usableRole(details.totals.planner) || !usableRole(details.totals.executor))) return false;
-  if (![details.durationMs, details.repairRounds, details.startedAt, details.sessionTokens].every(n => n === undefined || nonnegative(n))) return false;
+  if (![details.durationMs, details.deliveryMs, details.repairRounds, details.startedAt, details.sessionTokens].every(n => n === undefined || nonnegative(n))) return false;
   for (const role of ["planner", "executor"] as const) {
     const ctx = details.contexts?.[role];
     if (ctx === undefined) continue;
@@ -304,7 +313,7 @@ export function usageCostText(roles: UsageTotal[], m = t(), compact = false): st
 export function summarizePerformance(details: FinishedDetails) {
   const stages: Partial<Record<Stage, number>> = {};
   const timeline = details.timeline ?? [];
-  const end = details.startedAt + details.durationMs;
+  const end = details.startedAt + details.durationMs - (details.deliveryMs ?? 0);
   for (const [index, node] of timeline.entries()) {
     const start = node.startedAt;
     const stop = index + 1 < timeline.length ? timeline[index + 1].startedAt : end;

@@ -5,7 +5,7 @@ import { EvidenceLedger } from "./evidence.ts";
 import { appendControlExchange } from "./context.ts";
 import { t } from "./i18n.ts";
 import { canAsk, confirmPlan, planPreview, type Approval } from "./plan-approval.ts";
-import { currentPlanReadIds, hashText, hashTools, type PlannerThread, type PlannerThreadSignatureBase, type PreparedPlanTurn } from "./planner-thread.ts";
+import { currentPlanReadIds, hashText, hashTools, type PlanReadRecord, type PlannerThread, type PlannerThreadSignatureBase, type PreparedPlanTurn } from "./planner-thread.ts";
 import { modelName, type Profile } from "./profile.ts";
 import { buildStageConfig } from "./stage-config.ts";
 import { runStage, type PlanStageResult, type StageRuntime } from "./stage-runner.ts";
@@ -17,11 +17,16 @@ import {
 
 export { SteerAbortError, sumUsage } from "./workflow-state.ts";
 export type { Activity, BudgetInfo, CallMetric, FinishedDetails, Milestone, ModelPhase, ModelState, Operation, RetryInfo, Stage, Totals } from "./workflow-state.ts";
+export type ReplyHandoff = {
+  reads: PlanReadRecord[];
+  remember?: (text: string) => void;
+};
 export type RunTaskOptions = Pick<StageRuntime, "hostStreamOptions" | "resolveSessionId"> & {
   plannerThread?: PlannerThread;
   hostSessionId?: string;
   previousTokens?: number;
   restoreHistory?: () => TaskSnapshot["history"];
+  onReplyReady?: (reply: ReplyHandoff) => void;
   onCancelled?: (stage: Stage, operations: readonly Operation[]) => void;
 };
 
@@ -40,6 +45,8 @@ export async function runTask(
   options: RunTaskOptions = {},
 ) {
   const m = t();
+  // A caller without the outer provider must still receive a complete standalone answer.
+  if (profile.streamFinal && !options.onReplyReady) profile = { ...profile, streamFinal: false };
   const startedAt = Date.now();
   const executionMode = profile.executionMode ?? "auto";
   let approval: Approval | undefined;
@@ -69,7 +76,9 @@ export async function runTask(
   let preview: ReturnType<typeof previewHandoff>;
   let currentStage: Stage = "plan";
   let liveActivity: LiveActivity = {};
+  const fileReads: PlanReadRecord[] = [];
   let committed = false;
+  let deferredCommit: ReplyHandoff["remember"];
   let planSignature: PlannerThreadSignatureBase | undefined;
   let preparedTurn: PreparedPlanTurn | undefined;
   let planDecision: PlanStageResult | undefined;
@@ -140,7 +149,15 @@ export async function runTask(
       ...contextStatus(),
       ...extra,
     };
-    if (status === "answered" || status === "accepted") {
+    const publicReply = status === "answered" || status === "accepted";
+    if (publicReply && profile.streamFinal && options.onReplyReady) {
+      details.delivery = "pending";
+      const refs = status === "answered" ? planDecision?.completionCall.arguments.evidence
+        : extra.checks?.flatMap(check => check.evidence);
+      const cited = new Set(Array.isArray(refs) ? refs : []);
+      const reads = fileReads.concat(preparedTurn?.priorReads ?? []).filter(read => cited.has(read.evidenceId));
+      options.onReplyReady({ reads, remember: deferredCommit });
+    } else if (publicReply) {
       // Legacy clients still receive one validated snapshot, distinct from in-flight previews.
       publish({
         modelState: { phase: "generating", startedAt: liveActivity.modelState?.startedAt ?? Date.now() },
@@ -150,7 +167,7 @@ export async function runTask(
     return { content: [{ type: "text" as const, text }], details, usage };
   }
 
-  function commitIfEligible(finalText: string, completionResult: string) {
+  function commitIfEligible(finalText: string, result: Record<string, unknown> & { status: string }) {
     if (
       !options.plannerThread ||
       !planSignature ||
@@ -162,19 +179,28 @@ export async function runTask(
     ) {
       return;
     }
-    options.plannerThread.commitTurn({
+    const thread = options.plannerThread;
+    const turn = {
       signature: planSignature,
       historyHashes: preparedTurn.historyHashes,
-      finalText,
       contextState: planDecision.contextState,
       nextEvidenceId: ledger.nextEvidenceId,
       response: planDecision.response,
       completionCall: planDecision.completionCall,
-      completionResult,
       delegated,
       planReads: planDecision.planReads,
       cwd: ctx.cwd,
+    };
+    const commit = (text: string) => thread.commitTurn({
+      ...turn, finalText: text,
+      completionResult: JSON.stringify(text === finalText ? result : { ...result, finalReply: text }),
     });
+    // Only the delivered body can provide the hash for the next user turn.
+    if (profile.streamFinal && (result.status === "delivered" || result.status === "accepted")) {
+      deferredCommit = commit;
+      return;
+    }
+    commit(finalText);
     committed = true;
   }
 
@@ -184,16 +210,13 @@ export async function runTask(
     const text = [m.run.notAcceptedPrefix + reason, ledger.hasInterruptedOperations && m.run.verifyInterrupted,
       gaps && m.audit.gaps(gaps) + " " + m.audit.hint, actions && m.run.recentActionsLabel + actions]
       .filter(Boolean).join("\n\n");
-    commitIfEligible(
-      text,
-      JSON.stringify({
-        status: "partial",
-        ...(extra.verdict ? { verdict: extra.verdict } : {}),
-        modifiedFiles: ledger.modifiedSummary(),
-        ...(lastReportSummary ? { executorSummary: lastReportSummary } : {}),
-        finalReply: text,
-      }),
-    );
+    commitIfEligible(text, {
+      status: "partial",
+      ...(extra.verdict ? { verdict: extra.verdict } : {}),
+      modifiedFiles: ledger.modifiedSummary(),
+      ...(lastReportSummary ? { executorSummary: lastReportSummary } : {}),
+      finalReply: text,
+    });
     return finish("partial", text, { ...extra, failureReason: diagnosticText(reason, 480) });
   }
 
@@ -254,7 +277,7 @@ export async function runTask(
         } };
       },
       ledger,
-      fileReads: [],
+      fileReads,
       currentNodeIndex: () => timeline.length - 1,
       setBudget: budget => {
         currentBudget = budget;
@@ -271,7 +294,7 @@ export async function runTask(
 
     planDecision = await runStage(runtime, { kind: "plan", handoff: planHandoffText, config: planConfig, preparedTurn });
     if ("answer" in planDecision) {
-      commitIfEligible(planDecision.answer, JSON.stringify({ status: "delivered" }));
+      commitIfEligible(planDecision.answer, { status: "delivered" });
       return finish("answered", planDecision.answer);
     }
 
@@ -303,7 +326,7 @@ export async function runTask(
       const next = approval?.decision === "declined" ? m.mode.retry : m.mode.next;
       const text = [previewPlan.text, reason, next].join("\n\n");
       timeline[0] = { ...timeline[0], messages: previewPlan.steps };
-      commitIfEligible(text, JSON.stringify({ status: "planned", executed: false }));
+      commitIfEligible(text, { status: "planned", executed: false });
       return finish("planned", text);
     }
     appendControlExchange(planDecision.contextState, planDecision.response, planDecision.completionCall,
@@ -342,15 +365,12 @@ export async function runTask(
           "\nCurrent workspace revision: " + ledger.revision,
       });
       if (review.verdict === "accept") {
-        commitIfEligible(
-          review.message,
-          JSON.stringify({
-            status: "accepted",
-            verdict: review.verdict,
-            modifiedFiles: ledger.modifiedSummary(),
-            executorSummary: lastReportSummary,
-          }),
-        );
+        commitIfEligible(review.message, {
+          status: "accepted",
+          verdict: review.verdict,
+          modifiedFiles: ledger.modifiedSummary(),
+          executorSummary: lastReportSummary,
+        });
         return finish("accepted", review.message, { checks: review.checks, verdict: review.verdict });
       }
       if (review.verdict === "blocked" || round === profile.maxRepairRounds) {
@@ -383,6 +403,6 @@ export async function runTask(
   } finally {
     stopHeartbeat();
     signal.removeEventListener("abort", stopHeartbeat);
-    if (!committed) options.plannerThread?.invalidate("interrupted");
+    if (!committed && !deferredCommit) options.plannerThread?.invalidate("interrupted");
   }
 }

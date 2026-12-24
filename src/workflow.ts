@@ -5,7 +5,7 @@ import { commandLabel, diagnosticText } from "./diagnostics.ts";
 import { formatDuration, formatTokens, shortModelId } from "./format.ts";
 import { isShellTool } from "./host-tools.ts";
 import { resolveLanguage, t } from "./i18n.ts";
-import { commandCheckLines } from "./task-audit.ts";
+import { commandCheckLines, deliveryLine } from "./task-audit.ts";
 import { fitMiddle, plain } from "./terminal-text.ts";
 import {
   hasUnknownCost, resolveStageStates, summarizeCallDiagnostics, summarizeInputCacheHit, summarizePerformance, summarizeTotalsCacheHit, usableReceipt, usageCostText,
@@ -254,6 +254,12 @@ export function contextLines(details: WorkflowDetails, m = t()) {
       live.reduction && Object.hasOwn(m.workflow.contextReasons, live.reduction) && m.workflow.contextReasons[live.reduction],
     ].filter(Boolean).join(" · "));
   }
+  if (details.status !== "running" && details.delivery && details.delivery !== "pending") {
+    const reply = details.callMetrics?.findLast(call => call.delivery);
+    const usage = reply?.totalTokens ? " · " + m.workflow.lastRequest + " " +
+      formatTokens(reply.input + reply.cacheRead + reply.cacheWrite) + "/" + formatTokens(reply.output) : "";
+    lines.push(deliveryLine(details, m) + usage);
+  }
   if (details.sessionTokens !== undefined) lines.push(m.workflow.sessionTotal + " " + formatTokens(details.sessionTokens) + " tok");
   return lines;
 }
@@ -427,6 +433,7 @@ function renderFinishedStatus(
 ) {
   const label = details.status === "partial" && details.verdict === "blocked" ? m.workflow.blocked
     : details.status === "partial" && details.verdict === "revise" ? m.workflow.repairsExhausted
+    : (details.delivery === "pending" || details.delivery === "interrupted") && details.status === "answered" ? m.ext.verified
     : m.workflow.statusLabels[details.status];
   const statusColor = details.status === "partial" ? "warning" : details.status === "steered" || details.status === "planned" ? "accent" : "success";
   const { tokens } = summarizeTotals(details.totals);

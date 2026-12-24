@@ -1,7 +1,7 @@
 import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fauxProvider, fauxAssistantMessage as reply, fauxText, fauxToolCall, getCurrentTools, type FauxResponseFactory, type TranscriptContext } from "@earendil-works/pi-ai";
+import { fauxProvider, fauxAssistantMessage as reply, fauxText, fauxThinking, fauxToolCall, getCurrentTools, type FauxResponseFactory, type TranscriptContext } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -13,18 +13,120 @@ function accept(evidence: string, message = "Reviewed fixture.") {
 
 export default function(pi: ExtensionAPI) {
   const scenario = process.env.ORCHESTRATOR_TEST;
-  const speed = scenario === "terminal" ? 90 : scenario === "live-run" ? 120 : 100000;
+  const publicScenario = scenario?.startsWith("public-");
+  const speed = scenario === "terminal" ? 90 : scenario === "live-run" || publicScenario ? 120 : 100000;
   const squeezeHistory = scenario === "steer-after-long-shell-write" || scenario === "steer-after-custom-write";
   const smallPlanner = scenario === "many-evidence-review" || squeezeHistory;
   const plannerWindow = smallPlanner ? 8000 : 96000;
   const plannerMax = smallPlanner ? 2048 : 32000;
   const plannerModel = {id: "p", reasoning: scenario === "terminal", contextWindow: plannerWindow, maxTokens: plannerMax};
   const planner = fauxProvider({provider: "fixture-p", api: "fixture-p", tokensPerSecond: speed,
-    ...(scenario === "architecture" || scenario === "live-run" ? {tokenSize: {min: 1, max: 1}} : {}),
+    ...(scenario === "architecture" || scenario === "live-run" || publicScenario ? {tokenSize: {min: 1, max: 1}} : {}),
     models: scenario === "transport-model-switch" ? [plannerModel, {...plannerModel, id: "p-next"}] : [plannerModel]});
   const worker = fauxProvider({provider: "fixture-e", api: "fixture-e", tokensPerSecond: speed, models: [{id: "e", input: ["text"], contextWindow: 32000, maxTokens: 10000}]});
-  pi.registerProvider(planner.provider);
-  pi.registerProvider(worker.provider);
+  // Older fixtures script the control turns only. Supply their separate tool-free
+  // reply from another faux provider, without consuming the next scripted control.
+  for (const {provider} of [planner, worker]) {
+    if (publicScenario) {
+      pi.registerProvider(provider);
+      continue;
+    }
+    const render = fauxProvider({ provider: provider.id, tokensPerSecond: 100000, tokenSize: {min: 1, max: 1} });
+    pi.registerProvider({
+      ...provider,
+      streamSimple(model, context, options) {
+        const last = context.messages.at(-1);
+        if (last?.role === "user" && typeof last.content === "string" && last.content.startsWith('{"approvedAnswer":') &&
+            !getCurrentTools(context.messages).length) {
+          render.setResponses([reply(JSON.parse(last.content).approvedAnswer)]);
+          return render.provider.streamSimple(model, context, options);
+        }
+        return provider.streamSimple(model, context, options);
+      },
+    });
+  }
+  if (publicScenario) {
+    const brief = "A function may call itself.";
+    const detailed = "Recursion means a function calls itself.\nThe base case stops the recursion. 递归需要终止条件。";
+    const answer = (text = brief) => call("answer_directly", { answer: text, evidence: [], preview: true });
+    const publicReply = (expected: string, output: string): FauxResponseFactory => (context, options) => {
+      const serialized = JSON.stringify(context.messages);
+      const last = context.messages.at(-1);
+      if (getCurrentTools(context.messages).length || last?.role !== "user" || typeof last.content !== "string" ||
+          JSON.parse(last.content).approvedAnswer !== expected || !serialized.includes("public reply") ||
+          /PRIVATE_|UNVERIFIED|TOOL_SECRET|WORKER_RAW|REVISE/.test(serialized) || options?.maxRetries !== 0) {
+        throw new Error("Unsafe final request");
+      }
+      return reply([fauxThinking("PRIVATE_THINKING"), fauxText(output)]);
+    };
+    if (scenario === "public-success") {
+      planner.setResponses([
+        reply([fauxText("PRIVATE_NOTE"), fauxToolCall("answer_directly", {answer: brief, preview: true, evidence: []})], {stopReason: "toolUse"}),
+        publicReply(brief, detailed),
+        context => {
+          if (JSON.stringify(context.messages).split("The base case stops the recursion.").length !== 2) throw Error("lost public reply");
+          return call("read", {path: "sample.txt"});
+        },
+        call("answer_directly", {answer: "UNVERIFIED", evidence: ["E99"]}),
+        call("answer_directly", {answer: "The entry is main.", evidence: ["E1"]}),
+        publicReply("The entry is main.", "The entry point in sample.txt is main. It invokes the parser."),
+        call("submit_plan", {kind: "work", steps: ["Check sample"], criteria: ["Read sample"]}),
+        accept("E99", "UNVERIFIED"),
+        call("finish_review", {verdict: "revise", checks: [], message: "REVISE: check again."}),
+        accept("E3", "Verified the entry point."),
+        publicReply("Verified the entry point.", "Verified the entry point in sample.txt after a second check."),
+        call("submit_plan", {kind: "work", steps: ["Check sample"], criteria: ["Read sample"]}),
+        call("finish_review", {verdict: "blocked", checks: [], message: "Missing permission."}),
+        answer("After a blocked request."),
+        publicReply("After a blocked request.", "This is a new question after the blocker."),
+      ]);
+      worker.setResponses([
+        call("read", {path: "sample.txt"}), report("WORKER_RAW"),
+        call("read", {path: "sample.txt"}), report("Checked again."),
+        report("Unable to confirm."),
+      ]);
+      return;
+    }
+    if (scenario === "public-work-broken") {
+      planner.setResponses([
+        call("submit_plan", {kind: "work", steps: ["Update sample.txt"], criteria: ["Check the written file"]}),
+        accept("E2", "Verified the change to sample.txt."),
+        reply("Unfinished work reply.", {stopReason: "error", errorMessage: "503 PRIVATE_ERROR"}),
+        context => {
+          const history = JSON.stringify(context.messages);
+          if (!history.includes("WORK_REPORT_MARKER") || history.includes("Unfinished work reply.")) {
+            throw new Error("Lost the reviewed work or replayed a draft.");
+          }
+          return answer("Existing work acknowledged.");
+        },
+        publicReply("Existing work acknowledged.", "The previous change was verified once."),
+      ]);
+      worker.setResponses([call("write", {path: "sample.txt", content: "OK"}),
+        call("read", {path: "sample.txt"}), report("WORK_REPORT_MARKER")]);
+      return;
+    }
+    if (scenario === "public-off") {
+      planner.setResponses([answer(), answer("A second concise reply."), publicReply("A second concise reply.", detailed)]);
+      return;
+    }
+    if (scenario === "public-stale") {
+      planner.setResponses([call("read", {path: "sample.txt"}), call("answer_directly", {answer: brief, evidence: ["E1"]}),
+        publicReply(brief, "Partial about file ".repeat(16))]);
+      return;
+    }
+    const first = scenario === "public-error" ? reply([], {stopReason: "error", errorMessage: "429 PRIVATE_ERROR"}) :
+      scenario === "public-tool" ? call("write", {path: "unexpected.txt", content: "PRIVATE_ARGUMENT"}) :
+      scenario === "public-length" ? reply("Unfinished body.", {stopReason: "length"}) :
+      scenario === "public-broken" ? reply("Unfinished body.", {stopReason: "error", errorMessage: "503 PRIVATE_ERROR"}) :
+      scenario === "public-timeout" ? reply("Unfinished body. ".repeat(100)) :
+      scenario === "public-cancel" || scenario === "public-steer" ? reply("Unfinished body. ".repeat(30)) :
+      publicReply(brief, detailed);
+    planner.setResponses([answer(), first, context => {
+      if (JSON.stringify(context).includes("Unfinished body.")) throw new Error("draft in follow-up");
+      return answer("Follow-up.");
+    }, publicReply("Follow-up.", "Follow-up received exactly once.")]);
+    return;
+  }
   if (scenario === "accepted-resume") {
     if (!process.env.ORCHESTRATOR_REOPEN) {
       planner.setResponses([

@@ -1,6 +1,7 @@
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { chooseRoles, registerOrchestratorCommand } from "./commands.ts";
+import { streamPublicReply } from "./delivery.ts";
 import { taskSignal } from "./deadline.ts";
 import { setLocaleSetting, t } from "./i18n.ts";
 import { PlannerThread } from "./planner-thread.ts";
@@ -8,9 +9,9 @@ import {
   candidates, DISPATCH, ENTRY, LEGACY_MODEL, LEGACY_PROVIDER, loadProfile,
   modelName, readStoredLocale, RoleSelectionError, saveProfile, saveSettings, type Profile, type Roles, type SettingsPatch,
 } from "./profile.ts";
-import { localProvider, type ModelLimits } from "./provider.ts";
-import { runTask } from "./run.ts";
-import { applyRecovery, cancellationEntry, cancellationRecord, replayResult, restoredPlannerHistory, startEntry } from "./session-recovery.ts";
+import { localProvider, type ModelLimits, type PublicReply } from "./provider.ts";
+import { runTask, type ReplyHandoff } from "./run.ts";
+import { applyRecovery, cancellationEntry, cancellationRecord, deliveryEntry, replayResult, restoredPlannerHistory, startEntry } from "./session-recovery.ts";
 import { summarizeBranch } from "./session-stats.ts";
 import { RUN_TOOL, type TaskSnapshot } from "./task-input.ts";
 import { resolveHostStreamOptionsForContext, RoleSessionPool } from "./transport.ts";
@@ -25,6 +26,7 @@ function needsMigration(model?: { provider: string; id: string }) {
 
 export default function orchestrator(pi: ExtensionAPI) {
   const pending = new Map<string, TaskSnapshot>();
+  const replies = new Map<string, PublicReply>();
   const roleSessions = new RoleSessionPool();
   const plannerThread = new PlannerThread();
   let active: AbortController | undefined;
@@ -37,6 +39,8 @@ export default function orchestrator(pi: ExtensionAPI) {
     pi.registerFlag("orchestrator-" + role, { type: "string", description: "Use provider/model for the " + role + " in this process" });
   }
   pi.registerFlag("orchestrator-mode", { type: "string", description: "Override delegation for this process (auto, ask, plan)" });
+  pi.registerFlag("orchestrator-stream", { type: "string", description: "Stream verified replies with an extra planner call (on, off)" });
+  const getStreamOverride = () => pi.getFlag("orchestrator-stream") as string | undefined;
   const getModeOverride = () => pi.getFlag("orchestrator-mode") as string | undefined;
 
   async function loadAndApplyProfile(ctx: ExtensionContext): Promise<Profile> {
@@ -44,6 +48,7 @@ export default function orchestrator(pi: ExtensionAPI) {
       planner: pi.getFlag("orchestrator-planner") as string,
       executor: pi.getFlag("orchestrator-executor") as string,
       mode: getModeOverride(),
+      stream: getStreamOverride(),
     });
     setLocaleSetting(config.locale);
     return config;
@@ -79,7 +84,7 @@ export default function orchestrator(pi: ExtensionAPI) {
   }
 
   function registerModels() {
-    pi.registerProvider(localProvider(pending, limits));
+    pi.registerProvider(localProvider(pending, limits, replies));
     pi.registerVirtualModel({
       provider: ENTRY, id: ENTRY, name: ENTRY, ...limits,
       async route(req, ctx) {
@@ -205,11 +210,18 @@ export default function orchestrator(pi: ExtensionAPI) {
     active?.abort();
     currentActivity = undefined;
     pending.clear();
+    replies.clear();
     roleSessions.cleanup();
     plannerThread.invalidate();
   });
+  function discardUndelivered() {
+    if (replies.size) plannerThread.invalidate("interrupted");
+    replies.clear();
+  }
+
   pi.on("agent_settled", (_, ctx) => {
     pending.clear();
+    discardUndelivered();
     syncIdleStatus(ctx, lastConfig);
   });
 
@@ -224,6 +236,7 @@ export default function orchestrator(pi: ExtensionAPI) {
     setLastConfig: config => { lastConfig = config; },
     getActivity: () => currentActivity,
     getModeOverride,
+    getStreamOverride,
     getRoleOverrides: () => ["orchestrator-planner", "orchestrator-executor"]
       .filter(name => pi.getFlag(name)).map(name => "--" + name),
     getCachedCandidates: () => cachedCandidates,
@@ -244,6 +257,8 @@ export default function orchestrator(pi: ExtensionAPI) {
       const snapshot = pending.get(runId);
       if (!selected(ctx.model) || id !== runId || !snapshot) throw new Error(m.ext.runMismatch);
       pending.delete(runId);
+      // Pi can queue steering between a receipt and the following provider request.
+      discardUndelivered();
       const branch = ctx.sessionManager.getBranch();
       const userEntry = branch.findLast(e => e.type === "message" && e.message.role === "user");
       if (!userEntry) throw new Error(m.ext.missingUserEntry);
@@ -259,11 +274,20 @@ export default function orchestrator(pi: ExtensionAPI) {
       const signal = taskSignal(interrupt.signal, config.deadlineSeconds, hostSignal);
       try {
         const hostStreamOptions = await resolveHostStreamOptionsForContext(ctx);
-        const hostSessionId = ctx.sessionManager?.getSessionId?.();
+        const hostSessionId = ctx.sessionManager.getSessionId();
+        const ownsRun = () => {
+          if (ctx.sessionManager.getSessionId() !== hostSessionId) return false;
+          const latest = ctx.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === startEntry);
+          return latest?.type === "custom" && (latest.data as { runId?: string })?.runId === runId;
+        };
         let lastWorking: string | undefined;
-        return await runTask(
+        let handoff: ReplyHandoff | undefined;
+        // Plain print mode consumes only the last message. Avoid an invisible extra request.
+        const model = config.streamFinal && ctx.mode !== "print"
+          ? ctx.modelRegistry.find(config.planner.provider, config.planner.id) : undefined;
+        const result = await runTask(
           ctx,
-          config,
+          { ...config, streamFinal: !!model },
           snapshot,
           signal,
           s => ctx.ui.setStatus(ENTRY, s),
@@ -279,6 +303,7 @@ export default function orchestrator(pi: ExtensionAPI) {
           readOnlyTools,
           {
             hostStreamOptions,
+            onReplyReady: reply => { handoff = reply; },
             resolveSessionId: (role, model) => roleSessions.sessionIdFor(role, model, hostSessionId),
             plannerThread,
             hostSessionId,
@@ -286,9 +311,7 @@ export default function orchestrator(pi: ExtensionAPI) {
             restoreHistory: () => restoredPlannerHistory(snapshot, branch),
             onCancelled(stage, operations) {
               try {
-                if (ctx.sessionManager.getSessionId() !== hostSessionId) return;
-                const latest = ctx.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === startEntry);
-                if (latest?.type !== "custom" || (latest.data as { runId?: string })?.runId !== runId) return;
+                if (!ownsRun()) return;
                 pi.appendEntry(cancellationEntry, cancellationRecord(runId, stage, operations, readOnlyTools));
               } catch {
                 // Session shutdown may close the writer. Leave the start marker and preserve the host abort.
@@ -296,6 +319,45 @@ export default function orchestrator(pi: ExtensionAPI) {
             },
           },
         );
+        const { status } = result.details;
+        if (handoff && model && (status === "answered" || status === "accepted")) {
+          const ready = handoff;
+          const fallback = result.content[0].text.trim();
+          replies.set(runId, {
+            status, fallback,
+            async generate(emit, outerSignal) {
+              if (!ownsRun()) throw new Error(m.provider.interrupted);
+              active = interrupt;
+              // A stalled headless provider can leave only an unref'ed AbortSignal.timeout.
+              const keepAlive = config.deadlineSeconds > 0 ? setTimeout(() => {}, config.deadlineSeconds * 1000) : undefined;
+              try {
+                ctx.ui.setWorkingMessage(m.ext.writing);
+                const combined = outerSignal ? AbortSignal.any([signal, outerSignal]) : signal;
+                const { text, error, record } = await streamPublicReply({
+                  registry: ctx.modelRegistry, model, thinking: config.planner.thinkingLevel, hostOptions: hostStreamOptions,
+                  cwd: ctx.cwd, runId, handoff: ready, snapshot, fallback, status, signal: combined,
+                }, emit);
+                if (!ownsRun()) throw new Error(m.provider.interrupted);
+                pi.appendEntry(deliveryEntry, record);
+                // Pi 1.6 only supports billing on the assistant message. Newer hosts can
+                // record separate usage without treating this request as the host prefix.
+                const usage = record.planner.usage;
+                const appendUsage = "appendUsage" in pi && typeof pi.appendUsage === "function" ? pi.appendUsage : undefined;
+                if (record.planner.calls) {
+                  appendUsage?.({ kind: "orchestrator-reply", provider: model.provider, model: model.id, usage });
+                }
+                if (error || combined.aborted) plannerThread.invalidate("interrupted");
+                else ready.remember?.(text);
+                return { text, error, usage: appendUsage ? undefined : usage };
+              } finally {
+                clearTimeout(keepAlive);
+                if (active === interrupt) active = undefined;
+                ctx.ui.setWorkingMessage();
+              }
+            },
+          });
+        }
+        return result;
       } finally {
         active = undefined;
         currentActivity = undefined;

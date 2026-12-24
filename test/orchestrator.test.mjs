@@ -11,13 +11,18 @@ import { test } from "node:test";
 import { resolveStageStates } from "../src/workflow-state.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-for (const scenario of ["direct", "direct-image", "plan-error", "architecture", "read-loop", "grep-loop", "missing-file-clarify", "project-analysis", "long-task", "legacy-call-limit", "many-evidence-review", "inspected", "mixed", "success", "en-success", "auto-locale-en", "historical-image", "repair", "shell-mutation", "required-command", "transient-retry", "long-review", "profile-changed-before-delivery", "non-consecutive-corrections", "denied", "en-denied", "print", "windows", "oversize"]) {
-  test("Pi: " + scenario, t => {
+const scenarios = ["direct", "direct-image", "plan-error", "architecture", "read-loop", "grep-loop", "missing-file-clarify", "project-analysis", "long-task", "legacy-call-limit", "many-evidence-review", "inspected", "mixed", "success", "en-success", "auto-locale-en", "historical-image", "repair", "shell-mutation", "required-command", "transient-retry", "long-review", "profile-changed-before-delivery", "non-consecutive-corrections", "denied", "en-denied", "print", "windows", "oversize"];
+const streamedScenarios = ["direct", "direct-image", "architecture", "project-analysis", "success", "repair", "denied",
+  "profile-changed-before-delivery", "long-review", "required-command", "print"];
+for (const [scenario, streaming] of [...scenarios.map(name => [name, false]), ...streamedScenarios.map(name => [name, true])]) {
+  test("Pi: " + scenario + (streaming ? " · default delivery" : ""), t => {
     const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-"));
     t.after(() => rmSync(cwd, {recursive: true, force: true}));
     const args = ["-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session",
       "-e", root, "-e", join(root, "test/models.ts"), "--model", scenario === "print" ? "orchestrator/default" : "orchestrator",
       "--orchestrator-planner", "fixture-p/p", "--orchestrator-executor", "fixture-e/e"];
+    // Keep exercising the single-request protocol, including its live preview snapshots.
+    if (!streaming) args.push("--orchestrator-stream", "off");
     if (scenario === "grep-loop") args.push("--tools", "orchestrate_run,read,grep");
     if (scenario === "required-command") args.push("--tools", "orchestrate_run,ls,bash");
     if (scenario !== "print") args.push("--mode", "json");
@@ -53,8 +58,10 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
       env.PI_ORCHESTRATOR_LANG = "zh";
     }
     const processResult = spawnSync("pi", [...args, "-p", prompt], {
-      cwd, encoding: "utf8", timeout: 20000, env,
+      // Long streamed answers include thousands of JSON event envelopes.
+      cwd, encoding: "utf8", timeout: 20000, maxBuffer: 8 * 1024 * 1024, env,
     });
+    assert.ifError(processResult.error);
     assert.equal(processResult.status, 0, processResult.stderr + processResult.stdout.slice(-1000));
     if (scenario === "print") return assert.equal(processResult.stdout.trim(), "Reviewed fixture.");
     const events = processResult.stdout.trim().split("\n").map(line => JSON.parse(line));
@@ -97,6 +104,8 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
     assert.equal(events.filter(e => e.type === "agent_settled").length, 1);
     const publicText = events.filter(e => e.type === "message_update" && e.assistantMessageEvent.type === "text_delta").map(e => e.assistantMessageEvent.delta).join("");
     assert.equal(publicText, assistants[1].content[0].text);
+    if (streaming && ["answered", "accepted"].includes(result.details.status)) assertFinalStream(events, publicText);
+    else assert.equal(result.details.delivery, undefined);
     assert.doesNotMatch(publicText, /PRIVATE_PLAN|PRIVATE_REPORT/);
     assert.equal(result.details.totals.planner.model, "fixture-p/p");
     assert.equal(result.details.totals.executor.model, "fixture-e/e");
@@ -127,14 +136,14 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
       } else {
         assert.deepEqual(result.details.operations.map(op => op.tool), ["read", "read", "read"]);
         assert.match(publicText, scenario === "architecture" ? /Renderer/ : /Entry point/);
-        if (scenario === "architecture") assert.ok(updates.some(u => u.answerPreview && publicText.startsWith(u.answerPreview)));
+        if (!streaming && scenario === "architecture") assert.ok(updates.some(u => u.answerPreview && publicText.startsWith(u.answerPreview)));
       }
       return;
     }
     if (direct) {
       assert.ok(updates.every(u => u.stage === "plan"));
       assert.equal(publicText, "Direct fixture.");
-      assert.deepEqual(updates.flatMap(u => u.streamingPreview ? [u.streamingPreview] : []), [publicText]);
+      assert.deepEqual(updates.flatMap(u => u.streamingPreview ? [u.streamingPreview] : []), streaming ? [] : [publicText]);
       assert.equal(result.details.status, "answered");
       assert.equal(result.details.totals.planner.calls, 1);
       assert.equal(result.details.totals.executor.calls, 0);
@@ -235,7 +244,7 @@ for (const scenario of ["direct", "direct-image", "plan-error", "architecture", 
       assert.equal(result.details.status, "accepted");
     } else {
       assert.equal(publicText, "Reviewed fixture.");
-      assert.deepEqual(updates.flatMap(u => u.streamingPreview ? [u.streamingPreview] : []), [publicText]);
+      assert.deepEqual(updates.flatMap(u => u.streamingPreview ? [u.streamingPreview] : []), streaming ? [] : [publicText]);
       assert.equal(readFileSync(join(cwd, "sample.txt"), "utf8"), "OK");
       assert.equal(result.details.status, "accepted");
       assert.equal(events.filter(e => e.type === "tool_execution_end" && e.toolName === "write" && e.parentToolCallId).length, scenario === "repair" || scenario === "shell-mutation" ? 2 : 1);
@@ -1511,6 +1520,7 @@ test("RPC streams genuine public answer snapshots and live Bash output through t
   const env = { ...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"), PI_OFFLINE: "1", PI_TELEMETRY: "0",
     PI_ORCHESTRATOR_LANG: "en", ORCHESTRATOR_TEST: "live-run" };
   const { promptAndSettle, events, command } = startRpc(t, cwd, env, [
+    "--orchestrator-stream", "off",
     "-na", "-ne", "-ns", "-np", "-nc", "--no-mcp", "--no-session", "-e", root, "-e", join(root, "test/models.ts"),
     "--model", "orchestrator", "--orchestrator-planner", "fixture-p/p", "--orchestrator-executor", "fixture-e/e",
   ]);
@@ -1551,13 +1561,21 @@ test("RPC continues an accepted engineering turn after reopen and isolates the f
   assert.equal(complete.at(-1).content[0].text, "SAVED_ANSWER");
   const accepted = modeReceipt(first.events)[0];
   assert.equal(accepted.status, "accepted");
+  const recorded = readFileSync(join(cwd, "project.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  const delivery = recorded.find(e => e.customType === "pi-orchestrator.delivery").data;
+  assert.equal(delivery.status, "streamed");
+  assert.equal(delivery.runId, first.events.find(e => e.message?.role === "toolResult").message.toolCallId);
+  const billed = recorded.reduce((total, e) => total + (e.type === "usage" ? e.usage.totalTokens :
+    e.message?.role === "assistant" ? e.message.usage.totalTokens : 0), 0);
+  assert.ok(billed > 0);
+  assert.equal(billed, delivery.planner.usage.totalTokens);
   const next = startRpc(t, cwd, { ...env, ORCHESTRATOR_REOPEN: "1" }, args);
   const restored = await next.promptAndSettle("PREVIOUS_BRANCH follow-up");
   assert.equal(restored.at(-1).content[0].text, "PREVIOUS_BRANCH restored.");
   const receipt = modeReceipt(next.events).at(-1);
   assert.equal(receipt.historyChange, "restore");
   assert.equal(receipt.totals.planner.calls, 2);
-  assert.equal(receipt.sessionTokens, accepted.sessionTokens + receipt.totals.planner.usage.totalTokens);
+  assert.equal(receipt.sessionTokens, accepted.sessionTokens + billed + receipt.totals.planner.usage.totalTokens);
   const { messages } = await next.command("get_fork_messages");
   const fork = await next.command("fork", { entryId: messages.find(m => m.text.includes("PREVIOUS_BRANCH")).entryId });
   assert.equal(fork.cancelled, false);
@@ -1565,5 +1583,199 @@ test("RPC continues an accepted engineering turn after reopen and isolates the f
   assert.equal(branch.at(-1).content[0].text, "Branch restored.");
   const forked = modeReceipt(next.events).at(-1);
   assert.equal(forked.historyChange, "branch");
-  assert.equal(forked.sessionTokens, accepted.sessionTokens + forked.totals.planner.usage.totalTokens);
+  assert.equal(forked.sessionTokens, accepted.sessionTokens + billed + forked.totals.planner.usage.totalTokens);
+});
+const isPublicDelta = event => event.type === "message_update" && event.assistantMessageEvent.type === "text_delta";
+const publicText = events => events.filter(isPublicDelta).map(event => event.assistantMessageEvent.delta).join("");
+
+function assertFinalStream(events, text) {
+  const receipt = events.findIndex(e => e.type === "message_end" && e.message.toolName === "orchestrate_run");
+  const first = events.findIndex(isPublicDelta);
+  const end = events.filter(e => e.type === "message_end" && e.message.role === "assistant" && e.message.content.some(b => b.type === "text"));
+  assert.ok(receipt >= 0 && first > receipt);
+  assert.equal(events[receipt].message.details.delivery, "pending");
+  assert.equal(end.length, 1);
+  assert.equal(end[0].message.stopReason, "stop");
+  assert.equal(events.filter(isPublicDelta).length > 1, true);
+  assert.equal(publicText(events), text);
+  assert.deepEqual(end[0].message.content, [{type: "text", text}]);
+  assert.equal(events.filter(e => e.assistantMessageEvent?.type === "text_start").length, 1);
+  assert.equal(events.filter(e => e.assistantMessageEvent?.type === "text_end").length, 1);
+  assert.doesNotMatch(JSON.stringify(events), /"answerPreview"|"streamingPreview"|PRIVATE_NOTE|PRIVATE_THINKING|UNVERIFIED/);
+}
+
+test("JSON streams an actual post-receipt reply by default and bills it once", t => {
+  const {args, cwd, env} = modeFixture(t, "public-direct");
+  const file = join(cwd, "session.jsonl");
+  args.splice(args.indexOf("--no-session"), 1, "--session", file);
+  const result = spawnSync("pi", [...args, "--mode", "json", "-p", "Explain recursion."], {
+    cwd, env, encoding: "utf8", timeout: 15000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const events = result.stdout.trim().split("\n").map(JSON.parse);
+  const detailed = "Recursion means a function calls itself.\nThe base case stops the recursion. 递归需要终止条件。";
+  assertFinalStream(events, detailed);
+  const entries = readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
+  const bill = entries.filter(e => e.customType === "pi-orchestrator.delivery").map(e => e.data);
+  assert.equal(bill.length, 1);
+  assert.equal(bill[0].status, "streamed");
+  assert.equal(bill[0].metric.textDeltas, events.filter(isPublicDelta).length);
+  assert.ok(Number.isFinite(bill[0].metric.firstTextMs));
+  assert.equal(bill[0].planner.calls, 1);
+  assert.ok(bill[0].planner.usage.totalTokens > 0);
+  const message = entries.findLast(e => e.message?.role === "assistant").message;
+  const added = entries.filter(e => e.type === "usage").reduce((total, e) => total + e.usage.totalTokens, 0);
+  assert.equal(message.usage.totalTokens + added, bill[0].planner.usage.totalTokens);
+  assert.equal(entries.filter(e => e.message?.content?.[0]?.text === detailed).length, 1);
+  assert.doesNotMatch(JSON.stringify(entries), /PRIVATE_THINKING/);
+});
+
+test("RPC streams only validated replies across direct, read-only, repair and blocked turns", async t => {
+  const {args, cwd, env, sample} = modeFixture(t, "public-success");
+  writeFileSync(sample, "TOOL_SECRET");
+  const {events, promptAndSettle, notifications, command} = startRpc(t, cwd, env, args);
+  const ask = async (question, expected) => {
+    const begin = events.length;
+    const first = waitForRpcEvent(notifications, isPublicDelta);
+    const turn = promptAndSettle(question);
+    const chunk = await first;
+    assert.ok(chunk.assistantMessageEvent.delta.length < expected.length);
+    assert.ok(!events.slice(begin).some(e => e.type === "agent_settled"));
+    await turn;
+    const trace = events.slice(begin);
+    assertFinalStream(trace, expected);
+    return modeReceipt(trace)[0];
+  };
+  const direct = await ask("Explain recursion.", "Recursion means a function calls itself.\nThe base case stops the recursion. 递归需要终止条件。");
+  assert.equal(direct.totals.executor.calls, 0);
+  await command("prompt", {message: "/orchestrator stats"});
+  assert.match(notice(events), /Planner.*2 calls/);
+  await command("prompt", {message: "/orchestrator status"});
+  assert.match(notice(events), /Reply streamed.*First text.*[0-9]+ text deltas/);
+  await command("prompt", {message: "/orchestrator audit"});
+  assert.match(notice(events), /Reply streamed.*First text.*[0-9]+ text deltas/);
+  const analysis = await ask("Read sample.txt.", "The entry point in sample.txt is main. It invokes the parser.");
+  assert.equal(analysis.historyChange, undefined);
+  assert.equal(analysis.totals.executor.calls, 0);
+  assert.ok(analysis.sessionTokens > direct.sessionTokens + analysis.totals.planner.usage.totalTokens);
+  const work = await ask("Delegate another inspection.", "Verified the entry point in sample.txt after a second check.");
+  assert.equal(work.status, "accepted");
+  assert.equal(work.repairRounds, 1);
+  assert.deepEqual(work.checks[0].evidence, ["E3"]);
+  const before = events.length;
+  const [,blocked] = await promptAndSettle("Delegate a blocked check.");
+  assert.match(blocked.content[0].text, /Not accepted.*Missing permission/);
+  assert.equal(events.slice(before).filter(isPublicDelta).length, 1);
+  assert.equal(modeReceipt(events).at(-1).delivery, undefined);
+  await ask("New question.", "This is a new question after the blocker.");
+});
+
+for (const reason of ["error", "tool", "length", "broken"]) {
+  test("RPC handles public reply " + reason + " without disclosing arguments, repeating text or replaying work", async t => {
+    const {args, cwd, env} = modeFixture(t, "public-" + reason);
+    const {events, promptAndSettle, command} = startRpc(t, cwd, env, args);
+    const [,answer] = await promptAndSettle("Explain recursion.");
+    if (reason === "error" || reason === "tool") {
+      assert.equal(answer.stopReason, "stop");
+      assert.equal(publicText(events), "A function may call itself.");
+    } else {
+      assert.equal(answer.stopReason, "error");
+      assert.deepEqual(answer.content, []);
+      assert.equal(publicText(events), "Unfinished body.");
+      assert.ok(!events.some(e => e.assistantMessageEvent?.type === "text_end"));
+    }
+    assert.doesNotMatch(JSON.stringify(events), /PRIVATE_ERROR|PRIVATE_ARGUMENT|unexpected.txt/);
+    assert.equal(existsSync(join(cwd, "unexpected.txt")), false);
+    assert.equal(modeReceipt(events).length, 1);
+    assert.doesNotMatch(JSON.stringify(await command("get_messages")), /Unfinished body/);
+    const [,next] = await promptAndSettle("Follow up.");
+    assert.equal(next.content[0].text, "Follow-up received exactly once.");
+  });
+}
+
+for (const reason of ["cancel", "steer", "stale", "timeout"]) {
+  test("RPC discards a streamed draft on " + reason + " and never persists it", async t => {
+    const {args, cwd, env, sample} = modeFixture(t, "public-" + reason, undefined, reason === "timeout" ? {deadlineSeconds: 1} : {});
+    const file = join(cwd, "session.jsonl");
+    args.splice(args.indexOf("--no-session"), 1, "--session", file);
+    writeFileSync(sample, "Original file.");
+    const {events, promptAndSettle, command, notifications} = startRpc(t, cwd, env, args);
+    const first = waitForRpcEvent(notifications, isPublicDelta);
+    const turn = promptAndSettle("Explain recursion.");
+    await first;
+    if (reason === "cancel") await command("abort");
+    else if (reason === "steer") await command("steer", {message: "Follow up."});
+    else if (reason === "stale") writeFileSync(sample, "File changed during delivery.");
+    const answers = await turn;
+    assert.deepEqual(answers[1].content, []);
+    if (reason === "stale") assert.match(answers[1].errorMessage, /file changed/);
+    if (reason === "cancel") assert.equal(answers[1].stopReason, "aborted");
+    if (reason === "timeout") assert.match(answers[1].errorMessage, /deadline expired during delivery/);
+    if (reason === "steer") assert.equal(answers.at(-1).content[0]?.text, "Follow-up received exactly once.");
+    assert.doesNotMatch(readFileSync(file, "utf8"), /Unfinished body|Partial about file/);
+    assert.doesNotMatch(JSON.stringify(await command("get_messages")), /Unfinished body|Partial about file/);
+    assert.equal(events.filter(e => e.type === "auto_retry_start").length, 0);
+  });
+}
+
+test("RPC retains reviewed work after mid-reply failure without repeating the write", async t => {
+  const {args, cwd, env, sample} = modeFixture(t, "public-work-broken");
+  const {events, promptAndSettle, command} = startRpc(t, cwd, env, args);
+  const [,first] = await promptAndSettle("Write OK to sample.txt and verify it.");
+  assert.equal(modeReceipt(events)[0].status, "accepted");
+  assert.equal(first.stopReason, "error");
+  assert.deepEqual(first.content, []);
+  assert.equal(readFileSync(sample, "utf8"), "OK");
+  assert.equal(publicText(events), "Unfinished work reply.");
+  await command("prompt", {message: "/orchestrator audit"});
+  assert.match(notice(events), /Accepted.*Draft discarded.*sample.txt/s);
+  assert.doesNotMatch(JSON.stringify(await command("get_messages")), /Unfinished work reply|PRIVATE_ERROR/);
+  const [,next] = await promptAndSettle("Did the change go through?");
+  assert.equal(next.content[0].text, "The previous change was verified once.");
+  assert.equal(modeReceipt(events).flatMap(d => d.operations).filter(op => op.tool === "write").length, 1);
+  assert.equal(modeReceipt(events).at(-1).totals.executor.calls, 0);
+  assert.ok(!events.some(e => e.type === "auto_retry_start"));
+});
+
+test("RPC changes the persistent streaming preference and honors process overrides", async t => {
+  const {args, cwd, env, path} = modeFixture(t, "public-off");
+  const {command, events, promptAndSettle} = startRpc(t, cwd, env, args);
+  const set = async value => {
+    await command("prompt", {message: "/orchestrator config stream " + value});
+    return JSON.parse(readFileSync(path, "utf8")).streamFinal;
+  };
+  assert.equal(await set("off"), false);
+  const [,one] = await promptAndSettle("First.");
+  assert.equal(one.content[0].text, "A function may call itself.");
+  assert.equal(modeReceipt(events)[0].delivery, undefined);
+  assert.equal(await set("on"), true);
+  const start = events.length;
+  const [,second] = await promptAndSettle("Second.");
+  assert.match(second.content[0].text, /base case/);
+  assertFinalStream(events.slice(start), second.content[0].text);
+  const other = startRpc(t, cwd, env, [...args, "--orchestrator-stream", "off"]);
+  await other.promptAndSettle("First.");
+  assert.equal(modeReceipt(other.events)[0].delivery, undefined);
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).streamFinal, true);
+});
+test("Pi terminal paints the beginning of an assistant reply and discards the draft on Escape", t => {
+  if (spawnSync("expect", ["-v"]).error?.code === "ENOENT") return t.skip("requires Expect for a pseudo-terminal");
+  const {cwd, env} = modeFixture(t, "public-cancel");
+  const run = spawnSync("expect", [join(root, "test/interactive-stream.exp"), root], {
+    cwd, encoding: "utf8", timeout: 22000, env: {...env, TERM: "xterm-256color"},
+  });
+  assert.equal(run.status, 0, run.stderr || run.error?.message);
+  const saved = readFileSync(join(cwd, "stream.jsonl"), "utf8");
+  assert.doesNotMatch(saved, /Unfinished body/);
+  assert.equal(saved.trim().split("\n").map(JSON.parse).find(e => e.customType === "pi-orchestrator.delivery").data.status, "interrupted");
+});
+test("plain print mode consumes the complete control answer without a hidden extra request", t => {
+  const {args, cwd, env} = modeFixture(t, "public-direct");
+  const file = join(cwd, "print.jsonl");
+  args.splice(args.indexOf("--no-session"), 1, "--session", file);
+  const run = spawnSync("pi", [...args, "-p", "Question."], {cwd, env, encoding: "utf8", timeout: 12000});
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "A function may call itself.");
+  const session = readFileSync(file, "utf8");
+  assert.doesNotMatch(session, /pi-orchestrator\.delivery|orchestrator-reply/);
 });

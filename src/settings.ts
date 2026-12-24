@@ -4,13 +4,14 @@ export const executionModes = ["auto", "ask", "plan"] as const;
 export type ExecutionMode = typeof executionModes[number];
 export type StoredSettings = {
   version: 1; maxRepairRounds: number; deadlineSeconds: number; locale: LocaleSetting; executionMode: ExecutionMode;
+  streamFinal: boolean;
 };
 export type SettingsPatch = Partial<Omit<StoredSettings, "version">>;
 export const SETTINGS_BOUNDS = { maxRepairRounds: [0, 5], deadlineSeconds: [0, 3600] } as const;
 /** `deadlineSeconds: 0` means no task-level timeout; any positive value keeps the timer. */
 export const UNLIMITED_DEADLINE = 0;
 export const defaults: StoredSettings = {
-  version: 1, maxRepairRounds: 3, deadlineSeconds: UNLIMITED_DEADLINE, locale: "en", executionMode: "auto",
+  version: 1, maxRepairRounds: 3, deadlineSeconds: UNLIMITED_DEADLINE, locale: "en", executionMode: "auto", streamFinal: true,
 };
 
 export function parseExecutionMode(value: unknown, lang?: Language): ExecutionMode {
@@ -19,7 +20,14 @@ export function parseExecutionMode(value: unknown, lang?: Language): ExecutionMo
   return mode;
 }
 
-export function validateSettings(profile: { maxRepairRounds: number; deadlineSeconds: number; locale?: unknown; executionMode?: unknown }, lang?: Language) {
+export function parseStreamMode(value: unknown, lang?: Language): boolean {
+  if (value === "on" || value === "off") return value === "on";
+  throw new Error(t(lang).ext.invalidStream);
+}
+
+export function validateSettings(profile: {
+  maxRepairRounds: number; deadlineSeconds: number; locale?: unknown; executionMode?: unknown; streamFinal?: unknown;
+}, lang?: Language) {
   const m = t(lang);
   for (const [key, [min, max]] of Object.entries(SETTINGS_BOUNDS) as Array<["maxRepairRounds" | "deadlineSeconds", readonly [number, number]]>) {
     if (!Number.isInteger(profile[key]) || profile[key] < min || profile[key] > max) {
@@ -29,6 +37,7 @@ export function validateSettings(profile: { maxRepairRounds: number; deadlineSec
   if (profile.locale !== undefined && !isLocaleSetting(profile.locale)) {
     throw new Error(m.profile.invalidLocale(profile.locale));
   }
+  if (profile.streamFinal !== undefined && typeof profile.streamFinal !== "boolean") throw new Error(m.ext.invalidStream);
   if (profile.executionMode !== undefined) parseExecutionMode(profile.executionMode, lang);
 }
 
@@ -52,6 +61,10 @@ export function parseConfigArgs(tokens: string[]): SettingsPatch | undefined {
     const key = tokens[i];
     const raw = tokens[i + 1];
     if (raw === undefined) throw new Error(m.ext.configUsage);
+    if (key === "stream") {
+      patch.streamFinal = parseStreamMode(raw);
+      continue;
+    }
     if (key === "mode") {
       patch.executionMode = parseExecutionMode(raw);
       continue;

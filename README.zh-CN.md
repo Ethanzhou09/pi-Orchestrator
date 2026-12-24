@@ -134,7 +134,9 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 
 折叠视图显示当前角色与模型、近期阶段、工具、并发读取进度、用量及滚动的命令输出。读取、搜索和文件修改显示活动与字符数，不回显源码。Bash、构建、测试、自定义及 MCP 工具通过 Pi 上报进度时，卡片会刷新经过清理的日志末尾。工具没有中间输出时仍显示耗时。
 
-普通问答和只读分析可在卡片中显示**生成中的正文预览**。模型需要增量发送工具参数，依次给出证据、`preview: true` 和公开正文。旧协议或一次性返回参数的模型仍能正常交付。卡片隐藏模型私有文本、推理和验收草稿。Pi 在校验完成后交付一次正式答复。工程任务只有通过验收才能报告为已接受。
+**终端交互、JSON 和 RPC 默认开启正式正文流式输出。** 普通问答和只读分析通过校验、工程任务通过验收后，规划者会再发起一次不带工具的请求。Pi 在同一条 assistant 消息中逐段显示模型刚生成的文字。卡片隐藏规划草稿、私有推理和验收草稿。只返回整段正文的模型仍只显示一次。
+
+额外请求会增加用量，首段正文也可能更晚出现。规划者按要求保留核验过的结论和限制，生成后的措辞不再进行第二次验收。若要逐字交付已核验的回答，可执行 `/orchestrator config stream off`，或用 `--orchestrator-stream off` 只关闭当前进程的正文流式输出。关闭后，直接回答仍可在卡片中显示标明状态的临时预览。纯文本 `pi -p`、仅交付计划和未完成任务都不会增加请求。脚本需要读取实时正文时可用 `pi --mode json --model orchestrator -p "介绍这个项目"`。
 
 按 `Ctrl+O` 展开完整时间线、返工原因、写入的文件、工具耗时、逐项验收和分角色上下文。每个角色可查看最近一次请求的输入、输出及输入缓存命中率。请求尚未返回时标明估算。分支累计包括已有有效任务记录和本次编排的用量。阶段耗时只计算一次并发读取的重叠时间。
 
@@ -160,6 +162,7 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 | `/orchestrator swap` | 互换已保存的规划与执行模型。临时启动参数在当前进程继续生效，不会写入保存的组合 |
 | `/orchestrator config` | 交互式设置执行模式、语言、返工上限或时限 |
 | `/orchestrator config mode <auto\|ask\|plan>` | 保存后续任务的执行模式，可与其他行内设置组合 |
+| `/orchestrator config stream <on\|off>` | 开启或关闭负责生成正式正文的额外规划者请求。用 `/orchestrator status` 查看当前设置 |
 | `/orchestrator config repair <n> timeout <s> lang <l>` | 行内直接更新最大返工次数、超时秒数（`0` 关闭时限）或界面语言 |
 
 子命令和可用模型支持 Tab 补全。命令输入完整后，按一次 Enter 即可提交。`help`、`status`、`audit` 和 `stats` 都在本地运行，不调用模型。
@@ -180,7 +183,7 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 pi --model orchestrator --orchestrator-mode plan -p "修复 paginate.ts 处理空列表的问题并运行测试"
 ```
 
-Print 和 JSON 模式无法弹窗确认，`ask` 会直接返回计划，执行者不会启动。命令正常退出可能只表示计划已交付，自动化脚本应检查最终记录的 `status`。
+Print 和 JSON 模式无法弹窗确认，`ask` 会直接返回计划，执行者不会启动。命令正常退出可能只表示计划已交付，自动化脚本应检查最终记录的 `status`。JSON 模式还要检查最后一条 assistant 消息的 `stopReason`。即使退出码为 0，Pi 也可能在事件流中报告配置错误。
 
 保存组合后，可以直接通过 `--model orchestrator` 以非交互模式运行：
 
@@ -201,7 +204,9 @@ pi --model orchestrator \
 
 **JSON 与 RPC 客户端。** 每条 `tool_execution_update.partialResult.details` 都是当时的进度快照。筛选 `toolName === "orchestrate_run"`，用每条新快照替换旧快照。聊天正文只保留最终 assistant 消息。
 
-- `modelState` 包含阶段、计时起点以及可选的字符数或工具名。`answerPreview` 和 `toolProgress.output` 是临时滚动内容。`streamingPreview` 兼容旧客户端，仅在校验完成后出现。错误、取消或转向可使预览失效。`pi -p` 只打印最终答复。
+- `modelState` 包含阶段、计时起点以及可选的字符数或工具名。`toolProgress.output` 是滚动日志。关闭正文流式输出时，`answerPreview` 和 `streamingPreview` 仅用于卡片预览。
+- 正文从 `message_update.assistantMessageEvent` 中的 `text_delta` 事件读取，逐段追加 `delta`。收到 `message_end` 且 `stopReason: "stop"` 时，用最终消息**替换**当前正文。收到 `error` 或 `aborted` 时丢弃本次草稿。用户已经看到的片段无法撤回。首段出现前遇到普通供应商故障会回退到核验过的回答，正文开始后不会重试或再发一份。
+- 工具回执的 `details.delivery: "pending"` 表示生成正文时这条回执已经写入，其中的文字可用于回退。会话条目 `pi-orchestrator.delivery` 另存交付状态、供应商上报的用量、可用时的首段耗时和原生增量数。状态、审计与统计命令按当前分支的任务 ID 合并记录。用 `/orchestrator status` 或 `/orchestrator audit` 查看正文耗时、首段等待和实际增量数。
 - `contexts.planner` 和 `contexts.executor` 分别提供占用量 `tokens`、窗口 `window`、可选的估算标记 `estimated`、最近请求 `request` 和裁剪原因 `reduction`。`sessionTokens` 表示当前分支累计。`historyChange` 说明重建原因。`summarizing` 和 `recovery` 表示正在生成摘要或恢复。最终 `callMetrics` 包含摘要调用。
 
 - `executionMode` 记录生效模式。等待确认时的进度包含 `approvalStartedAt`。RPC 客户端会收到方法为 `confirm` 的 `extension_ui_request`。要执行，回复 `{"type":"extension_ui_response","id":"<请求 ID>","confirmed":true}`。拒绝或取消确认只保留计划。未设时限时会等到收到响应或任务中断，无法处理确认的客户端可使用 `plan`。
@@ -221,6 +226,7 @@ pi --model orchestrator \
 {
   "version": 1,
   "executionMode": "auto",
+  "streamFinal": true,
   "planner": {
     "provider": "anthropic",
     "id": "claude-opus-4-6",
@@ -241,6 +247,7 @@ pi --model orchestrator \
 | --- | --- | --- | --- |
 | `planner` / `executor` | `{ provider, id, thinkingLevel }` | — | 实体模型引用与推理级别（复用 Pi 已有凭证） |
 | `executionMode` | `"auto"` \| `"ask"` \| `"plan"` | `"auto"` | 自动执行、确认后执行或仅看计划 |
+| `streamFinal` | 布尔值 | `true` | 在支持的模式中额外调用一次规划者，流式生成正式正文。旧配置默认开启。 |
 | `maxRepairRounds` | 整数 `0–5` | `3` | 验收返回 `revise` 后的最大返工轮次 |
 | `deadlineSeconds` | 整数 `0` 或 `1–3600` | `0` | 单次编排任务的超时时间（秒）。`0` 表示不限时，探索性长任务会一直运行到完成、手动取消或转向 |
 | `locale` | `"en" \| "zh" \| "auto"` | `"en"` | 界面显示语言（`"auto"` 跟随系统环境；也可用 `PI_ORCHESTRATOR_LANG=zh\|en` 单次覆盖） |
@@ -252,7 +259,7 @@ pi --model orchestrator \
 | 触发条件 | `main` 的默认行为 | 设置位置 |
 | --- | --- | --- |
 | 验收返回 `revise` | 执行者针对未通过的条件返工并重新提交。最多返工 3 轮，加上首次验收，共最多验收 4 次。 | `orchestrator.json` 中的 `maxRepairRounds` |
-| 模型请求遇到临时错误，如 HTTP 429 | 对该次请求最多重试 2 次，连同首次请求共最多尝试 3 次。 | Pi 的 `settings.json` 中的 `retry.provider.maxRetries`。将 `retry.enabled` 设为 `false` 可关闭这类重试。 |
+| 规划、执行或验收请求遇到临时错误，如 HTTP 429 | 对该次请求最多重试 2 次，连同首次请求共最多尝试 3 次。 | Pi 的 `settings.json` 中的 `retry.provider.maxRetries`。将 `retry.enabled` 设为 `false` 可关闭这类重试。 |
 
 工作流会显示重试前的等待时间。如果服务端指定的 `Retry-After` 超过配置的 `retry.provider.maxRetryDelayMs` 上限，本次请求会报错结束。
 
@@ -320,13 +327,19 @@ sequenceDiagram
     end
 
     O-->>A: 终态结果 (answered | planned | accepted | partial | steered)
-    A-->>P: 仅在本地流式发出一条公开 assistant 正文
-    P-->>U: 交付最终回复
+    alt 开启正文流式输出，且直接回答通过校验或工程任务通过验收
+        A->>PL: 公开对话和核验过的回答，禁用所有工具
+        PL-->>A: 真实正文增量
+        A-->>P: 收到一段就转发一段
+    else 其他结果或纯文本打印
+        A-->>P: 一次交付核验后的结果
+    end
+    P-->>U: 同一条 assistant 回复
 ```
 
 ### 核心设计要点
 
-1. **公开交付。** `orchestrate_run` 持有工具执行上下文，运行期间通过进度通道展示实际增量。本地适配器在工具结束后交付一次正式正文。Pi 自身的 `reason === "direct"` 压缩请求在 `auto` 模式使用执行者，在 `ask` 和 `plan` 模式使用规划者。
+1. **公开交付。** `orchestrate_run` 负责实时进度，完成校验后授权本地适配器在下一条 assistant 消息里生成流式正文。该请求不带角色内部记录，也无法调用工具。Pi 自身的 `reason === "direct"` 压缩请求在 `auto` 模式使用执行者，在 `ask` 和 `plan` 模式使用规划者。
 2. **阶段权限。** TypeBox 校验 `answer_directly`、`submit_plan`、`submit_work`、`finish_review`。每个阶段只开放相应的完成工具。
 3. **证据核验。** 明确写入会推进修订版本。Shell 和其他可能修改工作区的工具使用工作区指纹。副作用未知时，历史证据失效。验收引用的每条证据都须成功且属于当前修订。改动后还需一次未改变最终版本的检查，并核对必跑命令。
 4. **用量统计。** 前缀改变时，仅在重放副本中使受影响的历史用量失效。原始用量、费用与缓存统计保留在任务账本中。实际发出的请求中完整可见的结果才算作完整证据。
@@ -354,6 +367,7 @@ sequenceDiagram
 | [`src/stage-runner.ts`](src/stage-runner.ts) | 单个阶段内的模型与工具调用、私有对话记录和完成条件校验 |
 | [`src/stage-loop-guard.ts`](src/stage-loop-guard.ts) | 识别重复读取、重复恢复查询和交替失败 |
 | [`src/model-call.ts`](src/model-call.ts) | 通过 Pi 注册表调用模型及生成摘要，记录重试、用量和耗时 |
+| [`src/delivery.ts`](src/delivery.ts) | 无工具的规划者请求、文件版本复核、正文增量和交付用量统计 |
 | [`src/live-stream.ts`](src/live-stream.ts) | 公开正文预览、模型活动计数和工具输出节流 |
 | [`src/workflow-state.ts`](src/workflow-state.ts) | 纯净工作流状态类型、`Usage` 与输入缓存命中率汇总（`summarizeInputCacheHit` / `summarizeTotalsCacheHit`）、`SteerAbortError` 与确定性阶段进度条状态解析 |
 | [`src/criteria.ts`](src/criteria.ts) | 轻量级验收条件匹配（`findCriterionCheck`）、关键词提取与“通过态/证据引用”分离解析 |
@@ -386,10 +400,11 @@ npm test
 npm run benchmark
 ```
 
-离线基准测量大小窗口下的编排、进度消息序列化、工作区指纹、展开视图重绘和长会话追问。测试和基准均无需 API 密钥。[查看测量方法和示例结果](docs/orchestrator/verification.md)
+离线基准测量大小窗口下的编排、进度消息序列化、最多一万段正文的转发、工作区指纹、展开视图重绘和长会话追问。测试和基准均无需 API 密钥。[查看测量方法和示例结果](docs/orchestrator/verification.md)
 
 回归测试覆盖以下场景。
 
+- `test/delivery.test.mjs` 要求客户端先收到第一段，模型才允许继续生成。集成测试覆盖终端、JSON、RPC、纯文本打印、中断、计量和会话恢复。
 - `test/runtime.test.mjs` 检查发送前的 SDK 请求参数、恢复防重放、增量正文与工具输出、连续十轮工程任务、Pi 摘要及会话重建。基准测试包含十万次连续工具更新。
 - 长任务回归：重复失败与正常探索、文件写入后转向、原始上下文有界保留及淘汰证据的重读、精确命令验收
 - 单元测试（`test/unit.test.mjs`）：阶段状态流转、验收条件匹配与修订版本校验、`EvidenceLedger` 写入/抛异常/熔断态变更判定、并发读取与结果顺序、大段重复读取折叠、支持取消的 Git 根目录与非 Git 指纹、临时错误重试、格式化辅助及输入缓存命中率计算

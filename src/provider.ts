@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   createAssistantMessageEventStream, createProvider, getCurrentTools,
-  type Api, type AssistantMessage, type Model, type ProviderStreams,
+  type Api, type AssistantMessage, type Model, type ProviderStreams, type Usage,
 } from "@earendil-works/pi-ai";
 import { t } from "./i18n.ts";
 import { DISPATCH, ENTRY, LEGACY_MODEL, LEGACY_PROVIDER } from "./profile.ts";
@@ -12,14 +12,20 @@ export { RUN_TOOL, type TaskSnapshot as Snapshot } from "./task-input.ts";
 
 export type ModelLimits = {contextWindow: number; maxTokens: number};
 
-export function localProvider(pending: Map<string, TaskSnapshot>, limits: ModelLimits) {
+export type PublicReply = {
+  status: "answered" | "accepted";
+  fallback: string;
+  generate: (emit: (delta: string) => void, signal?: AbortSignal) => Promise<{ text: string; error?: string; usage?: Usage }>;
+};
+
+export function localProvider(pending: Map<string, TaskSnapshot>, limits: ModelLimits, replies = new Map<string, PublicReply>()) {
   const stream: ProviderStreams["streamSimple"] = (model, context, options) => {
     const out = createAssistantMessageEventStream();
     const msg: AssistantMessage = {
       role: "assistant", api: model.api, provider: model.provider, model: model.id,
       content: [], stopReason: "pending", timestamp: Date.now(), usage: emptyUsage(),
     };
-    queueMicrotask(() => {
+    queueMicrotask(async () => {
       try {
         options?.signal?.throwIfAborted();
         const messages = context.messages.filter(m => m.role !== "system");
@@ -36,11 +42,30 @@ export function localProvider(pending: Map<string, TaskSnapshot>, limits: ModelL
           // Pi can omit tool metadata from a model context. If it is present, reject contradictory receipts.
           const details = last.details as FinishedDetails | undefined;
           if (details != null && !usableReceipt(details)) throw new Error(t().provider.invalidResult);
-          msg.content.push({type: "text", text: ""});
-          out.push({type: "text_start", contentIndex: 0, partial: structuredClone(msg)});
-          msg.content[0] = {type: "text", text};
-          out.push({type: "text_delta", contentIndex: 0, delta: text, partial: msg});
-          out.push({type: "text_end", contentIndex: 0, content: text, partial: msg});
+          const reply = replies.get(call.id);
+          replies.delete(call.id);
+          let body = "";
+          const partial = (): AssistantMessage => ({ ...msg, content: [{ type: "text", text: body }] });
+          const emit = (delta: string) => {
+            if (!delta) return;
+            options?.signal?.throwIfAborted();
+            if (!body) out.push({ type: "text_start", contentIndex: 0, partial: partial() });
+            body += delta;
+            out.push({ type: "text_delta", contentIndex: 0, delta, partial: partial() });
+          };
+          if (reply) {
+            if (text !== reply.fallback || (details && details.status !== reply.status)) {
+              throw new Error(t().provider.invalidResult);
+            }
+            const result = await reply.generate(emit, options?.signal);
+            if (result.usage) msg.usage = result.usage;
+            options?.signal?.throwIfAborted();
+            if (result.error) throw new Error(result.error);
+            if (!body) emit(result.text);
+            if (!body.trim() || body !== result.text) throw new Error(t().provider.interrupted);
+          } else emit(text);
+          out.push({ type: "text_end", contentIndex: 0, content: body, partial: partial() });
+          msg.content = [{ type: "text", text: body }];
           msg.stopReason = "stop";
         } else {
           if (last?.role !== "user" || !getCurrentTools(context.messages).some(t => t.name === RUN_TOOL)) {
@@ -58,6 +83,8 @@ export function localProvider(pending: Map<string, TaskSnapshot>, limits: ModelL
         }
         out.push({type: "done", reason: msg.stopReason, message: msg});
       } catch (error) {
+        // Pi persists the final message even on error or cancellation, never its snapshots.
+        msg.content = [];
         msg.stopReason = options?.signal?.aborted ? "aborted" : "error";
         msg.errorMessage = error instanceof Error ? error.message : String(error);
         out.push({type: "error", reason: msg.stopReason, error: msg});

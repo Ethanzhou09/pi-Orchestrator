@@ -5,6 +5,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { streamPublicReply } from "../src/delivery.ts";
+import { localProvider } from "../src/provider.ts";
 import { toolUpdates } from "../src/live-stream.ts";
 import { PlannerThread } from "../src/planner-thread.ts";
 import { runTask } from "../src/run.ts";
@@ -240,3 +242,57 @@ function measureBurst() {
 }
 const bursts = Array.from({length: 6}, measureBurst).slice(1).sort((a, b) => a.ms - b.ms);
 console.log(JSON.stringify(bursts[2]));
+// In-memory model -> delivery -> Pi's assistant stream. No network, token delay, UI or JSON transport.
+async function measureReply(count) {
+  const planner = { ...model("planner"), contextWindow: 96000, maxTokens: 32000 };
+  const runId = "reply-benchmark", fallback = "Verified.";
+  const provider = "orchestrator";
+  const messages = [
+    {role: "assistant", provider, content: [{type: "toolCall", id: runId, name: "orchestrate_run", arguments: {runId}}]},
+    {role: "toolResult", toolCallId: runId, toolName: "orchestrate_run", content: [{type: "text", text: fallback}]},
+  ];
+  let generated = "", received = "", first, emitted = 0, done = false, record;
+  const partial = () => ({role: "assistant", provider: planner.provider, model: planner.id, api: planner.api,
+    stopReason: "pending", content: [{type: "text", text: generated}], timestamp: 0, usage: emptyUsage()});
+  const registry = {streamSimple: async function* () {
+    for (let i = 0; i < count; i++) {
+      const delta = i + " ";
+      generated += delta;
+      yield {type: "text_delta", delta, contentIndex: 0, partial: partial()};
+    }
+    done = true;
+    yield {type: "done", reason: "stop", message: {...partial(), stopReason: "stop"}};
+  }};
+  const generate = async emit => {
+    const reply = await streamPublicReply({registry, runId, cwd: process.cwd(), model: planner, thinking: "off",
+      snapshot, handoff: {reads: []}, fallback, status: "answered", signal: new AbortController().signal}, emit);
+    record = reply.record;
+    return reply;
+  };
+  const { contextWindow, maxTokens } = planner;
+  const local = localProvider(new Map(), { contextWindow, maxTokens }, new Map([[runId, {status: "answered", fallback, generate}]]));
+  const start = performance.now();
+  const out = local.streamSimple({provider, api: "pi-orchestrator-local", id: "dispatch"}, {messages});
+  for await (const event of out) {
+    if (event.type !== "text_delta") continue;
+    if (!emitted) {
+      first = performance.now() - start;
+      assert.equal(done, false);
+    }
+    received += event.delta;
+    emitted++;
+  }
+  const ms = performance.now() - start;
+  assert.equal(record.status, "streamed");
+  assert.equal(record.metric.textDeltas, count);
+  assert.equal(emitted, count);
+  assert.equal(received, generated);
+  assert.deepEqual((await out.result()).content, [{type: "text", text: received}]);
+  return {replyDeltas: emitted, chars: received.length, firstMs: +first.toFixed(3), ms: +ms.toFixed(2)};
+}
+await measureReply(500);
+for (const count of [1000, 10000]) {
+  const runs = [];
+  for (let i = 0; i < 5; i++) runs.push(await measureReply(count));
+  console.log(JSON.stringify(runs.sort((a, b) => a.ms - b.ms)[2]));
+}

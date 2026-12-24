@@ -127,7 +127,7 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
   let maySummarize = !!preparedTurn?.continued;
   const modelRequest: Omit<StageRequest, "sessionId" | "context" | "maxTokens"> = {
     registry: ctx.modelRegistry, model, role, stage: kind, thinking: thinkingLevel,
-    signal, window, hostOptions: runtime.hostStreamOptions, totals, publish: runtime.publish,
+    signal, window, hostOptions: runtime.hostStreamOptions, totals: totals[role], publish: runtime.publish,
     record: metric => runtime.recordMetric({ ...metric, callIndex: ++stageCallIndex }),
     onRetry: retrying => {
       runtime.progress(labels.retryProgress(phase, modelName(model), retrying.attempt, retrying.maxAttempts));
@@ -198,7 +198,7 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
           ...metric, estimatedInput: request.estimatedInput, contextWindow: window,
           maxTokens: request.maxTokens, reduction: request.reduction,
         }),
-        allowAnswer: kind === "plan" && !attemptedAction ? refs => {
+        allowAnswer: kind === "plan" && !profile.streamFinal && !attemptedAction ? refs => {
           try {
             ledger.validateDirectAnswer(refs, isReadAllowed, activePriorValidReadIds);
             return true;

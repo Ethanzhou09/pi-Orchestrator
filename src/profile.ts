@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { clampThinkingLevel, getSupportedThinkingLevels, type Api, type Model, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isLocaleSetting, resolveLanguage, t, type Language, type LocaleSetting } from "./i18n.ts";
-import { defaults, parseExecutionMode, validateSettings, type SettingsPatch, type StoredSettings } from "./settings.ts";
+import { defaults, parseExecutionMode, parseStreamMode, validateSettings, type SettingsPatch, type StoredSettings } from "./settings.ts";
 
 export { SETTINGS_BOUNDS, UNLIMITED_DEADLINE, defaults, validateSettings } from "./settings.ts";
 export type { SettingsPatch, StoredSettings } from "./settings.ts";
@@ -89,7 +89,7 @@ export async function loadStoredSettings(): Promise<StoredSettings & Partial<Rol
 }
 
 /** Load and validate the orchestrator profile without side effects on runtime locale. */
-export async function loadProfile(ctx: ExtensionContext, overrides: Partial<Record<Role | "mode", string>> = {}): Promise<Profile> {
+export async function loadProfile(ctx: ExtensionContext, overrides: Partial<Record<Role | "mode" | "stream", string>> = {}): Promise<Profile> {
   const data = await loadStoredSettings();
   const lang = resolveLanguage(isLocaleSetting(data.locale) ? data.locale : defaults.locale);
   validateSettings(data, lang);
@@ -106,7 +106,8 @@ export async function loadProfile(ctx: ExtensionContext, overrides: Partial<Reco
       throw new RoleSelectionError((error as Error).message, { cause: error });
     }
   }
-  return { ...data, executionMode, planner: resolve("planner"), executor: resolve("executor") };
+  const streamFinal = overrides.stream === undefined ? data.streamFinal : parseStreamMode(overrides.stream, lang);
+  return { ...data, executionMode, streamFinal, planner: resolve("planner"), executor: resolve("executor") };
 }
 
 async function updateStoredProfile(patch: Record<string, unknown>, lang?: Language): Promise<StoredSettings> {
@@ -129,9 +130,12 @@ async function updateStoredProfile(patch: Record<string, unknown>, lang?: Langua
   await mkdir(dir, { recursive: true });
   const tmp = path + "." + randomUUID();
   try {
-    // Existing v1 profiles opt in only when mode is explicitly saved.
-    const stored = settings.executionMode === undefined && patch.executionMode === undefined
-      ? { ...next, executionMode: undefined } : next;
+    // Leave implicit v1 defaults implicit when updating an unrelated setting.
+    const stored = {
+      ...next,
+      ...(settings.executionMode === undefined && patch.executionMode === undefined ? { executionMode: undefined } : {}),
+      ...(settings.streamFinal === undefined && patch.streamFinal === undefined ? { streamFinal: undefined } : {}),
+    };
     await writeFile(tmp, JSON.stringify(stored, null, 2) + "\n", { mode: 0o600 });
     await rename(tmp, path);
   } finally {
@@ -143,6 +147,7 @@ async function updateStoredProfile(patch: Record<string, unknown>, lang?: Langua
     deadlineSeconds: next.deadlineSeconds,
     locale: next.locale,
     executionMode: next.executionMode,
+    streamFinal: next.streamFinal,
   };
 }
 

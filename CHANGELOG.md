@@ -5,9 +5,12 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 ## [Unreleased]
 
 ### Added
-- Show live public answer previews when the Planner streams opted-in `answer_directly` arguments. Forward bounded, sanitized progress snapshots from Bash, test, build, custom and MCP tools. Keep a single validated assistant reply.
+- Stream one assistant reply in TUI, JSON and RPC by default. After a direct answer passes validation or engineering work passes review, a separate Planner request with no tools forwards the provider's actual text deltas. This adds a call and can increase cost and time to first text. Plain print, plans and incomplete work skip it.
+- Use `/orchestrator config stream off`, `--orchestrator-stream off` or `"streamFinal": false` to deliver the validated answer verbatim. This keeps the earlier optional `answer_directly` preview. Existing profiles default to on.
+- Track delivery status, first text latency, delta count and Planner usage on the current branch. Reuse the saved final reply on replay. Discard interrupted drafts and prevent retries after text starts. Check cited file versions before and after generation.
+- Forward bounded, sanitized progress snapshots from Bash, test, build, custom and MCP tools.
 - Show Planner and Executor context usage, estimates, last request input/output, branch totals and reasons for compaction or rebuilding in the workflow and `/orchestrator status`.
-- Exercise the public SDK payload before HTTP, ten engineering turns, streaming RPC and JSON, native summaries, and a 100,000-update benchmark.
+- Exercise the public SDK payload before HTTP, ten engineering turns, streaming RPC and JSON, native summaries, and benchmarks for 100,000 tool updates and 10,000 assistant deltas.
 - Inspect the most recent task with `/orchestrator audit` or earlier tasks with `audit 2` and higher numbers. See the original model pairing, mode, approval, acceptance evidence, required command outcomes, key workspace operations and blockers without calling a model.
 - Show first-pass acceptance, results after repairs, average time excluding approval waits and final command outcomes in `/orchestrator stats`.
 - Compare the original Planner and Executor combinations with `/orchestrator stats pairs`. Cost per accepted task includes unsuccessful delegated work and is shown only when pricing is complete.
