@@ -273,6 +273,23 @@ test("Pi terminal: select two roles, cancel edits and watch the workflow", t => 
   assert.equal(readFileSync(join(cwd, "sample.txt"), "utf8"), "OK");
 });
 
+test("Pi terminal shows safe live work and the transition from review to the native answer", t => {
+  if (spawnSync("expect", ["-v"]).error?.code === "ENOENT") return t.skip("requires Expect for a pseudo-terminal");
+  const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-progress-"));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  // Keep the recorder outside the project so shell verification sees a stable workspace.
+  const project = join(cwd, "project"), log = join(cwd, "progress.log");
+  mkdirSync(project);
+  const run = spawnSync("expect", [join(root, "test/interactive-progress.exp"), root, log], {
+    cwd: project, encoding: "utf8", timeout: 30000,
+    env: {...process.env, PI_CODING_AGENT_DIR: join(cwd, "config"), PI_OFFLINE: "1", PI_TELEMETRY: "0",
+      PI_ORCHESTRATOR_LANG: "zh", TERM: "xterm-256color", ORCHESTRATOR_TEST: "public-progress"},
+  });
+  assert.equal(run.status, 0, run.stderr || run.error?.message);
+  assert.doesNotMatch(readFileSync(log, "utf8"), /PRIVATE_|finish_review|submit_plan/);
+  assert.equal(readFileSync(join(project, "sample.ts"), "utf8"), "// PRIVATE_SOURCE\n".repeat(24));
+});
+
 test("Pi terminal restores historical models and usage after switching the active pairing", t => {
   if (spawnSync("expect", ["-v"]).error?.code === "ENOENT") return t.skip("requires Expect for a pseudo-terminal");
   const cwd = mkdtempSync(join(tmpdir(), "pi-orchestrator-history-"));
@@ -1545,9 +1562,16 @@ test("RPC streams genuine public answer snapshots and live Bash output through t
   assert.match(logs.at(-1).details.toolProgress.output, /PASS 42/);
   const bashEnd = events.findIndex(e => e.type === "tool_execution_end" && e.toolName === "bash");
   assert.ok(events.findIndex(e => e.partialResult === logs[0]) < bashEnd);
+  for (const stage of ["execute", "review"]) {
+    const next = events.slice(bashEnd + 1).map(e => e.partialResult?.details)
+      .find(d => d?.stage === stage && d.modelState?.phase === "waiting");
+    assert.equal(next.recentOutput.id, "E1");
+    assert.match(next.recentOutput.output, /Building now\nPASS 42/);
+    assert.equal(next.toolProgress, undefined);
+  }
   assert.deepEqual([...new Set(snapshots().map(p => p.details.stage))], ["plan", "execute", "review"]);
   const { messages } = await command("get_messages");
-  assert.doesNotMatch(JSON.stringify(messages), /answerPreview|toolProgress|streamingPreview/);
+  assert.doesNotMatch(JSON.stringify(messages), /answerPreview|toolProgress|streamingPreview|recentOutput/);
   assert.deepEqual(messages.filter(m => m.role === "assistant" && m.stopReason === "stop").map(m => m.content[0].text),
     [full, "Build checked."]);
 });
@@ -1644,6 +1668,12 @@ test("RPC streams only validated replies across direct, read-only, repair and bl
     await turn;
     const trace = events.slice(begin);
     assertFinalStream(trace, expected);
+    const status = trace.filter(e => e.method === "setStatus").map(e => e.statusText ?? "");
+    assert.ok(status.some(line => line.includes("Waiting for the Planner")));
+    assert.ok(status.some(line => line.includes("Planner is preparing")));
+    assert.ok(status.some(line => line.includes("Planner is writing")));
+    assert.doesNotMatch(status.at(-1), /Planner is|Checking cited files/);
+    if (question === "Read sample.txt.") assert.ok(status.includes("Checking cited files"));
     return modeReceipt(trace)[0];
   };
   const direct = await ask("Explain recursion.", "Recursion means a function calls itself.\nThe base case stops the recursion. 递归需要终止条件。");

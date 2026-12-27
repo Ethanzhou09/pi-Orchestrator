@@ -134,7 +134,9 @@ Run `/orchestrator` to configure both roles. Below 62 columns, the picker shows 
 
 ### Live Workflow &amp; Expanded Audit View
 
-The collapsed view shows the active role and model, recent stages, tools, slow batch progress, usage and rolling command output. Read, search and file edit updates show activity and sizes without echoing source text. Bash, build, test, custom and MCP tools can show a sanitized log tail when they send Pi progress updates. A silent tool still shows its elapsed time.
+The live card distinguishes preparation, execution and completion. While the model builds a tool call, you can see plan and review counts, or a filename and write size when available. These are provisional. A checkmark appears only after the tool returns. The card keeps the latest two or three operations visible as work moves into review. Parallel reads show up to three outstanding targets and the completed count.
+
+When Bash, a test runner or a custom or MCP tool sends Pi progress, the card shows the cleaned log tail. The last three lines remain visible during the next model request, up to 512 characters. Silent tools still show elapsed time. File reads, searches and edits never echo source text in the preview. The active row stays below long checklists in the expanded view.
 
 **The final answer streams by default** in the terminal, JSON and RPC modes. Once a direct answer passes validation or delegated work passes review, the Planner makes one extra request without tools. Pi displays its text as it arrives in one assistant message. The card keeps planning, reasoning and review drafts private. A provider that sends the whole answer at once still produces one update.
 
@@ -207,7 +209,9 @@ pi --model orchestrator \
 **JSON and RPC clients.** Each `tool_execution_update.partialResult.details` is a snapshot.
 Filter for `toolName === "orchestrate_run"`. Replace the previous snapshot on each event. Only the final assistant message belongs in the chat transcript.
 
-- `modelState` reports phase, elapsed-time origin and optional character count or tool name. `toolProgress.output` is a rolling log. With streaming off, `answerPreview` and `streamingPreview` are transient card updates.
+- `modelState` reports phase, start time and optional current block size, tool name and `toolIndex`. Interleaved calls keep separate counts. The optional `modelState.draft` holds counts such as `contentChars` or a filename. Check counts are provisional until validation. `batchProgress.pending` lists up to three outstanding reads.
+- `toolProgress.output` is the live log. `recentOutput` pairs the last operation ID with a short sanitized tail. Both are transient. With streaming off, `answerPreview` and `streamingPreview` are card updates only.
+- After the tool returns, the terminal working message and RPC `setStatus` distinguish file verification, waiting, reply preparation and writing. Only the native assistant text events carry the streamed answer.
 - For the reply, append each `message_update.assistantMessageEvent.delta` of type `text_delta`. On `message_end` with `stopReason: "stop"`, **replace** the live text with the final message. Discard the live text on `error` or `aborted`. Already displayed text cannot be recalled. An ordinary provider failure before any text falls back to the validated answer. Once output starts, there is no retry or second answer.
 - A tool receipt with `details.delivery: "pending"` predates the public request. Its text is the validated fallback. The session entry `pi-orchestrator.delivery` records the outcome, reported usage, time to first text and native delta count where available. Status, audit and stats join it to the same run on the current branch. Use `/orchestrator status` or `/orchestrator audit` to check delivery time, time to first text and the number of deltas.
 - `contexts.planner` and `contexts.executor` report `tokens`, `window`, optional `estimated`, latest `request` and a `reduction` reason. `sessionTokens` is cumulative for the branch. `historyChange` explains a rebuild. `summarizing` and `recovery` indicate summary work or a bounded continuation. The final `callMetrics` includes any summary attempt.
@@ -410,7 +414,7 @@ The suite includes these scenarios.
 
 - `test/installed.test.mjs` starts Pi from a managed Git checkout outside the development tree. It checks registration, streaming and token estimates with and without a separate SDK installation.
 - `test/delivery.test.mjs` blocks further generation until the client observes the first delta. Integration tests cover terminal, JSON, RPC and plain print, including interruption, usage and session recovery.
-- `test/runtime.test.mjs` checks SDK payloads before HTTP, recovery without action replay, incremental previews, live tool output, ten consecutive engineering turns, Pi summaries and branch restoration. The benchmark includes a burst of 100,000 tool updates.
+- `test/runtime.test.mjs` checks SDK payloads before HTTP, recovery without action replay, incremental previews, live tool output, ten consecutive engineering turns, Pi summaries and branch restoration. Separate benchmark runs simulate 100,000 tool updates and 100,000 fragments of a file write.
 - Long-run regressions: repeated failures versus productive exploration, steering after a file is written, bounded transcript retention and re-reading evicted evidence, and exact required-command verification
 - Unit tests (`test/unit.test.mjs`): stage-state transitions, criterion matching &amp; revision checks, `EvidenceLedger` mutation/throw/null-fingerprint soundness, concurrent reads with ordered results, large repeated-read folding, abortable Git-root &amp; non-Git fingerprinting, transient retry logic, format helpers, and input cache-hit calculations
 - Direct answers (`direct`, `direct-image`), read-only codebase analysis (`architecture`, `project-analysis`), clarification &amp; read/grep loop termination (`missing-file-clarify`, `read-loop`, `grep-loop`)

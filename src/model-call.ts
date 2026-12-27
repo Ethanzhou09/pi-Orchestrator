@@ -115,11 +115,17 @@ export async function requestStageModel(params: StageRequest) {
           onPayload: checkOutputLimit,
           onResponse: response => { httpResponse = response; },
         });
-        const update = params.onPublicEvent ?? modelUpdates(startedAt, params.publish, new Set(params.context.tools?.map(tool => tool.name)), params.allowAnswer);
-        result = await waitForResponse(source, signal, event => {
-          if (event.type !== "start" && event.type !== "done" && event.type !== "error") firstEventMs ??= elapsed();
-          update(event);
-        });
+        const activity = params.onPublicEvent ? undefined :
+          modelUpdates(startedAt, params.publish, new Set(params.context.tools?.map(tool => tool.name)), params.allowAnswer, signal);
+        const update = params.onPublicEvent ?? activity!;
+        try {
+          result = await waitForResponse(source, signal, event => {
+            if (event.type !== "start" && event.type !== "done" && event.type !== "error") firstEventMs ??= elapsed();
+            update(event);
+          });
+        } finally {
+          activity?.finish();
+        }
         return result;
       } finally {
         const durationMs = elapsed();

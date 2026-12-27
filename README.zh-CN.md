@@ -134,7 +134,9 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 
 ### 实时工作流与展开审计视图
 
-折叠视图显示当前角色与模型、近期阶段、工具、并发读取进度、用量及滚动的命令输出。读取、搜索和文件修改显示活动与字符数，不回显源码。Bash、构建、测试、自定义及 MCP 工具通过 Pi 上报进度时，卡片会刷新经过清理的日志末尾。工具没有中间输出时仍显示耗时。
+卡片会区分准备、执行和完成。模型还在生成工具调用时，可以看到拟定的步骤数、核对记录数，或即将写入的文件名和内容长度。准备阶段不代表工具已执行，验收结论以最终核验为准。折叠视图保留最近两到三次操作，并发读取时展示完成数和最多三个仍在等待的目标。
+
+Bash、构建、测试、自定义和 MCP 工具通过 Pi 上报进度时，卡片会滚动展示清理后的日志。工具结束后，最后三行会保留到下一次模型请求中，最多 512 个字符。静默工具仍显示耗时。读取、搜索和文件修改不会在预览中回显源码。展开长清单时，当前动作和日志位于最下方。
 
 **终端交互、JSON 和 RPC 默认开启正式正文流式输出。** 普通问答和只读分析通过校验、工程任务通过验收后，规划者会再发起一次不带工具的请求。Pi 在同一条 assistant 消息中逐段显示模型刚生成的文字。卡片隐藏规划草稿、私有推理和验收草稿。只返回整段正文的模型仍只显示一次。
 
@@ -206,7 +208,9 @@ pi --model orchestrator \
 
 **JSON 与 RPC 客户端。** 每条 `tool_execution_update.partialResult.details` 都是当时的进度快照。筛选 `toolName === "orchestrate_run"`，用每条新快照替换旧快照。聊天正文只保留最终 assistant 消息。
 
-- `modelState` 包含阶段、计时起点以及可选的字符数或工具名。`toolProgress.output` 是滚动日志。关闭正文流式输出时，`answerPreview` 和 `streamingPreview` 仅用于卡片预览。
+- `modelState` 包含阶段、计时起点以及可选的当前分块字符数、工具名和调用序号 `toolIndex`。交错返回的工具调用独立计数。`modelState.draft` 只含计数或文件名，其中 `contentChars` 统计已生成的内容长度，核对记录数不代表通过数。`batchProgress.pending` 最多列出三个尚未完成的读取目标。
+- `toolProgress.output` 是当前滚动日志，`recentOutput` 关联最近一次操作的 ID 和脱敏后的日志末尾。两者只用于过程展示。关闭正文流式输出时，`answerPreview` 和 `streamingPreview` 仅用于卡片预览。
+- 工具返回后，终端工作提示和 RPC 的 `setStatus` 会区分复核文件、等待响应、整理答复和生成正文。正式正文继续通过原生 assistant 文本事件交付。
 - 正文从 `message_update.assistantMessageEvent` 中的 `text_delta` 事件读取，逐段追加 `delta`。收到 `message_end` 且 `stopReason: "stop"` 时，用最终消息**替换**当前正文。收到 `error` 或 `aborted` 时丢弃本次草稿。用户已经看到的片段无法撤回。首段出现前遇到普通供应商故障会回退到核验过的回答，正文开始后不会重试或再发一份。
 - 工具回执的 `details.delivery: "pending"` 表示生成正文时这条回执已经写入，其中的文字可用于回退。会话条目 `pi-orchestrator.delivery` 另存交付状态、供应商上报的用量、可用时的首段耗时和原生增量数。状态、审计与统计命令按当前分支的任务 ID 合并记录。用 `/orchestrator status` 或 `/orchestrator audit` 查看正文耗时、首段等待和实际增量数。
 - `contexts.planner` 和 `contexts.executor` 分别提供占用量 `tokens`、窗口 `window`、可选的估算标记 `estimated`、最近请求 `request` 和裁剪原因 `reduction`。`sessionTokens` 表示当前分支累计。`historyChange` 说明重建原因。`summarizing` 和 `recovery` 表示正在生成摘要或恢复。最终 `callMetrics` 包含摘要调用。
@@ -409,7 +413,7 @@ npm run benchmark
 
 - `test/installed.test.mjs` 从开发仓库外的独立 Git 安装目录启动 Pi，分别在有无外部 SDK 文件时检查注册、正文流和预算估算。
 - `test/delivery.test.mjs` 要求客户端先收到第一段，模型才允许继续生成。集成测试覆盖终端、JSON、RPC、纯文本打印、中断、计量和会话恢复。
-- `test/runtime.test.mjs` 检查发送前的 SDK 请求参数、恢复防重放、增量正文与工具输出、连续十轮工程任务、Pi 摘要及会话重建。基准测试包含十万次连续工具更新。
+- `test/runtime.test.mjs` 检查发送前的 SDK 请求参数、恢复防重放、增量正文与工具输出、连续十轮工程任务、Pi 摘要及会话重建。基准测试分别模拟十万次连续工具更新和十万段写入增量。
 - 长任务回归：重复失败与正常探索、文件写入后转向、原始上下文有界保留及淘汰证据的重读、精确命令验收
 - 单元测试（`test/unit.test.mjs`）：阶段状态流转、验收条件匹配与修订版本校验、`EvidenceLedger` 写入/抛异常/熔断态变更判定、并发读取与结果顺序、大段重复读取折叠、支持取消的 Git 根目录与非 Git 指纹、临时错误重试、格式化辅助及输入缓存命中率计算
 - 直接问答（`direct`、`direct-image`）、只读源码/架构分析（`architecture`、`project-analysis`）、缺失文件澄清与读/搜循环收敛（`missing-file-clarify`、`read-loop`、`grep-loop`）

@@ -141,6 +141,7 @@ export type OrchestratorCommandDeps = {
   syncIdleStatus: (ctx: ExtensionContext, config?: Profile) => void;
   setLastConfig: (config: Profile) => void;
   getActivity: () => Activity | undefined;
+  getReplyStatus: () => string | undefined;
   getModeOverride: () => string | undefined;
   getStreamOverride: () => string | undefined;
   getRoleOverrides: () => string[];
@@ -229,7 +230,7 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
       const statusText = taskStatusLabel(details, m);
       const dur = details.durationMs !== undefined ? " · " + formatDuration(details.durationMs) : "";
       lines.push(m.ext.statusLastTask(statusText, dur));
-      if (details.delivery === "pending") lines.push("  " + m.ext.delivery.pending);
+      if (details.delivery === "pending") lines.push("  " + (deps.getReplyStatus() ?? m.ext.delivery.pending));
       if (details.status === "partial") lines.push(m.audit.hint);
       const interrupted = details.operations?.filter(op => op.state === "interrupted");
       if (interrupted?.length) lines.push(m.run.verifyInterrupted, ...interrupted.map(op => "  " + actionLabel(op)));

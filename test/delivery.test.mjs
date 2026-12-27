@@ -67,10 +67,11 @@ test("Pi never retries a public prefix because of a localized interruption messa
 test("the first native delta reaches Pi before the source can produce the rest, with immutable snapshots", {timeout: 4000}, async () => {
   const source = createAssistantMessageEventStream();
   const sent = [];
+  const progress = [];
   const forward = host(emit => streamPublicReply(request((model, ctx, options) => {
     sent.push({model, ctx, options});
     return source;
-  }), emit));
+  }, {onProgress: state => progress.push(state)}), emit));
   const outer = forward();
   const responses = [];
   const message = text => fauxAssistantMessage([fauxThinking("PRIVATE_RATIONALE"), fauxText(text)], {stopReason: "pending"});
@@ -91,6 +92,10 @@ test("the first native delta reaches Pi before the source can produce the rest, 
     }
   }
   assert.equal(sent.length, 1);
+  assert.deepEqual(progress.slice(0, 3), [
+    {phase: "waiting"}, {phase: "thinking", chars: "PRIVATE_RATIONALE".length}, {phase: "writing", chars: initialChunk.length},
+  ]);
+  assert.doesNotMatch(JSON.stringify(progress), /PRIVATE_RATIONALE|公开|Second paragraph/);
   assert.deepEqual(sent[0].ctx.tools, []);
   assert.equal(sent[0].model, planner);
   assert.equal(sent[0].options.maxRetries, 0);

@@ -1,0 +1,27 @@
+# Actual Pi TUI with automatic delivery. "PASS 42" is absent from the command label.
+set timeout 10
+set stty_init "rows 21 columns 58"
+log_user 0
+log_file -a [lindex $argv 1]
+proc see {pattern} {
+    expect {
+        -re $pattern {return}
+        timeout {puts stderr "Timed out waiting for $pattern"; exit 1}
+        eof {puts stderr "Pi exited while waiting for $pattern"; exit 1}
+    }
+}
+set root [lindex $argv 0]
+spawn -noecho pi -na -ne -ns -np -nc --no-mcp --no-session -e $root -e [file join $root test models.ts] --model orchestrator --orchestrator-planner fixture-p/p --orchestrator-executor fixture-e/e
+see {Orchestrator · p}
+send -- "Update sample.ts and run the check."
+after 80
+send -- "\r"
+see {正在拟定执行计划}
+see {准备写入 sample.ts}
+see {E1 write sample.ts}
+see {PASS 42}
+see {正在整理验收记录}
+see {已验收}
+see {规划者正在整理答复}
+see {检查完成，脚本成功退出。}
+send -- "\004"

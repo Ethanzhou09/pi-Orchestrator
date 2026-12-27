@@ -4,6 +4,7 @@ import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { Plan, Review } from "./contracts.ts";
 import type { CommandRequirement } from "./criteria.ts";
 import { waitForReadOnly } from "./deadline.ts";
+import { displayText } from "./diagnostics.ts";
 import {
   checkReview, commandChecks, commandDigest, formatEvidenceObservation, formatRequiredCommandEvidence, prioritizeReviewEvidence,
   validateDirectAnswerEvidence, type Evidence,
@@ -11,7 +12,7 @@ import {
 import { clip, clipOneLine } from "./format.ts";
 import { WRITE_TOOLS, describeToolCall, extractWriteTargetPath, isShellTool, targetArgument } from "./host-tools.ts";
 import { toolUpdates } from "./live-stream.ts";
-import type { BatchProgress, LiveActivity, Operation, Stage } from "./workflow-state.ts";
+import type { Activity, BatchProgress, LiveActivity, Operation, Stage } from "./workflow-state.ts";
 import { targetFileFingerprint, workspaceFingerprint, type WorkspaceFileCache } from "./workspace.ts";
 
 export { extractCriterionKeywords, findCriterionCheck } from "./criteria.ts";
@@ -124,7 +125,7 @@ type ToolExecutionOptions = {
 };
 
 type ToolOutcome = Awaited<ReturnType<ExtensionToolContext["executeTool"]>>;
-type HostResult = { outcome: ToolOutcome; error?: never } | { outcome?: never; error: Error };
+type HostResult = ({ outcome: ToolOutcome; error?: never } | { outcome?: never; error: Error }) & { preview?: string };
 
 export type RecordedResult = {
   content: (TextContent | ImageContent)[];
@@ -159,13 +160,14 @@ async function dispatch(
   ctx: ToolHost, call: ToolCall, signal: AbortSignal, publish?: ToolExecutionOptions["onProgress"],
 ): Promise<HostResult> {
   const updates = publish && toolUpdates(call.name, signal, publish);
+  let result: HostResult;
   try {
-    return { outcome: await ctx.executeTool(call.name, call.arguments, { signal, onUpdate: updates?.onUpdate }) };
+    result = { outcome: await ctx.executeTool(call.name, call.arguments, { signal, onUpdate: updates?.onUpdate }) };
   } catch (err) {
-    return { error: err instanceof Error ? err : new Error(String(err)) };
-  } finally {
-    updates?.finish();
+    result = { error: err instanceof Error ? err : new Error(String(err)) };
   }
+  result.preview = updates?.finish();
+  return result;
 }
 
 function successfulCommand(call: ToolCall, command: unknown, outcome?: ToolOutcome): boolean {
@@ -185,6 +187,7 @@ export class EvidenceLedger {
   readonly #workspaceCache: WorkspaceFileCache = new Map();
   #opsSnapshot?: readonly Operation[];
   #countsSnapshot?: readonly number[];
+  #recentOutput?: Activity["recentOutput"];
 
   constructor(startEvidenceId = 1) {
     this.#startEvidenceId = Number.isInteger(startEvidenceId) && startEvidenceId >= 1 ? startEvidenceId : 1;
@@ -213,6 +216,10 @@ export class EvidenceLedger {
 
   get operations(): readonly Operation[] {
     return this.#operations;
+  }
+
+  get recentOutput() {
+    return this.#recentOutput;
   }
 
   /** Keep the original audit log and ID sequence, but only pass verifiable file reads across an approval wait. */
@@ -340,6 +347,7 @@ export class EvidenceLedger {
       attemptedCommand: isShellTool(toolCall.name) && typeof command === "string" ? command : undefined,
       commandSucceeded: !isError && successfulCommand(toolCall, command, outcome),
     });
+    this.#recentOutput = host.preview ? { id: record.id, output: host.preview } : undefined;
     const envelopeOutput = folded
       ? `[Unchanged content already shown in ${readCheck.previousEvidenceId}]`
       : output;
@@ -454,30 +462,49 @@ export class EvidenceLedger {
     } = params;
     if (!toolCalls.length) return [];
 
-    const firstDesc = describeToolCall(toolCalls[0].name, toolCalls[0].arguments);
-    const labelBase = [toolCalls[0].name, firstDesc.target].filter(Boolean).join(" ");
     const total = toolCalls.length;
-    const label = total > 1 ? `${labelBase} (+${total - 1})` : labelBase;
-    let completed = 0;
-    let lastUpdate = Date.now();
-    onStart(label, firstDesc.detail, total > 1 ? { completed, total } : undefined);
-
-    const read = async (toolCall: ToolCall) => {
+    const pending = new Set(toolCalls.keys());
+    const describe = (index: number) => {
+      const call = toolCalls[index];
+      const { target, detail } = describeToolCall(call.name, call.arguments);
+      return { label: clipOneLine(displayText([call.name, target].filter(Boolean).join(" ")), 256), detail };
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let lastUpdate = 0;
+    const showPending = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      if (signal.aborted || !pending.size) return;
+      lastUpdate = Date.now();
+      const rows = [];
+      for (const index of pending) {
+        rows.push(describe(index));
+        if (rows.length === 3) break;
+      }
+      const batch = total > 1 ? { completed: total - pending.size, total, pending: rows.map(row => row.label) } : undefined;
+      onStart(rows[0].label, rows[0].detail, batch);
+    };
+    showPending();
+    const read = async (toolCall: ToolCall, index: number) => {
       signal.throwIfAborted();
       const start = performance.now();
-      const host = await dispatch(ctx, toolCall, signal, params.onProgress);
+      const host = await dispatch(ctx, toolCall, signal, params.onProgress && (change => {
+        const { label, detail } = describe(index);
+        params.onProgress?.({ operation: label, operationDetail: detail, ...change });
+      }));
       const durationMs = Math.round(performance.now() - start);
-      completed++;
-      const now = Date.now();
-      // Show progress on a slow batch without publishing every fast completion.
-      // Evidence IDs remain invisible until all results can be committed in order.
-      if (!signal.aborted && completed < total && now - lastUpdate >= 250) {
-        lastUpdate = now;
-        onStart(label, firstDesc.detail, { completed, total });
+      pending.delete(index);
+      // Report a fast burst followed by one slow read even if no other callbacks
+      // arrive. Only the display changes; commit evidence below in call order.
+      if (!signal.aborted && pending.size) {
+        const delay = 150 - (Date.now() - lastUpdate);
+        if (delay <= 0) showPending();
+        else timer ??= setTimeout(showPending, delay).unref();
       }
       return { host, durationMs };
     };
-    const rawResults = await waitForReadOnly(signal, () => Promise.all(toolCalls.map(read)));
+    const rawResults = await waitForReadOnly(signal, () => Promise.all(toolCalls.map(read)))
+      .finally(() => clearTimeout(timer));
     signal.throwIfAborted();
 
     return rawResults.map((raw, idx) => {

@@ -17,6 +17,8 @@ export type DeliveryRecord = {
   durationMs: number;
 };
 
+export type ReplyProgress = { phase: "checking" | "waiting" | "thinking" | "writing"; chars?: number };
+
 type Request = Pick<StageRequest, "registry" | "hostOptions"> & {
   runId: string;
   cwd: string;
@@ -27,6 +29,7 @@ type Request = Pick<StageRequest, "registry" | "hostOptions"> & {
   fallback: string;
   status: "answered" | "accepted";
   signal: AbortSignal;
+  onProgress?: (progress: ReplyProgress) => void;
 };
 
 function instructions(status: Request["status"]) {
@@ -54,6 +57,18 @@ export async function streamPublicReply(request: Request, emit: (delta: string) 
   let firstTextMs: number | undefined;
   let invalid = false;
   let changed = false;
+  let thinkingChars = 0;
+  let lastPhase: ReplyProgress["phase"] | undefined;
+  let lastUpdate = -Infinity;
+  // Only the indicator is throttled. Public text is forwarded immediately.
+  const progress = (phase: ReplyProgress["phase"], chars?: number) => {
+    if (!request.onProgress || signal.aborted) return;
+    const now = performance.now();
+    if (lastPhase === phase && now - lastUpdate < 200) return;
+    lastPhase = phase;
+    lastUpdate = now;
+    request.onProgress({ phase, ...(chars ? { chars } : {}) });
+  };
   const finish = (outcome: DeliveryRecord["status"], text = "") => {
     const record: DeliveryRecord = {
       runId, status: outcome, planner, metric, durationMs: Math.round(performance.now() - started),
@@ -65,6 +80,7 @@ export async function streamPublicReply(request: Request, emit: (delta: string) 
   const fresh = async () => {
     signal.throwIfAborted();
     if (!handoff.reads.length) return true;
+    progress("checking");
     const current = await currentPlanReadIds(handoff.reads, request.cwd, signal);
     changed = handoff.reads.some(read => !current.has(read.evidenceId));
     return !changed;
@@ -81,7 +97,7 @@ export async function streamPublicReply(request: Request, emit: (delta: string) 
       thinking: request.thinking, signal, sessionId, hostOptions, window: model.contextWindow,
       context: prepared.context, maxTokens: prepared.maxTokens,
       totals: planner,
-      publish() {}, onRetry() {},
+      publish() { progress("waiting"); }, onRetry() {},
       record: item => {
         metric = {
           ...item, delivery: true, textDeltas, firstTextMs, callIndex: 1, estimatedInput: prepared.estimatedInput,
@@ -90,6 +106,10 @@ export async function streamPublicReply(request: Request, emit: (delta: string) 
       },
       onPublicEvent(event) {
         if (event.type.startsWith("toolcall_")) invalid = true;
+        if (!invalid && !received && (event.type === "thinking_start" || event.type === "thinking_delta")) {
+          if (event.type === "thinking_delta") thinkingChars += event.delta.length;
+          progress("thinking", thinkingChars);
+        }
         if (event.type !== "text_delta" || !event.delta || invalid) return;
         const block = event.partial.content[event.contentIndex];
         if (block?.type !== "text" || event.partial.content.some(b => b.type === "toolCall")) {
@@ -100,6 +120,7 @@ export async function streamPublicReply(request: Request, emit: (delta: string) 
         textDeltas++;
         received += event.delta;
         emit(event.delta);
+        progress("writing", received.length);
       },
     });
     const body = response.content.filter(b => b.type === "text").map(b => b.text).join("");

@@ -5,6 +5,7 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Show live plan, edit and review counts, pending read targets, and recent actions in the workflow. Keep a short, sanitized tool log visible while the next model call runs. Indicate file checks, waiting, preparation and writing during the final reply in the terminal and RPC.
 - Stream one assistant reply in TUI, JSON and RPC by default. After a direct answer passes validation or engineering work passes review, a separate Planner request with no tools forwards the provider's actual text deltas. This adds a call and can increase cost and time to first text. Plain print, plans and incomplete work skip it.
 - Use `/orchestrator config stream off`, `--orchestrator-stream off` or `"streamFinal": false` to deliver the validated answer verbatim. This keeps the earlier optional `answer_directly` preview. Existing profiles default to on.
 - Track delivery status, first text latency, delta count and Planner usage on the current branch. Reuse the saved final reply on replay. Discard interrupted drafts and prevent retries after text starts. Check cited file versions before and after generation.

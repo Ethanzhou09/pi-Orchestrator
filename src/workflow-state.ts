@@ -14,7 +14,7 @@ import { executionModes, type ExecutionMode } from "./settings.ts";
 
 export type Stage = "plan" | "execute" | "review";
 export type Milestone = { stage: Stage; title: string; model: string; messages: string[]; startedAt?: number };
-export type BatchProgress = { completed: number; total: number };
+export type BatchProgress = { completed: number; total: number; pending?: string[] };
 export type Operation = {
   id: string; tool: string; target?: string; detail?: string; error: boolean; node: number;
   durationMs?: number; fingerprintMs?: number;
@@ -50,7 +50,15 @@ export type ContextStatus = {
 };
 export type RetryInfo = { attempt: number; maxAttempts: number; reason: string; retryAt?: number };
 export type ModelPhase = "waiting" | "thinking" | "generating";
-export type ModelState = { phase: ModelPhase; startedAt: number; chars?: number; tool?: string };
+/** Display metadata only. A pending call has not executed or passed validation. */
+export type ModelState = {
+  phase: ModelPhase; startedAt: number; chars?: number; tool?: string;
+  toolIndex?: number;
+  draft?: {
+    steps?: number; criteria?: number; checks?: number;
+    file?: string; contentChars?: number; edits?: number;
+  };
+};
 export const MAX_STREAM_PREVIEW_CHARS = 4000;
 export type UsageTotal = { calls: number; usage: Usage; unknownCost?: boolean };
 export type Totals = Record<Role, UsageTotal & { model: string }>;
@@ -125,6 +133,8 @@ export type Activity = ContextStatus & {
   /** Transient display only. Never used as tool evidence or a final reply. */
   answerPreview?: string;
   toolProgress?: { name: string; chars: number; output?: string };
+  /** Sanitized tail from the last completed tool's onUpdate. Never stored on an operation. */
+  recentOutput?: { id: string; output: string };
   /** A bounded preview of a fully completed, validated reply, never of draft stream events. */
   streamingPreview?: string;
 };

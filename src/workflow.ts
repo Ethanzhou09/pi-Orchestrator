@@ -17,11 +17,26 @@ function modelPhaseLabel(activity: Activity, m: ReturnType<typeof t>) {
   if (activity.summarizing) return m.workflow.summarizing;
   if (activity.streamingPreview) return m.workflow.modelReplyReady;
   if (activity.answerPreview) return m.workflow.answerPreview;
-  const { phase, chars, tool } = activity.modelState ?? {};
-  const suffix = (tool ? " · " + plain(tool) : "") + (chars ? " · " + m.workflow.streamed(chars) : "");
+  const { phase, chars, tool, toolIndex, draft } = activity.modelState ?? {};
+  const w = m.workflow;
+  if (tool && phase === "generating") {
+    const action = Object.hasOwn(w.preparing, tool) ? w.preparing[tool as keyof typeof w.preparing] : w.prepareTool(plain(tool));
+    const detail = [
+      draft?.steps && w.steps(draft.steps), draft?.criteria && w.criteriaCount(draft.criteria),
+      draft?.edits && w.edits(draft.edits), draft?.checks && w.checks(draft.checks),
+      draft?.contentChars !== undefined && w.streamed(draft.contentChars),
+    ].filter(Boolean);
+    // Don't count JSON scaffolding as file or reply text, then jump back to zero.
+    const hasBody = tool === "write" || tool === "submit_work" || tool === "finish_review" || tool === "answer_directly";
+    if ((!detail.length || draft?.edits) && !hasBody && chars) detail.push(w.streamed(chars));
+    if (toolIndex) detail.unshift(w.toolIndex(toolIndex));
+    return [action + (draft?.file ? " " + plain(draft.file) : ""), ...detail].join(" · ");
+  }
+  const review = activity.stage === "review" && activity.criteria?.length ? " · " + w.criteriaCount(activity.criteria.length) : "";
+  const suffix = review + (chars ? " · " + w.streamed(chars) : "");
   if (phase === "thinking") return m.workflow.modelThinking + suffix;
   if (phase === "generating") return m.workflow.modelGenerating + suffix;
-  return m.workflow.modelWaiting;
+  return m.workflow.modelWaiting + review;
 }
 
 function elapsedSuffix(startedAt?: number) {
@@ -74,19 +89,22 @@ export function performanceLines(details: FinishedDetails, m = t()): string[] {
 const MAX_COLLAPSED_PREVIEW_LINES = 12;
 const MAX_EXPANDED_PREVIEW_LINES = 32;
 
-function renderStreamingPreview(preview: string, expanded: boolean, width: number, theme: Theme, lines: string[]) {
+function renderStreamingPreview(preview: string, expanded: boolean, width: number, theme: Theme, lines: string[], log = false) {
   const innerWidth = Math.max(8, width - 6);
+  const maxLines = log ? (expanded ? 16 : 3) : (expanded ? MAX_EXPANDED_PREVIEW_LINES : MAX_COLLAPSED_PREVIEW_LINES);
   const visualLines: string[] = [];
-  for (const rawLine of preview.split(/\r?\n/)) {
+  const source = preview.split(/\r?\n/);
+  const tail = log ? source.filter(line => line.trim()).slice(-maxLines) : source;
+  for (const rawLine of tail) {
     const cleanLine = replaceControlCharacters(stripTerminalSequences(rawLine));
     if (!cleanLine) visualLines.push("");
+    else if (log && !expanded && tail.length > 1) visualLines.push(fitMiddle(cleanLine, innerWidth));
     else visualLines.push(...wrapTextWithAnsi(cleanLine, innerWidth));
   }
-  const maxLines = expanded ? MAX_EXPANDED_PREVIEW_LINES : MAX_COLLAPSED_PREVIEW_LINES;
   const clipped = visualLines.length > maxLines;
   const visible = clipped ? visualLines.slice(-maxLines) : visualLines;
   const gutter = theme.fg("borderMuted", "    │ ");
-  if (clipped) lines.push(truncateToWidth(gutter + theme.fg("dim", "…"), width, "…"));
+  if (clipped && !log) lines.push(truncateToWidth(gutter + theme.fg("dim", "…"), width, "…"));
   for (const line of visible) {
     lines.push(truncateToWidth(gutter + theme.fg("muted", line), width, "…"));
   }
@@ -191,7 +209,7 @@ function renderOperationLine(op: Operation, expanded: boolean, width: number, th
   if (op.state === "interrupted") {
     const label = t().run.actionInterrupted.trim();
     info = visibleWidth(label) + 16 <= room ? label : t().workflow.unknownOutcome;
-  } else if (op.exitCode) info = t().workflow.exitCode(op.exitCode);
+  } else if (op.exitCode !== undefined) info = t().workflow.exitCode(op.exitCode);
   else if (info && op.tool !== "read" && op.target && visibleWidth(info) + 16 > room) {
     info = room > 20 ? truncateToWidth(info, Math.floor(room / 2) - 1, "…") : "";
   }
@@ -321,8 +339,8 @@ function renderTimeline(
 ) {
   const running = details.status === "running";
   const timeline = details.timeline ?? [];
-  const first = expanded ? 0 : Math.max(0, timeline.length - 3);
-  if (first) pushWrapped(theme.fg("dim", m.workflow.earlierStages(first)));
+  const first = expanded ? 0 : Math.max(0, timeline.length - (running ? 1 : 3));
+  if (first && !running) pushWrapped(theme.fg("dim", m.workflow.earlierStages(first)));
   for (let index = first; index < timeline.length; index++) {
     const node = timeline[index];
     const current = index === timeline.length - 1;
@@ -338,7 +356,7 @@ function renderTimeline(
       ? (details.nodeOperationCounts[index] ?? 0) : operations?.length ?? countNodeOperations(details.operations, index);
     const count = opCount ? theme.fg("dim", " · " + m.workflow.toolCallsCount(opCount)) : "";
     const modelLabel = expanded ? theme.fg("dim", "  " + plain(node.model)) :
-      current && running ? theme.fg("dim", "  " + fitMiddle(shortModelId(node.model), Math.max(0, width - visibleWidth(node.title) - 6))) : "";
+      current && running ? theme.fg("dim", "  " + fitMiddle(shortModelId(node.model), width - 2)) : "";
     const color = current && running
       ? "accent"
       : current && details.status === "partial"
@@ -452,6 +470,54 @@ function renderFinishedStatus(
   pushWrapped(theme.fg(statusColor, label) + suffix);
 }
 
+// Keep the active row and log at the bottom, even below a long expanded checklist.
+function renderLiveActivity(
+  details: Activity, expanded: boolean, width: number, theme: Theme, m: ReturnType<typeof t>, lines: string[],
+) {
+  const pushWrapped = (text: string) => appendWrapped(lines, text, width);
+  const last = details.operations.at(-1);
+  // Keep the last actions in view during the next request, including the
+  // handoff to review. A running operation has its own active row below.
+  if (!expanded && !details.streamingPreview && !details.answerPreview) {
+    const end = details.operations.length - (last?.state === "running" ? 1 : 0);
+    const count = width < 48 || details.operation ? 2 : 3;
+    for (let i = Math.max(0, end - count); i < end; i++) {
+      lines.push(renderOperationLine(details.operations[i], false, width, theme));
+    }
+  }
+  if (details.recentOutput && last?.id === details.recentOutput.id) {
+    renderStreamingPreview(details.recentOutput.output, expanded, width, theme, lines, true);
+  }
+  if (details.approvalStartedAt !== undefined) {
+    pushWrapped(theme.fg("accent", "    ⋯ " + workingMessage(details, m)));
+  } else if (details.recovery) {
+    pushWrapped(theme.fg("warning", "    ↻ " + m.workflow.resume[details.recovery]));
+  } else if (details.retrying) {
+    pushWrapped(theme.fg("warning", "    ↻ " + m.workflow.retrying(details.retrying.attempt, details.retrying.maxAttempts, plain(details.retrying.reason)) + retryWait(details, m)));
+  } else if (details.operation) {
+    const elapsed = operationSuffix(details, m);
+    const detail = details.operationDetail ? " " + plain(details.operationDetail) : "";
+    const suffix = truncateToWidth(visibleWidth(detail + elapsed) + 15 <= width ? detail + elapsed : elapsed, width);
+    const room = Math.max(0, width - visibleWidth(suffix));
+    const prefix = width < 40 ? "  → " : "    → ";
+    const label = theme.fg("accent", prefix + fitMiddle(details.operation, room - visibleWidth(prefix)));
+    lines.push(truncateToWidth(label, room, "…") + theme.fg("dim", suffix));
+    for (const pending of details.batchProgress?.pending ?? []) {
+      if (pending === details.operation) continue;
+      const indent = width < 40 ? "  · " : "    · ";
+      lines.push(truncateToWidth(theme.fg("muted", indent + fitMiddle(pending, width - visibleWidth(indent))), width, "…"));
+    }
+    if (details.toolProgress?.output) {
+      renderStreamingPreview(details.toolProgress.output, expanded, width, theme, lines, true);
+    }
+  } else if (details.modelState) {
+    const label = modelPhaseLabel(details, m) + elapsedSuffix(details.modelState.startedAt);
+    pushWrapped(theme.fg("accent", (width < 40 ? "  ⋯ " : "    ⋯ ") + label));
+    const preview = details.answerPreview ?? details.streamingPreview;
+    if (preview) renderStreamingPreview(preview, expanded, width, theme, lines);
+  }
+}
+
 export function workflowView(
   details: WorkflowDetails | undefined,
   { expanded }: ToolRenderResultOptions,
@@ -504,37 +570,7 @@ export function workflowView(
         renderTimeline(details, opsByNode, expanded, theme, m, width, lines, pushWrapped, rows);
       }
 
-      if (running) {
-        const last = details.operations.at(-1);
-        if (details.approvalStartedAt !== undefined) {
-          pushWrapped(theme.fg("accent", "    ⋯ " + workingMessage(details, m)));
-        } else if (details.recovery) {
-          pushWrapped(theme.fg("warning", "    ↻ " + m.workflow.resume[details.recovery]));
-        } else if (details.retrying) {
-          pushWrapped(theme.fg("warning", "    ↻ " + m.workflow.retrying(details.retrying.attempt, details.retrying.maxAttempts, plain(details.retrying.reason)) + retryWait(details, m)));
-        } else if (details.operation) {
-          const elapsed = operationSuffix(details, m);
-          const detail = details.operationDetail ? " " + plain(details.operationDetail) : "";
-          const suffix = truncateToWidth(visibleWidth(detail + elapsed) + 15 <= width ? detail + elapsed : elapsed, width);
-          const room = Math.max(0, width - visibleWidth(suffix));
-          const prefix = width < 40 ? "  → " : "    → ";
-          const label = theme.fg("accent", prefix + fitMiddle(details.operation, room - visibleWidth(prefix)));
-          lines.push(truncateToWidth(label, room, "…") + theme.fg("dim", suffix));
-          if (details.toolProgress?.output) {
-            renderStreamingPreview(details.toolProgress.output.split("\n").slice(expanded ? -16 : -3).join("\n"), expanded, width, theme, lines);
-          }
-        } else if (details.modelState) {
-          if (!expanded && !details.streamingPreview && last?.node === timeline.length - 1) {
-            lines.push(renderOperationLine(last, false, width, theme));
-          }
-          const label = modelPhaseLabel(details, m) + elapsedSuffix(details.modelState.startedAt);
-          pushWrapped(theme.fg("dim", "    ⋯ " + label));
-          const preview = details.answerPreview ?? details.streamingPreview;
-          if (preview) renderStreamingPreview(preview, expanded, width, theme, lines);
-        } else if (!expanded && last?.node === timeline.length - 1) {
-          lines.push(renderOperationLine(last, false, width, theme));
-        }
-      } else {
+      if (!running) {
         if (expanded && !timeline.length) {
           for (const op of details.operations) lines.push(renderOperationLine(op, true, width, theme));
         }
@@ -563,6 +599,7 @@ export function workflowView(
         if (written.size) pushWrapped(theme.fg("muted", m.workflow.files + " · " + [...written].join(", ")));
         for (const line of contextLines(details, m)) pushWrapped(theme.fg("dim", "  " + line));
       }
+      if (running) renderLiveActivity(details, expanded, width, theme, m, lines);
       if (!expanded && (timeline.length > 1 || details.operations.length || details.criteria?.length)) {
         pushWrapped(context.keyHint("app.tools.expand", m.workflow.expandHint));
       }

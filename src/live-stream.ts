@@ -1,10 +1,10 @@
-import { ToolCallArgumentsStream, type AssistantMessageEvent } from "@earendil-works/pi-ai";
+import { ToolCallArgumentsStream, type AssistantMessageEvent, type ToolCall } from "@earendil-works/pi-ai";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
-import { answerTool } from "./contracts.ts";
+import { answerTool, planTool, reportTool, reviewTool } from "./contracts.ts";
 import { displayText } from "./diagnostics.ts";
 import { sliceText } from "./format.ts";
 import { READ_TOOLS, WRITE_TOOLS } from "./host-tools.ts";
-import { capStreamPreview, MAX_STREAM_PREVIEW_CHARS, type LiveActivity, type ModelPhase } from "./workflow-state.ts";
+import { capStreamPreview, MAX_STREAM_PREVIEW_CHARS, type LiveActivity, type ModelPhase, type ModelState } from "./workflow-state.ts";
 
 // Bound repaint work independently of provider chunk size. First output and transitions are immediate.
 const refreshMs = 100;
@@ -24,16 +24,52 @@ export function liveText(raw: string): string {
 
 type Publish = (change: LiveActivity) => void;
 
+// Pi already parses partial arguments. Read only sizes and a finished filename;
+// never copy an argument object, JSON fragment, plan step, check or file body.
+function draftInfo(call: ToolCall, complete: boolean): ModelState["draft"] {
+  const args = call.arguments;
+  if (!args || call.argumentsError) return;
+  if (call.name === planTool.name) {
+    const steps = Array.isArray(args.steps) ? args.steps.length : 0;
+    const criteria = Array.isArray(args.criteria) ? args.criteria.length : 0;
+    if (steps || criteria) return { steps, criteria };
+  }
+  if (call.name === reviewTool.name && Array.isArray(args.checks)) {
+    return { checks: args.checks.length, ...(typeof args.message === "string" ? { contentChars: args.message.length } : {}) };
+  }
+  if (call.name === reportTool.name && typeof args.summary === "string") return { contentChars: args.summary.length };
+  if (call.name === answerTool.name && typeof args.answer === "string") return { contentChars: args.answer.length };
+  if (!WRITE_TOOLS.has(call.name)) return;
+  const draft: NonNullable<ModelState["draft"]> = {};
+  if (call.name === "write" && typeof args.content === "string") draft.contentChars = args.content.length;
+  else if (call.name === "edit" && Array.isArray(args.edits)) draft.edits = args.edits.length;
+  else return;
+  // A path being streamed as the last property may still be incomplete.
+  if (typeof args.path === "string" && args.path.length <= 1024 && !args.path.includes("://") &&
+      (complete || Object.keys(args).at(-1) !== "path")) {
+    const file = args.path.split(/[\\/]/).at(-1)!;
+    if (/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,95}\.[\p{L}\p{N}]{1,12}$/u.test(file) && displayText(file) === file) {
+      draft.file = file;
+    }
+  }
+  return draft;
+}
+
 /** Plain model text and thinking are private in the control-tool protocol. Only an explicit
  * answer can preview text. Partial argument objects are mutable, so consume Pi's actual deltas. */
 export function modelUpdates(
   startedAt: number, publish: Publish, tools: ReadonlySet<string>,
-  allowAnswer?: (evidence: string[]) => boolean,
+  allowAnswer?: (evidence: string[]) => boolean, signal?: AbortSignal,
 ) {
   let last = -Infinity;
   let phase: ModelPhase = "waiting";
-  let chars = 0;
-  let tool: string | undefined;
+  // Some providers interleave fragments of parallel calls. Only counters are
+  // retained per open content block, never the other calls' arguments.
+  type BlockProgress = { chars: number; toolIndex?: number };
+  const blocks = new Map<number, BlockProgress>();
+  let current: BlockProgress = { chars: 0 };
+  let call: ToolCall | undefined;
+  let complete = false;
   let answer: ToolCallArgumentsStream | undefined;
   let answerIndex: number | undefined;
   let preview: string | undefined;
@@ -41,31 +77,64 @@ export function modelUpdates(
   let toolCount = 0;
   let checkedRefs: unknown;
   let validRefs = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finish = () => {
+    clearTimeout(timer);
+    timer = undefined;
+  };
   const emit = (force: boolean) => {
+    if (signal?.aborted) return;
     const now = Date.now();
-    if (!force && now - last < refreshMs) return;
+    const delay = refreshMs - (now - last);
+    if (!force && delay > 0) {
+      // Providers often pause between bursts. Paint the last delta even if no new one arrives.
+      timer ??= setTimeout(() => emit(true), delay).unref();
+      return;
+    }
+    finish();
     last = now;
     visible = preview && liveText(preview);
+    // Extract from the latest Pi snapshot once per paint, not once per token.
+    const tool = call && tools.has(call.name) ? call.name : undefined;
+    const draft = call && tool ? draftInfo(call, complete) : undefined;
+    const { chars, toolIndex } = current;
     publish({
-      modelState: { phase, startedAt, ...(chars ? { chars } : {}), ...(tool ? { tool } : {}) },
+      modelState: {
+        phase, startedAt, ...(chars ? { chars } : {}), ...(tool ? { tool } : {}),
+        ...(tool && toolIndex && toolCount > 1 ? { toolIndex } : {}), ...(draft ? { draft } : {}),
+      },
       ...(visible ? { answerPreview: visible } : {}),
     });
   };
-  return (event: AssistantMessageEvent) => {
+  const update = (event: AssistantMessageEvent) => {
     if (event.type === "start") return;
     if (event.type === "done" || event.type === "error") {
+      finish();
       if (visible && (event.type === "error" || event.reason === "length")) publish({});
       return;
+    }
+    const previous = event.type.endsWith("_start") ? undefined : blocks.get(event.contentIndex);
+    const closing = event.type.endsWith("_end");
+    if (closing) {
+      blocks.delete(event.contentIndex);
+      // OpenAI-compatible streams may close all blocks in order at EOF.
+      // Closing an older block must not rewind the latest visible activity.
+      if (previous && previous !== current) return;
     }
     const next = event.type.startsWith("thinking_") ? "thinking" : "generating";
     const changed = phase !== next;
     phase = next;
-    if ("delta" in event) chars += event.delta.length;
+    current = previous ?? { chars: 0 };
+    if ("delta" in event) current.chars += event.delta.length;
+    if (!closing && !previous) blocks.set(event.contentIndex, current);
+    if (event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end") {
+      const block = event.type === "toolcall_end" ? event.toolCall : event.partial.content[event.contentIndex];
+      call = block?.type === "toolCall" && tools.has(block.name) ? block : undefined;
+      complete = event.type === "toolcall_end";
+    } else call = undefined;
     if (event.type === "toolcall_start") {
-      toolCount++;
-      const block = event.partial.content[event.contentIndex];
-      tool = block?.type === "toolCall" && tools.has(block.name) ? block.name : undefined;
-      if (allowAnswer && toolCount === 1 && tool === answerTool.name &&
+      current.toolIndex = ++toolCount;
+      if (allowAnswer && toolCount === 1 && call?.name === answerTool.name &&
         event.partial.content.every((b, index) => index === event.contentIndex || b.type === "thinking")) {
         answer = new ToolCallArgumentsStream();
         answerIndex = event.contentIndex;
@@ -98,17 +167,32 @@ export function modelUpdates(
     }
     if (event.type === "text_start" || event.type === "thinking_start") {
       answer = undefined;
-      tool = undefined;
       preview = undefined;
     }
-    emit(changed || event.type.endsWith("_end") || (!!visible && !preview));
+    emit(changed || closing || (!!visible && !preview));
   };
+  return Object.assign(update, { finish });
+}
+
+/** Multi-block MCP snapshots can put the useful output before an empty status block.
+ * Collect a bounded suffix before masking, without joining an entire build log. */
+function snapshotText(blocks: { text: string }[]): string {
+  const tail: string[] = [];
+  let remaining = MAX_STREAM_PREVIEW_CHARS * 2 + 2;
+  for (let i = blocks.length - 1; i >= 0 && remaining > 0; i--) {
+    const { text } = blocks[i];
+    if (!text) continue;
+    tail.push(text.length > remaining ? sliceText(text, text.length - remaining) : text);
+    remaining -= text.length + 1;
+  }
+  return liveText(tail.reverse().join("\n")).trimEnd();
 }
 
 /** Pi supplies result snapshots. Keep only the latest, including across a burst of MCP updates. */
 export function toolUpdates(name: string, signal: AbortSignal, publish: Publish) {
   let active = true;
   let last = -Infinity;
+  let output: string | undefined;
   let pending: AgentToolResult | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const flush = () => {
@@ -122,7 +206,7 @@ export function toolUpdates(name: string, signal: AbortSignal, publish: Publish)
     if (!chars) return;
     last = Date.now();
     // Source, search results and edit payloads may be sensitive. Show counts only.
-    const output = READ_TOOLS.has(name) || WRITE_TOOLS.has(name) ? undefined : liveText(blocks.at(-1)!.text);
+    output = READ_TOOLS.has(name) || WRITE_TOOLS.has(name) ? undefined : snapshotText(blocks);
     publish({ toolProgress: { name, chars, ...(output ? { output } : {}) } });
   };
   return {
@@ -136,6 +220,11 @@ export function toolUpdates(name: string, signal: AbortSignal, publish: Publish)
     finish() {
       flush();
       active = false;
+      // The next model request may start before Pi paints the final onUpdate.
+      // Retain only a small, already masked excerpt, never the tool result.
+      if (!output || signal.aborted) return;
+      const tail = output.split("\n").filter(line => line.trim()).slice(-3).join("\n");
+      return tail.length > 512 ? "…" + sliceText(tail, tail.length - 511) : tail;
     },
   };
 }

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { streamPublicReply } from "../src/delivery.ts";
 import { localProvider } from "../src/provider.ts";
-import { toolUpdates } from "../src/live-stream.ts";
+import { modelUpdates, toolUpdates } from "../src/live-stream.ts";
 import { PlannerThread } from "../src/planner-thread.ts";
 import { runTask } from "../src/run.ts";
 import { emptyUsage } from "../src/workflow-state.ts";
@@ -242,6 +242,36 @@ function measureBurst() {
 }
 const bursts = Array.from({length: 6}, measureBurst).slice(1).sort((a, b) => a.ms - b.ms);
 console.log(JSON.stringify(bursts[2]));
+
+// A long write grows one native fragment at a time. Never serialize the growing file.
+function measureWrite() {
+  const writeDeltas = 100000;
+  let redraws = 0, peak = 0, last;
+  const update = modelUpdates(Date.now(), ({ modelState }) => {
+    const serialized = JSON.stringify(modelState);
+    assert.doesNotMatch(serialized, /PRIVATE/);
+    peak = Math.max(peak, Buffer.byteLength(serialized));
+    redraws++;
+    last = modelState;
+  }, new Set(["write"]));
+  const toolCall = call("write", { path: "src/main.ts", content: "" }, 1);
+  const partial = { content: [toolCall] };
+  const start = performance.now();
+  update({type: "toolcall_start", contentIndex: 0, partial});
+  for (let i = 0; i < writeDeltas; i++) {
+    toolCall.arguments.content += "PRIVATE";
+    update({type: "toolcall_delta", contentIndex: 0, partial, delta: "PRIVATE"});
+  }
+  update({type: "toolcall_end", contentIndex: 0, partial, toolCall});
+  update({type: "done", reason: "toolUse", message: partial});
+  const ms = performance.now() - start;
+  assert.deepEqual(last.draft, {file: "main.ts", contentChars: writeDeltas * 7});
+  assert.ok(peak < 256 && redraws <= 2 + Math.ceil(ms / 100));
+  return {writeDeltas, redraws, peak, ms: +ms.toFixed(2)};
+}
+const writes = Array.from({length: 6}, measureWrite).slice(1).sort((a, b) => a.ms - b.ms);
+console.log(JSON.stringify(writes[2]));
+
 // In-memory model -> delivery -> Pi's assistant stream. No network, token delay, UI or JSON transport.
 async function measureReply(count) {
   const planner = { ...model("planner"), contextWindow: 96000, maxTokens: 32000 };
@@ -251,7 +281,7 @@ async function measureReply(count) {
     {role: "assistant", provider, content: [{type: "toolCall", id: runId, name: "orchestrate_run", arguments: {runId}}]},
     {role: "toolResult", toolCallId: runId, toolName: "orchestrate_run", content: [{type: "text", text: fallback}]},
   ];
-  let generated = "", received = "", first, emitted = 0, done = false, record;
+  let generated = "", received = "", first, emitted = 0, done = false, record, statusUpdates = 0;
   const partial = () => ({role: "assistant", provider: planner.provider, model: planner.id, api: planner.api,
     stopReason: "pending", content: [{type: "text", text: generated}], timestamp: 0, usage: emptyUsage()});
   const registry = {streamSimple: async function* () {
@@ -265,7 +295,8 @@ async function measureReply(count) {
   }};
   const generate = async emit => {
     const reply = await streamPublicReply({registry, runId, cwd: process.cwd(), model: planner, thinking: "off",
-      snapshot, handoff: {reads: []}, fallback, status: "answered", signal: new AbortController().signal}, emit);
+      snapshot, handoff: {reads: []}, fallback, status: "answered", signal: new AbortController().signal,
+      onProgress() { statusUpdates++; }}, emit);
     record = reply.record;
     return reply;
   };
@@ -288,7 +319,8 @@ async function measureReply(count) {
   assert.equal(emitted, count);
   assert.equal(received, generated);
   assert.deepEqual((await out.result()).content, [{type: "text", text: received}]);
-  return {replyDeltas: emitted, chars: received.length, firstMs: +first.toFixed(3), ms: +ms.toFixed(2)};
+  assert.ok(statusUpdates >= 2 && statusUpdates <= 2 + Math.ceil(ms / 200));
+  return {replyDeltas: emitted, statusUpdates, chars: received.length, firstMs: +first.toFixed(3), ms: +ms.toFixed(2)};
 }
 await measureReply(500);
 for (const count of [1000, 10000]) {

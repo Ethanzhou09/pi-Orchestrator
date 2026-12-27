@@ -31,6 +31,7 @@ export default function orchestrator(pi: ExtensionAPI) {
   const plannerThread = new PlannerThread();
   let active: AbortController | undefined;
   let currentActivity: Activity | undefined;
+  let replyStatus: string | undefined;
   let limits: ModelLimits = { contextWindow: 0, maxTokens: 0 };
   let lastConfig: Profile | undefined;
   let cachedCandidates: string[] = [];
@@ -209,6 +210,7 @@ export default function orchestrator(pi: ExtensionAPI) {
   pi.on("session_shutdown", () => {
     active?.abort();
     currentActivity = undefined;
+    replyStatus = undefined;
     pending.clear();
     replies.clear();
     roleSessions.cleanup();
@@ -235,6 +237,7 @@ export default function orchestrator(pi: ExtensionAPI) {
     syncIdleStatus,
     setLastConfig: config => { lastConfig = config; },
     getActivity: () => currentActivity,
+    getReplyStatus: () => replyStatus,
     getModeOverride,
     getStreamOverride,
     getRoleOverrides: () => ["orchestrator-planner", "orchestrator-executor"]
@@ -331,11 +334,22 @@ export default function orchestrator(pi: ExtensionAPI) {
               // A stalled headless provider can leave only an unref'ed AbortSignal.timeout.
               const keepAlive = config.deadlineSeconds > 0 ? setTimeout(() => {}, config.deadlineSeconds * 1000) : undefined;
               try {
-                ctx.ui.setWorkingMessage(m.ext.writing);
                 const combined = outerSignal ? AbortSignal.any([signal, outerSignal]) : signal;
+                const labels = {
+                  checking: m.ext.checkingFiles, waiting: m.ext.waitingReply,
+                  thinking: m.ext.preparingReply, writing: m.ext.writing,
+                };
                 const { text, error, record } = await streamPublicReply({
                   registry: ctx.modelRegistry, model, thinking: config.planner.thinkingLevel, hostOptions: hostStreamOptions,
                   cwd: ctx.cwd, runId, handoff: ready, snapshot, fallback, status, signal: combined,
+                  onProgress({ phase, chars }) {
+                    if (active !== interrupt) return;
+                    const message = labels[phase] + (chars ? " · " + m.workflow.streamed(chars) : "");
+                    if (replyStatus === message) return;
+                    replyStatus = message;
+                    if (ctx.mode === "rpc") ctx.ui.setStatus(ENTRY, message);
+                    else ctx.ui.setWorkingMessage(message);
+                  },
                 }, emit);
                 if (!ownsRun()) throw new Error(m.provider.interrupted);
                 pi.appendEntry(deliveryEntry, record);
@@ -351,8 +365,12 @@ export default function orchestrator(pi: ExtensionAPI) {
                 return { text, error, usage: appendUsage ? undefined : usage };
               } finally {
                 clearTimeout(keepAlive);
-                if (active === interrupt) active = undefined;
-                ctx.ui.setWorkingMessage();
+                if (active === interrupt) {
+                  active = undefined;
+                  replyStatus = undefined;
+                  if (ctx.mode === "rpc") syncIdleStatus(ctx, lastConfig);
+                  else ctx.ui.setWorkingMessage();
+                }
               }
             },
           });

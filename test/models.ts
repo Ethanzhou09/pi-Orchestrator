@@ -23,7 +23,9 @@ export default function(pi: ExtensionAPI) {
   const planner = fauxProvider({provider: "fixture-p", api: "fixture-p", tokensPerSecond: speed,
     ...(scenario === "architecture" || scenario === "live-run" || publicScenario ? {tokenSize: {min: 1, max: 1}} : {}),
     models: scenario === "transport-model-switch" ? [plannerModel, {...plannerModel, id: "p-next"}] : [plannerModel]});
-  const worker = fauxProvider({provider: "fixture-e", api: "fixture-e", tokensPerSecond: speed, models: [{id: "e", input: ["text"], contextWindow: 32000, maxTokens: 10000}]});
+  const worker = fauxProvider({provider: "fixture-e", api: "fixture-e", tokensPerSecond: speed,
+    ...(scenario === "public-progress" ? {tokenSize: {min: 1, max: 1}} : {}),
+    models: [{id: "e", input: ["text"], contextWindow: 32000, maxTokens: 10000}]});
   // Older fixtures script the control turns only. Supply their separate tool-free
   // reply from another faux provider, without consuming the next scripted control.
   for (const {provider} of [planner, worker]) {
@@ -59,6 +61,19 @@ export default function(pi: ExtensionAPI) {
       }
       return reply([fauxThinking("PRIVATE_THINKING"), fauxText(output)]);
     };
+    if (scenario === "public-progress") {
+      planner.setResponses([
+        call("submit_plan", {kind: "work", steps: ["写入 sample.ts", "运行检查并核对结果"], criteria: ["验证脚本运行成功"]}),
+        accept("E2", "已完成文件检查。"),
+        reply([fauxThinking("PRIVATE_THINKING".repeat(18)), fauxText("检查完成，脚本成功退出。")]),
+      ]);
+      worker.setResponses([
+        call("write", {path: "sample.ts", content: "// PRIVATE_SOURCE\n".repeat(24)}),
+        call("bash", {command: "printf 'Building\\n'; sleep 0.35; printf 'PASS %s\\n' 42"}),
+        reply([fauxThinking("PRIVATE_WORK".repeat(16)), fauxToolCall("submit_work", {summary: "已运行检查，见 E2。"})], {stopReason: "toolUse"}),
+      ]);
+      return;
+    }
     if (scenario === "public-success") {
       planner.setResponses([
         reply([fauxText("PRIVATE_NOTE"), fauxToolCall("answer_directly", {answer: brief, preview: true, evidence: []})], {stopReason: "toolUse"}),

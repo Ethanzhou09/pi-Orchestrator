@@ -16,7 +16,8 @@ import { runTask } from "../src/run.ts";
 import { restoredPlannerHistory } from "../src/session-recovery.ts";
 import { captureTaskSnapshot } from "../src/task-input.ts";
 import { parseHostStreamSettings } from "../src/transport.ts";
-import { workflowView } from "../src/workflow.ts";
+import { workflowView, workingMessage } from "../src/workflow.ts";
+import { t as labels } from "../src/i18n.ts";
 import { emptyUsage, SteerAbortError } from "../src/workflow-state.ts";
 
 const model = (id, contextWindow = 32000) => ({
@@ -389,11 +390,122 @@ test("shell/build/test and custom tool snapshots roll in real time, with safe di
     }
   }
   assert.ok(views.filter(u => ["write", "read"].includes(u.toolProgress.name)).every(u => !u.toolProgress.output));
+  const retained = f.updates.filter(u => u.recentOutput && u.modelState);
+  assert.deepEqual(retained.map(u => u.recentOutput.id), ["E2", "E3"]);
+  assert.ok(retained.every(u => !u.toolProgress && !u.operation && u.recentOutput.output.includes("PASS 42")));
+  assert.ok(f.updates.filter(u => u.stage === "review").every(u => !u.recentOutput));
+  assert.doesNotMatch(JSON.stringify(retained), /PRIVATE_|\\u001b|\u202e/);
+  assert.doesNotMatch(JSON.stringify(res), /recentOutput/);
   assert.doesNotMatch(JSON.stringify(views), /PRIVATE_|\\u001b|\u202e/);
   assert.doesNotMatch(JSON.stringify(res.details), /toolProgress|PASS 42|PRIVATE_/);
   const n = f.updates.length;
   for (const update of late) update("LATE");
   assert.equal(f.updates.length, n);
+});
+
+test("live activity reads safe counters from Pi's partial tools and flushes a quiet burst without showing raw arguments", t => {
+  t.mock.timers.enable({apis: ["Date", "setTimeout"], now: 5000});
+  const changes = [];
+  const tools = new Set(["submit_plan", "write", "edit", "bash", "finish_review", "submit_work"]);
+  const send = (name, args) => {
+    const update = modelUpdates(5000, event => changes.push(event), tools);
+    const tc = call(name, {});
+    const partial = reply(model("planner"), tc);
+    update({type: "toolcall_start", contentIndex: 0, partial});
+    const start = changes.length;
+    tc.arguments = args;
+    update({type: "toolcall_delta", contentIndex: 0, partial, delta: JSON.stringify(args)});
+    assert.equal(changes.length, start);
+    t.mock.timers.tick(105);
+    assert.equal(changes.length, start + 1);
+    const state = changes.at(-1).modelState;
+    update({type: "toolcall_end", contentIndex: 0, partial, toolCall: tc});
+    update({type: "done", reason: "toolUse", message: partial});
+    return state;
+  };
+  const planned = send("submit_plan", {steps: ["PRIVATE_PLAN", "PRIVATE_NEXT"], criteria: ["PRIVATE_GOAL"]});
+  assert.deepEqual(planned.draft, {steps: 2, criteria: 1});
+  const planning = {stage: "plan", modelState: planned};
+  assert.match(workingMessage(planning, labels("zh")), /拟定执行计划 · 2 个步骤 · 1 项验收条件/);
+  assert.match(workingMessage(planning, labels("en")), /Drafting plan · 2 steps · 1 criterion/);
+  const edits = [{oldText: "PRIVATE_OLD", newText: "PRIVATE_NEW"}];
+  const editing = send("edit", {path: "PRIVATE_FOLDER/需求.ts", edits});
+  edits.push({newText: "PRIVATE_LATER"});
+  assert.deepEqual(editing.draft, {file: "需求.ts", edits: 1});
+  const incomplete = send("write", {path: "PRIVATE_INCOMPLETE.ts"});
+  assert.equal(incomplete.draft?.file, undefined);
+  assert.doesNotMatch(workingMessage({stage: "execute", modelState: incomplete}, labels("en")), /chars/);
+  assert.equal(send("write", {path: "sk-PRIVATE_SECRET.ts", content: "text"}).draft?.file, undefined);
+  const writing = send("write", {path: "src/hello.ts", content: "PRIVATE_CODE"});
+  assert.deepEqual(writing.draft, {file: "hello.ts", contentChars: 12});
+  assert.match(workingMessage({stage: "execute", modelState: writing}, labels("en")), /Preparing to write hello.ts · 12 chars/);
+  assert.equal(send("bash", {command: "echo PRIVATE_COMMAND"}).draft, undefined);
+  assert.deepEqual(send("submit_work", {summary: "PRIVATE_SUMMARY"}).draft, {contentChars: "PRIVATE_SUMMARY".length});
+  assert.equal(send("PRIVATE_TOOL", {path: "file"}).tool, undefined);
+  const review = send("finish_review", {verdict: "accept", checks: [{criterion: "PRIVATE_C1"}], message: "PRIVATE_VERDICT"});
+  assert.deepEqual(review.draft, {checks: 1, contentChars: "PRIVATE_VERDICT".length});
+  assert.doesNotMatch(JSON.stringify(changes), /PRIVATE_|"accept"|answerPreview/);
+});
+
+test("interleaved tool deltas retain the correct call number and per-block size", t => {
+  t.mock.timers.enable({apis: ["Date", "setTimeout"], now: 5000});
+  const states = [];
+  const update = modelUpdates(5000, change => states.push(change.modelState), new Set(["read", "grep"]));
+  const partial = {content: [{type: "thinking", thinking: "PRIVATE_THOUGHT"}, call("read", {}), call("grep", {})]};
+  update({type: "thinking_start", contentIndex: 0, partial});
+  for (const [contentIndex, delta] of [[1], [1, "12345"], [2], [2, "XY"], [1, "67"], [2, "Z"]]) {
+    update(delta ? {type: "toolcall_delta", contentIndex, delta, partial} : {type: "toolcall_start", contentIndex, partial});
+    t.mock.timers.tick(101);
+  }
+  assert.deepEqual(states.slice(-3).map(s => [s.tool, s.toolIndex, s.chars]), [
+    ["grep", 2, 2], ["read", 1, 7], ["grep", 2, 3],
+  ]);
+  assert.match(workingMessage({stage: "plan", modelState: states.at(-1)}, labels("zh")), /准备搜索内容 · 第 2 个调用 · 3 字符/);
+  const count = states.length;
+  update({type: "thinking_end", contentIndex: 0, partial, content: "PRIVATE_THOUGHT"});
+  update({type: "toolcall_end", contentIndex: 1, partial, toolCall: partial.content[1]});
+  assert.equal(states.length, count);
+  update({type: "toolcall_end", contentIndex: 2, partial, toolCall: partial.content[2]});
+  assert.equal(states.at(-1).tool, "grep");
+  update.finish();
+});
+
+test("model activity timers cannot overwrite a newer request after a terminal event, exception or abort", t => {
+  t.mock.timers.enable({apis: ["Date", "setTimeout"], now: 5000});
+  for (const stop of ["done", "error", "throw", "abort"]) {
+    const changes = [], controller = new AbortController();
+    const update = modelUpdates(5000, change => changes.push(change), new Set(), undefined, controller.signal);
+    update({type: "thinking_start"});
+    update({type: "thinking_delta", delta: "PRIVATE_THINKING"});
+    if (stop === "abort") controller.abort();
+    else if (stop === "throw") update.finish();
+    else update({type: stop, reason: stop === "done" ? "stop" : "error"});
+    t.mock.timers.tick(200);
+    assert.deepEqual(changes, [{modelState: {phase: "thinking", startedAt: 5000}}]);
+  }
+});
+
+test("multi-block progress keeps the latest non-empty output with a small, sanitized tail", () => {
+  const changes = [];
+  const updates = toolUpdates("build", new AbortController().signal, change => changes.push(change));
+  updates.onUpdate({content: [
+    {type: "text", text: "source\n".repeat(1200) + "Compiling"},
+    {type: "image", data: "PRIVATE_IMAGE"},
+    {type: "text", text: "\x1b[31mPASS 42\x1b[0m\nAuthorization: Bearer PRIVATE_TOKEN\n\n"},
+    {type: "text", text: ""},
+  ]});
+  const tail = updates.finish();
+  assert.match(changes[0].toolProgress.output, /Compiling\nPASS 42/);
+  assert.doesNotMatch(JSON.stringify(changes), /PRIVATE_|\\u001b/);
+  assert.equal(tail, "Compiling\nPASS 42\nAuthorization: [redacted]");
+  const activity = {
+    status: "running", stage: "execute", timeline: [], operations: [{id: "E1", node: 0, tool: "bash", exitCode: 0}],
+    recentOutput: {id: "E1", output: "PASS 42\n" + "verbose ".repeat(35) + "done"},
+  };
+  const theme = {fg: (_, text) => text, bold: text => text};
+  const rows = workflowView(activity, {expanded: false}, theme, {keyHint: () => ""}).render(32);
+  assert.match(rows.join("\n"), /PASS 42.*done/s);
+  assert.ok(rows.every(row => visibleWidth(row) <= 32));
 });
 
 test("ten complete engineering turns retain the planner's chronological read, report, review and decision prefix", async t => {

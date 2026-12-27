@@ -99,6 +99,8 @@ export async function runTask(
       operations,
       ...(operationOffset ? { operationOffset } : {}),
       nodeOperationCounts: ledger.nodeOperationCountsSnapshot(),
+      ...(!activity.operation && !activity.streamingPreview && !activity.answerPreview && ledger.recentOutput &&
+        ledger.recentOutput.id === operations.at(-1)?.id ? { recentOutput: ledger.recentOutput } : {}),
       ...activity,
       startedAt,
       totals: cloneTotals(totals),

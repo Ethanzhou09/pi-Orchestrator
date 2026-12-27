@@ -1542,6 +1542,9 @@ test("slow read batches report completed counts, keep a single clock, and publis
     });
   const running = updates.filter(activity => activity.batchProgress);
   assert.deepEqual(running.map(a => a.batchProgress.completed), [0, 1, 2]);
+  assert.deepEqual(running.map(a => a.batchProgress.pending), [
+    ["read slow", "read fast", "read middle"], ["read slow", "read middle"], ["read slow"],
+  ]);
   assert.ok(running.every(a => a.batchProgress.total === 3 && a.operationStartedAt === 5000));
   assert.ok(running.every(a => !a.operations.length));
   assert.equal(result.details.status, "answered", result.content[0].text);
@@ -1549,6 +1552,35 @@ test("slow read batches report completed counts, keep a single clock, and publis
   assert.deepEqual(result.details.operations.map(op => op.target), ["slow", "fast", "middle"]);
   assert.equal(updates.at(-1).batchProgress, undefined);
   assert.equal(updates[0].totals.planner.calls, 0);
+});
+
+test("a fast burst followed by one stalled read updates the pending name without waiting for another result", async t => {
+  t.mock.timers.enable({apis: ["Date", "setTimeout"], now: 5000});
+  const ledger = new EvidenceLedger();
+  const gate = Promise.withResolvers(), updates = [];
+  const ctx = {
+    cwd: tempDir(t),
+    async executeTool(name, args) {
+      if (args.path === "slow") await gate.promise;
+      return toolOutcome(name, args, "PRIVATE_CONTENT");
+    },
+  };
+  const batch = ledger.executeReadBatch({
+    ctx, nodeIndex: 0, signal: new AbortController().signal, readTracker: new ReadLoopTracker(),
+    toolCalls: ["one", "two", "three", "four", "slow"].map(read),
+    onStart: (name, _, progress) => updates.push({ name, ...progress }),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].pending.length, 3);
+  t.mock.timers.tick(151);
+  assert.deepEqual(updates[1], {name: "read slow", pending: ["read slow"], completed: 4, total: 5});
+  assert.equal(ledger.operations.length, 0);
+  gate.resolve();
+  const items = await batch;
+  assert.deepEqual(items.map(item => item.record.id), ["E1", "E2", "E3", "E4", "E5"]);
+  t.mock.timers.tick(500);
+  assert.equal(updates.length, 2);
 });
 
 test("headless Node delivers its timeout even when a stalled model is the only pending work", () => {
