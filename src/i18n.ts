@@ -373,6 +373,7 @@ const zh = {
   },
   metrics: {
     answers: "直接答复", work: "委派任务",
+    window: (size: number) => "窗口 " + size,
     firstProgressMs: "首次反馈", firstReplyMs: "请求到首段", longestSilenceMs: "最长静默", elapsedMs: "净耗时",
     history: (first: number, reused: number) => `规划上下文 · 首轮 ${first} · 沿用 ${reused}`,
     reads: (calls: number, groups: number, peak: number) => `规划者可并行读取 ${calls} 次 · ${groups} 批 · 最大批次 ${peak}`,
@@ -714,6 +715,7 @@ const en: typeof zh = {
   },
   metrics: {
     answers: "Direct replies", work: "Delegated work",
+    window: (size: number) => "Window " + size,
     firstProgressMs: "First activity", firstReplyMs: "Request to first text", longestSilenceMs: "Longest silence", elapsedMs: "Active time",
     history: (first: number, reused: number) => `Planner history · Initial ${first} · Continued ${reused}`,
     reads: (calls: number, groups: number, peak: number) => `Planner parallel-eligible reads ${calls} · Batches ${groups} · Largest ${peak}`,

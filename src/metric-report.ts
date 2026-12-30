@@ -6,6 +6,7 @@ import type { FinishedDetails } from "./workflow-state.ts";
 
 type Labels = ReturnType<typeof t>;
 type Distribution = { n: number; p50: number; p95: number };
+type WindowCount = { requests: number; truncated: number };
 type Samples = { firstProgressMs: number[]; firstReplyMs: number[]; longestSilenceMs: number[]; elapsedMs: number[] };
 
 function samples(): Samples {
@@ -28,6 +29,20 @@ function distribution(samples: Samples) {
   };
 }
 
+/** Use the physical window recorded at dispatch. A later profile can have a different limit. */
+function countWindows(windows: Map<number, WindowCount>, details: FinishedDetails) {
+  const calls = details.callMetrics?.filter(call => call.role === "executor" && !call.summary && !call.delivery);
+  if (!calls || calls.length !== details.metrics?.executor.requests ||
+      calls.filter(call => call.stopReason === "length").length !== details.metrics.executor.truncated) return;
+  for (const { contextWindow, stopReason } of calls) {
+    if (!contextWindow || !Number.isSafeInteger(contextWindow) || contextWindow < 1) continue;
+    const count = windows.get(contextWindow) ?? { requests: 0, truncated: 0 };
+    count.requests++;
+    if (stopReason === "length") count.truncated++;
+    windows.set(contextWindow, count);
+  }
+}
+
 /** Aggregate only measured fields. Old receipts remain in usage and outcome totals. */
 export class MetricReport {
   readonly #answers = samples();
@@ -35,6 +50,7 @@ export class MetricReport {
   readonly #reads: TaskMetrics["plannerReads"] = { calls: 0, groups: 0, peak: 0 };
   readonly #worker: TaskMetrics["executor"] = { requests: 0, truncated: 0, recovered: 0, overflows: 0, overflowRecovered: 0 };
   readonly #rebuilds = new Map<HistoryChange, number>();
+  readonly #windows = new Map<number, WindowCount>();
   #continued = 0;
   #initial = 0;
   #unknownEffects = 0;
@@ -49,6 +65,7 @@ export class MetricReport {
     this.#reads.calls += plannerReads.calls;
     this.#reads.groups += plannerReads.groups;
     this.#reads.peak = Math.max(this.#reads.peak, plannerReads.peak);
+    if (executor.requests) countWindows(this.#windows, details);
     for (const key of Object.keys(this.#worker) as (keyof typeof executor)[]) this.#worker[key] += executor[key];
     const reason = details.historyChange;
     if (plannerContinued) this.#continued++;
@@ -68,6 +85,7 @@ export class MetricReport {
     return {
       answers: distribution(this.#answers), work: distribution(this.#work),
       reads: { ...this.#reads }, executor: { ...this.#worker },
+      windows: Array.from(this.#windows, ([size, count]) => ({ size, ...count })).sort((a, b) => a.size - b.size),
       initial: this.#initial, continued: this.#continued, rebuilds: new Map(this.#rebuilds),
       unknownEffects: this.#unknownEffects, fallbacks: this.#fallbacks,
     };
@@ -92,8 +110,10 @@ function timingLines(label: string, sample: ReturnType<typeof distribution>, m: 
   return lines.length ? [label + " · P50/P95", ...lines.map(line => "  " + line)] : [];
 }
 
+const percent = (n: number, total: number) => Number((100 * n / total).toFixed(2));
+
 export function metricLines(report: ReturnType<MetricReport["summary"]>, m: Labels = t()) {
-  const { reads, executor, initial, continued, rebuilds, unknownEffects, fallbacks } = report;
+  const { reads, executor, windows, initial, continued, rebuilds, unknownEffects, fallbacks } = report;
   const labels = m.metrics;
   const history = [...rebuilds].flatMap(([reason, n]) => Object.hasOwn(m.workflow.rebuild, reason)
     ? [m.workflow.rebuild[reason] + " ×" + n] : []);
@@ -105,9 +125,14 @@ export function metricLines(report: ReturnType<MetricReport["summary"]>, m: Labe
   if (initial || continued || history.length) lines.push([labels.history(initial, continued), ...history].join(" · "));
   if (executor.requests) {
     const { requests, truncated, recovered, overflows, overflowRecovered } = executor;
-    const rate = Number((100 * truncated / requests).toFixed(2));
-    lines.push(labels.truncated(truncated, requests, rate, recovered) +
-      (overflows ? " · " + labels.overflows(overflows, overflowRecovered) : ""));
+    const single = windows.length === 1 && windows[0].requests === requests;
+    lines.push(labels.truncated(truncated, requests, percent(truncated, requests), recovered) +
+      (overflows ? " · " + labels.overflows(overflows, overflowRecovered) : "") +
+      (single ? " · " + labels.window(windows[0].size) : ""));
+    if (!single) for (const w of windows) {
+      lines.push("  " + labels.window(w.size) + " · " + w.truncated + "/" + w.requests +
+        " (" + percent(w.truncated, w.requests) + "%)");
+    }
   }
   if (unknownEffects) lines.push(labels.unknownEffects(unknownEffects));
   if (fallbacks) lines.push(labels.fallbacks(fallbacks));

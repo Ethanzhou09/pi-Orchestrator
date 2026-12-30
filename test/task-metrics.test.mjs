@@ -100,6 +100,24 @@ test("tokens per accepted task include failed attempts even without prices", () 
   assert.doesNotMatch(pairStatsText(tasks.slice(3), t("en")), /Tokens per accepted|NaN|Infinity/);
 });
 
+test("the same pair can have different physical Executor windows without misattributing old calls", () => {
+  const attempt = (contextWindow, stopReason = "toolUse") => ({role: "executor", contextWindow, stopReason});
+  const small = entries("small", {...receipt, callMetrics: [
+    attempt(32000, "length"), attempt(32000), attempt(32000),
+    {...attempt(777, "length"), role: "planner"}, {...attempt(777), summary: true},
+  ]});
+  const large = entries("large", {...receipt, metrics: {...metrics, executor: {...requests, truncated: 0, recovered: 0}},
+    callMetrics: [attempt(192000), attempt(192000), attempt(192000)]});
+  const old = entries("old", {...receipt, metrics: undefined, callMetrics: [attempt(777)]});
+  const tasks = [...large, ...old, ...small];
+  assert.deepEqual(summarizeBranch(tasks).metrics.windows, [
+    {size: 32000, requests: 3, truncated: 1}, {size: 192000, requests: 3, truncated: 0},
+  ]);
+  assert.match(pairStatsText(tasks, t("en")), /Window 32000 · 1\/3 \(33.33%\)[\s\S]+Window 192000 · 0\/3 \(0%\)/);
+  assert.match(pairStatsText(small, t("zh")), /执行者截断 1\/3.*窗口 32000/);
+  assert.doesNotMatch(pairStatsText(tasks, t("en")), /Window 777/);
+});
+
 test("status keeps saved model usage and only reports end-to-end timing once delivery settles", () => {
   const pending = taskStatusLines({...receipt, delivery: "pending"}, "Awaiting public text", t("en")).join("\n");
   assert.match(pending, /Awaiting public text/);
