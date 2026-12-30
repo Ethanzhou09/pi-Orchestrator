@@ -5,6 +5,8 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Report P50, P95 and sample sizes for first activity, first public text, longest silence and active time. Separate direct answers from delegated tasks and exclude manual approval waits. Track Planner reuse, rebuilds, read grouping, Executor truncation by window and recovery in local branch statistics.
+- Show tokens per accepted task in `/orchestrator stats pairs`, counting unsuccessful attempts and public delivery. Add offline checks for dependency cycles, orchestration complexity, request grouping and progress payload size.
 - Show live plan, edit and review counts, pending read targets, and recent actions in the workflow. Keep a short, sanitized tool log visible while the next model call runs. Indicate file checks, waiting, preparation and writing during the final reply in the terminal and RPC.
 - Stream one assistant reply in TUI, JSON and RPC by default. After a direct answer passes validation or engineering work passes review, a separate Planner request with no tools forwards the provider's actual text deltas. This adds a call and can increase cost and time to first text. Plain print, plans and incomplete work skip it.
 - Use `/orchestrator config stream off`, `--orchestrator-stream off` or `"streamFinal": false` to deliver the validated answer verbatim. This keeps the earlier optional `answer_directly` preview. Existing profiles default to on.
@@ -25,6 +27,9 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - Add `npm run typecheck` for strict TypeScript checks and `npm run benchmark` for offline progress serialization, workspace fingerprints, expanded terminal redraws and long conversations.
 
 ### Changed
+- Keep the system prompt and approved answer for exact engineering delivery. Omit the conversation from this additional request. Direct answers may still use the public conversation to expand explanations.
+- Encourage both roles to group independent reads. Publish completed read batches with the next waiting snapshot before provider I/O. Preserve tool starts, slow progress, mutation boundaries and the complete ordered receipt.
+- Separate stage scheduling, failure recovery, tool dispatch, task progress, status rendering, receipt validation, usage and host billing. Internal callers now pass one named request to `prepareRoleRequest`.
 - Share a continuous planning and review transcript while keeping the Executor isolated. Restore accepted work from receipts still visible on the active Pi branch. Preserve long reports, answers and reads when the model window allows.
 - Use Pi's settings, token estimates, output clamp, compaction threshold and cut point. When earlier Planner decisions would be lost at that threshold, try one metered Pi summary. Keep the physical window unchanged during overflow recovery.
 - Let Pi schedule consecutive read-only tool calls without the extension's four-call limit. Keep evidence in request order and wait for reads to finish before writes or shell commands.
@@ -37,6 +42,8 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - **Blank interactive input keeps the stored setting (`src/commands.ts`, `src/settings.ts`)**: the interactive `/orchestrator config` prompt now parses numeric answers with `parseInteractiveNumber`, so an empty or whitespace-only timeout answer keeps the current deadline instead of coercing `""` to `0` and silently disabling the limit; only an explicit `0` does. Non-integer input still raises the validation error.
 
 ### Fixed
+- Prevent public generation from changing an accepted review. Forward matching text immediately. On clean divergence, deliver only the missing approved text. Steering during the handoff also cancels the queued request.
+- Keep successful required commands current across the former 2,000-path boundary. Scan all reported Git paths in bounded pages. Incomplete snapshots still invalidate evidence.
 - Fix startup after `pi install git:github.com/Ethanzhou09/pi-Orchestrator` when Pi does not expose the SDK estimate or output-limit subpaths. Use the matching host SDK when accessible and support standalone binaries through Pi’s root exports.
 - Prevent stale usage from collapsing SDK requests to a single output token after repacking. Copy only affected messages for replay and preserve provider billing, cache reads and costs.
 - Reject whole truncated or malformed batches. Continue once after `length`, preserving existing evidence and guarding against duplicate actions. Stop after two context overflow retries.

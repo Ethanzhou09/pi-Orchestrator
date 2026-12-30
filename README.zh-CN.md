@@ -100,7 +100,7 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 - **角色隔离。** 执行者只接收公开历史与本次委派，拥有独立的工具集和模型会话 ID。规划与验收共用规划者的 `sessionId`，各自只能使用对应阶段的完成工具。Pi 外层指示器显示两个模型中较小的窗口，各角色请求分别使用自己的实际窗口。
 - **压缩时机。** 扩展读取 Pi 的压缩配置和模型覆盖项，按 SDK 规范化后的消息估算输入、核对输出上限。压缩时保留当前请求，工具调用与结果成组处理。达到 Pi 阈值且需要移除以往决策时，规划者可能额外调用一次模型生成摘要，费用计入本次任务。完成一轮任务本身不会触发压缩。
 - **输出截断。** `length` 响应中的全部工具调用均不执行。每个阶段最多续作一次，要求拆分大型操作、复用已完成的结果。确认上下文溢出时最多重新打包两次，模型窗口保持不变。恢复期间会拦截已下发的相同写入和命令，包括结果未知的操作。恢复未完成时，请先核对现场。
-- **并发读取。** 同一次模型响应中连续的只读调用会一起交给 Pi 调度，扩展不额外限制并发数。证据按调用顺序记录。标为 `sequential` 的工具、Shell 命令和写入操作仍按顺序执行。
+- **并发读取。** 规划者和执行者都会收到同轮提交独立读取的提示。扩展将响应中连续的只读调用交给 Pi 并发调度，按原顺序登记证据，不加并发上限。标为 `sequential` 的工具、Shell 命令和写入仍是顺序边界。模型分多轮提交时，每轮仍需等待上一次响应。
 - **重复读取提醒。** 已经看过的恢复片段和重复读取合并判断。重读上下文中仍完整可见的内容，或紧接着用相同参数读到同一份被截短的结果时，模型会收到提醒。连续两批都没有新信息时要求结束当前阶段。多个工具交替返回相同错误时，也会提示更换方法，持续失败则要求收尾。中间完成了其他工作后，仍可重读已移出窗口的内容。正常探索没有总调用次数上限。
 - **超时或转向。** 已下发的操作可能已生效。即使旧对话被裁剪，下一轮规划者也可以核对被中断操作的目标。超长路径、网址和命令可分段读取。查询历史数据不会执行命令或访问网址。
 - **手动取消。** 如果 Pi 丢弃了最终工具结果，可用 `/orchestrator status` 或 `/orchestrator audit` 查看取消时的阶段和最近最多六条可能影响工作区的操作标签。请先核对现场再决定是否重试。只有启动记录时，界面提示结果未知。
@@ -138,9 +138,12 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 
 Bash、构建、测试、自定义和 MCP 工具通过 Pi 上报进度时，卡片会滚动展示清理后的日志。工具结束后，最后三行会保留到下一次模型请求中，最多 512 个字符。静默工具仍显示耗时。读取、搜索和文件修改不会在预览中回显源码。展开长清单时，当前动作和日志位于最下方。
 
-**终端交互、JSON 和 RPC 默认开启正式正文流式输出。** 普通问答和只读分析通过校验、工程任务通过验收后，规划者会再发起一次不带工具的请求。Pi 在同一条 assistant 消息中逐段显示模型刚生成的文字。卡片隐藏规划草稿、私有推理和验收草稿。只返回整段正文的模型仍只显示一次。
+**终端交互、JSON 和 RPC 默认开启正式正文流式输出。** 通过校验后，规划者会额外发起一次无工具请求，正文以同一条 assistant 消息交付。此次请求会增加用量和首段等待。卡片不显示规划草稿、私有推理或验收草稿。
 
-额外请求会增加用量，首段正文也可能更晚出现。规划者按要求保留核验过的结论和限制，生成后的措辞不再进行第二次验收。若要逐字交付已核验的回答，可执行 `/orchestrator config stream off`，或用 `--orchestrator-stream off` 只关闭当前进程的正文流式输出。关闭后，直接回答仍可在卡片中显示标明状态的临时预览。纯文本 `pi -p`、仅交付计划和未完成任务都不会增加请求。脚本需要读取实时正文时可用 `pi --mode json --model orchestrator -p "介绍这个项目"`。
+- **通过验收的工程任务**以 `finish_review.message` 去除首尾空白后的全文为准。扩展逐段核对原生增量，只显示与验收原文一致的部分。若模型正常结束但改写了结论，只补齐未显示的原文，不重复前缀。这个检查能防止交付阶段篡改命令结果、文件名或限制，无法判断验收者本身是否写错。
+- **直接回答和只读分析**允许规划者根据公开对话补充解释。仅返回完整消息的供应商会一次性显示全文。已开始输出后发生传输错误，或遇到转向、超时、取消、引用失效，交付中断。
+
+用 `/orchestrator config stream off` 或仅本进程有效的 `--orchestrator-stream off` 跳过额外请求，直接交付工具回执中的原文。关闭后，直接回答仍可在卡片中显示临时预览。纯文本 `pi -p`、只交付计划和未完成任务也会跳过该请求。脚本可用 `pi --mode json --model orchestrator -p "介绍这个项目"` 读取流式正文。
 
 按 `Ctrl+O` 展开完整时间线、返工原因、写入的文件、工具耗时、逐项验收和分角色上下文。每个角色可查看最近一次请求的输入、输出及输入缓存命中率。请求尚未返回时标明估算。分支累计包括已有有效任务记录和本次编排的用量。阶段耗时只计算一次并发读取的重叠时间。
 
@@ -177,7 +180,9 @@ Bash、构建、测试、自定义和 MCP 工具通过 Pi 上报进度时，卡�
 
 **怎样看统计。** `stats` 对每次有有效结果的用户提交只计一次，包含 `steered` 转向。运行中的任务、损坏记录和宿主错误不计入总量。执行质量单独统计已通过验收或在执行、验收阶段未完成的任务。「返工后通过 2/3」表示有 3 个任务经历过返工，其中 2 个最终通过。平均耗时扣除确认等待。每条必跑命令按绑定条件汇总最终状态。缺价会标注费用未知或部分缺失，供应商明确返回零费用时显示 `$0`。
 
-**怎样比较模型组合。** `stats pairs` 只统计上述进入执行的任务。两个角色各自按当时的供应商和模型 ID 分组，互换角色算另一组。假如一组执行了 3 个任务，通过 2 个，合计花费 0.90 美元，每项通过任务分摊 0.45 美元，包含失败任务消耗。费用不完整或没有通过任务时不显示均摊。比较时应选相近任务，保持工具权限一致。思考级别和执行模式不同的任务仍可能在同一组。
+**等待时间与稳定性。** `stats` 分开显示直接答复和委派任务的首次反馈、请求到首段正文、最长静默和净耗时，给出 P50、P95 和各自的样本数。计时从扩展收到请求开始，扣除人工确认。读秒、心跳和重复的思考计数不会重置静默时间。关闭正文流式输出的任务没有首段样本。旧回执缺少的指标不按零计算。还可查看规划者跨轮复用与重建原因、并发读取分组，以及执行者的截断、溢出与恢复次数。
+
+**怎样比较模型组合。** `stats pairs` 按任务当时的规划者与执行者组合分组。每项通过任务分摊的 Token 包含同组未通过任务和交付请求的用量。假如 3 个任务通过 2 个，合计花费 0.90 美元，每项通过任务分摊 0.45 美元。缺价时省略费用均值，零通过时省略两项均值。请用相似的任务与权限比较，同组仍可能包含不同思考级别和执行模式。执行者窗口发生变化时，截断次数和请求数按实际调用窗口分别显示。缺失的窗口数据不参与该项分组。
 
 ### 无头模式与 CLI 参数
 
@@ -213,6 +218,7 @@ pi --model orchestrator \
 - 工具返回后，终端工作提示和 RPC 的 `setStatus` 会区分复核文件、等待响应、整理答复和生成正文。正式正文继续通过原生 assistant 文本事件交付。
 - 正文从 `message_update.assistantMessageEvent` 中的 `text_delta` 事件读取，逐段追加 `delta`。收到 `message_end` 且 `stopReason: "stop"` 时，用最终消息**替换**当前正文。收到 `error` 或 `aborted` 时丢弃本次草稿。用户已经看到的片段无法撤回。首段出现前遇到普通供应商故障会回退到核验过的回答，正文开始后不会重试或再发一份。
 - 工具回执的 `details.delivery: "pending"` 表示生成正文时这条回执已经写入，其中的文字可用于回退。会话条目 `pi-orchestrator.delivery` 另存交付状态、供应商上报的用量、可用时的首段耗时和原生增量数。状态、审计与统计命令按当前分支的任务 ID 合并记录。用 `/orchestrator status` 或 `/orchestrator audit` 查看正文耗时、首段等待和实际增量数。
+- 新回执的 `details.metrics` 包含 `timing`、`plannerReads`、`executor` 和可选的 `plannerContinued`。交付条目中的 `timing` 覆盖工具阶段计时，不累加。`firstReplyMs` 从扩展接收请求起算，`metric.firstTextMs` 仅从交付请求开始计到首个可公开的原生增量。`approvedText: true` 表示按工程验收原文交付。发生 `fallback` 时，`textDeltas` 只计已转发的原生增量。
 - `contexts.planner` 和 `contexts.executor` 分别提供占用量 `tokens`、窗口 `window`、可选的估算标记 `estimated`、最近请求 `request` 和裁剪原因 `reduction`。`sessionTokens` 表示当前分支累计。`historyChange` 说明重建原因。`summarizing` 和 `recovery` 表示正在生成摘要或恢复。最终 `callMetrics` 包含摘要调用。
 
 - `executionMode` 记录生效模式。等待确认时的进度包含 `approvalStartedAt`。RPC 客户端会收到方法为 `confirm` 的 `extension_ui_request`。要执行，回复 `{"type":"extension_ui_response","id":"<请求 ID>","confirmed":true}`。拒绝或取消确认只保留计划。未设时限时会等到收到响应或任务中断，无法处理确认的客户端可使用 `plan`。
@@ -347,7 +353,7 @@ sequenceDiagram
 
 1. **公开交付。** `orchestrate_run` 负责实时进度，完成校验后授权本地适配器在下一条 assistant 消息里生成流式正文。该请求不带角色内部记录，也无法调用工具。Pi 自身的 `reason === "direct"` 压缩请求在 `auto` 模式使用执行者，在 `ask` 和 `plan` 模式使用规划者。
 2. **阶段权限。** TypeBox 校验 `answer_directly`、`submit_plan`、`submit_work`、`finish_review`。每个阶段只开放相应的完成工具。
-3. **证据核验。** 明确写入会推进修订版本。Shell 和其他可能修改工作区的工具使用工作区指纹。副作用未知时，历史证据失效。验收引用的每条证据都须成功且属于当前修订。改动后还需一次未改变最终版本的检查，并核对必跑命令。
+3. **证据核验。** 明确写入会推进修订版本。Shell 和其他可能修改工作区的工具使用工作区指纹。副作用未知时，历史证据失效。验收引用的每条证据都须成功且属于当前修订。改动后还需一次未改变最终版本的检查，并核对必跑命令。Git 变更路径按页扫描。若工作区扫描超时、过大或不完整，标为 `unknown`，使旧证据失效。Git 忽略的文件、工作区外部和两次快照间已恢复的变化不在检测保证内。
 4. **用量统计。** 前缀改变时，仅在重放副本中使受影响的历史用量失效。原始用量、费用与缓存统计保留在任务账本中。实际发出的请求中完整可见的结果才算作完整证据。
 
 ### 模块职责
@@ -360,6 +366,7 @@ sequenceDiagram
 | [`src/plan-approval.ts`](src/plan-approval.ts) | 显示计划、在终端滚动查看、处理 RPC 确认与取消 |
 | [`src/session-recovery.ts`](src/session-recovery.ts) | 在当前分支定位历史任务、记录取消信息、从压缩后的会话恢复核对提示 |
 | [`src/task-audit.ts`](src/task-audit.ts) | 本地查询任务详情，展示必跑命令的最终结果 |
+| [`src/task-status.ts`](src/task-status.ts) | 展示当前活动、已结束任务状态和交付耗时 |
 | [`src/session-stats.ts`](src/session-stats.ts) | 按用户消息去重，统计当前分支的结果、返工成效、耗时和用量 |
 | [`src/diagnostics.ts`](src/diagnostics.ts) | 限制供应商诊断文本长度、遮盖常见凭证字段并给出处理建议 |
 | [`src/deadline.ts`](src/deadline.ts) | 任务时限和模型、只读工具的取消处理 |
@@ -369,22 +376,31 @@ sequenceDiagram
 | [`src/steering.ts`](src/steering.ts) | 仅供规划者使用的中断提醒及命令、路径、网址分段读取 |
 | [`src/planner-thread.ts`](src/planner-thread.ts) | 规划者跨轮对话复用及文件版本核对 |
 | [`src/run.ts`](src/run.ts) | 任务生命周期、阶段交接、验收返工、规划者跨轮上下文与最终结果 |
+| [`src/task-progress.ts`](src/task-progress.ts) | 阶段进度、心跳、稳定的快照与终态回执 |
+| [`src/task-metrics.ts`](src/task-metrics.ts) | 跨工具和公开交付的计时、计数与校验 |
+| [`src/metric-report.ts`](src/metric-report.ts) | 分支和模型组合的延迟分位数、执行恢复及上下文连续性 |
 | [`src/stage-config.ts`](src/stage-config.ts) | 选择阶段所用模型、工具权限和提示词，校验规划者提交的答复或计划 |
 | [`src/stage-runner.ts`](src/stage-runner.ts) | 单个阶段内的模型与工具调用、私有对话记录和完成条件校验 |
-| [`src/stage-loop-guard.ts`](src/stage-loop-guard.ts) | 识别重复读取、重复恢复查询和交替失败 |
+| [`src/stage-tools.ts`](src/stage-tools.ts) | 批次校验、并行或顺序调度以及恢复查询 |
+| [`src/tool-dispatch.ts`](src/tool-dispatch.ts) | Pi 工具调用、进度和并发读取，按原顺序返回结果 |
+| [`src/stage-loop-guard.ts`](src/stage-loop-guard.ts) | 识别重复读取、纠错和工具失败，控制截断与溢出后的恢复 |
 | [`src/model-call.ts`](src/model-call.ts) | 通过 Pi 注册表调用模型及生成摘要，记录重试、用量和耗时 |
-| [`src/delivery.ts`](src/delivery.ts) | 无工具的规划者请求、文件版本复核、正文增量和交付用量统计 |
+| [`src/delivery.ts`](src/delivery.ts) | 无工具请求、文件复核与工程正文逐段核对 |
+| [`src/host-replies.ts`](src/host-replies.ts) | Pi 交付队列、取消、状态提示及跨版本计费 |
 | [`src/live-stream.ts`](src/live-stream.ts) | 公开正文预览、模型活动计数和工具输出节流 |
-| [`src/workflow-state.ts`](src/workflow-state.ts) | 纯净工作流状态类型、`Usage` 与输入缓存命中率汇总（`summarizeInputCacheHit` / `summarizeTotalsCacheHit`）、`SteerAbortError` 与确定性阶段进度条状态解析 |
+| [`src/workflow-state.ts`](src/workflow-state.ts) | 工作流状态、阶段显示和调用诊断 |
+| [`src/usage.ts`](src/usage.ts) | 用量、费用和缓存命中率汇总 |
+| [`src/receipt.ts`](src/receipt.ts) | 持久化回执、命令结果与可选字段的一致性校验 |
 | [`src/criteria.ts`](src/criteria.ts) | 轻量级验收条件匹配（`findCriterionCheck`）、关键词提取与“通过态/证据引用”分离解析 |
 | [`src/host-tools.ts`](src/host-tools.ts) | 识别内置和带只读标注的工具，提取操作目标和显示标签 |
-| [`src/evidence.ts`](src/evidence.ts) | 执行宿主工具、并发读取、记录结果并维护工作区修订版本 |
+| [`src/evidence.ts`](src/evidence.ts) | 登记工具结果、核对工作区副作用并维护证据修订号 |
 | [`src/concurrency.ts`](src/concurrency.ts) | 限制工作区指纹计算和文件版本检查的并发数 |
 | [`src/evidence-checks.ts`](src/evidence-checks.ts) | 校验直接答复和验收引用的证据，包括必跑命令的成功记录 |
 | [`src/retry.ts`](src/retry.ts) | 临时流错误/异常判定与有界退避重试器（`callModelWithRetry`） |
-| [`src/workspace.ts`](src/workspace.ts) | 支持取消信号的 Git 根目录工作区指纹（含大仓库熔断与非 Git 受限目录兜底）及目标文件快照，用于检测任意工具对工作区的变更 |
+| [`src/workspace.ts`](src/workspace.ts) | 可取消的 Git 变更分批扫描、非 Git 目录指纹与目标文件快照 |
 | [`src/pi-budget.ts`](src/pi-budget.ts) | 使用宿主同版本 SDK 公开的预算接口，独立可执行版使用 Pi 内置估算 |
-| [`src/context.ts`](src/context.ts) | 原生用量估算与压缩、角色消息配对、完整证据追踪 |
+| [`src/context-budget.ts`](src/context-budget.ts) | 计算每个模型的输入窗口、输出余量与压缩条件 |
+| [`src/context.ts`](src/context.ts) | 通过具名请求组装上下文，维护历史、工具配对和证据可见性 |
 | [`src/contracts.ts`](src/contracts.ts) | `answer_directly`、`submit_plan`、`submit_work`、`finish_review` 的 TypeBox 参数契约 |
 | [`src/profile.ts`](src/profile.ts) | 纯函数式候选模型解析（无语言环境副作用）、角色互换与校验、配置版本校验、原子化写入 `orchestrator.json` 及运行参数更新 |
 | [`src/picker.ts`](src/picker.ts) | 角色选择、筛选、键盘和鼠标输入处理 |
@@ -409,8 +425,11 @@ npm run benchmark
 
 离线基准测量大小窗口下的编排、进度消息序列化、最多一万段正文的转发、工作区指纹、展开视图重绘和长会话追问。测试和基准均无需 API 密钥。[查看测量方法和示例结果](docs/orchestrator/verification.md)
 
+[优化规格与验收指标](docs/orchestrator/spec.md)列出了工程交付、工作区、上下文和成本的验收条件。`node --test test/architecture.test.mjs` 单独检查静态依赖环、主函数复杂度和请求接口。`npm run benchmark` 还对照同一批读取的不同分组方式，检查验收原文交付的输入量不会随对话增长。
+
 回归测试覆盖以下场景。
 
+- `test/pi-fixture.mjs` 共享离线 Pi 环境与 RPC 断言。`orchestrator.test.mjs`、`pi-session.test.mjs`、`pi-approval.test.mjs`、`pi-delivery.test.mjs` 分别覆盖命令行、会话、审批和公开交付。
 - `test/installed.test.mjs` 从开发仓库外的独立 Git 安装目录启动 Pi，分别在有无外部 SDK 文件时检查注册、正文流和预算估算。
 - `test/delivery.test.mjs` 要求客户端先收到第一段，模型才允许继续生成。集成测试覆盖终端、JSON、RPC、纯文本打印、中断、计量和会话恢复。
 - `test/runtime.test.mjs` 检查发送前的 SDK 请求参数、恢复防重放、增量正文与工具输出、连续十轮工程任务、Pi 摘要及会话重建。基准测试分别模拟十万次连续工具更新和十万段写入增量。
