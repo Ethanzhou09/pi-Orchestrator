@@ -7,6 +7,7 @@ import { branchStatsText, branchTokens, pairStatsText, summarizeBranch } from ".
 import { taskAuditText } from "../src/task-audit.ts";
 import { ProgressClock, validMetrics, validTiming } from "../src/task-metrics.ts";
 import { TaskProgress } from "../src/task-progress.ts";
+import { taskStatusLines } from "../src/task-status.ts";
 import { emptyUsage } from "../src/usage.ts";
 
 const requests = {requests: 3, truncated: 1, recovered: 1, overflows: 0, overflowRecovered: 0};
@@ -97,6 +98,18 @@ test("tokens per accepted task include failed attempts even without prices", () 
   assert.match(pairStatsText(tasks, t("en")), /Tokens per accepted task 400/);
   assert.match(pairStatsText(tasks, t("zh")), /每项通过任务分摊 400 tok/);
   assert.doesNotMatch(pairStatsText(tasks.slice(3), t("en")), /Tokens per accepted|NaN|Infinity/);
+});
+
+test("status keeps saved model usage and only reports end-to-end timing once delivery settles", () => {
+  const pending = taskStatusLines({...receipt, delivery: "pending"}, "Awaiting public text", t("en")).join("\n");
+  assert.match(pending, /Awaiting public text/);
+  assert.doesNotMatch(pending, /First activity|Request to first text|Last task: .*700ms/);
+  const sent = taskStatusLines({...receipt, delivery: "streamed"}, "Stale working message", t("en")).join("\n");
+  assert.match(sent, /Request to first text 500ms/);
+  assert.match(sent, /fixture\/p[\s\S]*fixture\/e/);
+  assert.doesNotMatch(sent, /Stale working message/);
+  const legacy = taskStatusLines({...receipt, metrics: undefined}, undefined, t("zh")).join("\n");
+  assert.doesNotMatch(legacy, /首次反馈|请求到首段|NaN/);
 });
 
 test("a valid matching delivery replaces tool timing without mutating the receipt or double billing", () => {

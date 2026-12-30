@@ -55,7 +55,11 @@ function measure(file, name) {
   return { lines: line(fn.end - 1) - line(fn.getStart(source)) + 1, branches, parameters: fn.parameters.length };
 }
 
-for (const [file, name, maxLines] of [["stage-runner.ts", "runStage", 150], ["run.ts", "runTask", 180]]) {
+for (const [file, name, maxLines] of [
+  ["stage-runner.ts", "runStage", 150],
+  ["run.ts", "runTask", 180],
+  ["commands.ts", "handleStatus", 75],
+]) {
   test(name + " keeps orchestration separate from detailed policy", t => {
     const { lines, branches } = measure(file, name);
     t.diagnostic(name + " " + lines + " lines, " + branches + " direct branches");

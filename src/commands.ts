@@ -1,22 +1,20 @@
 import { getSupportedThinkingLevels, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fuzzyFilter } from "@earendil-works/pi-tui";
-import { formatDuration, formatTokens } from "./format.ts";
+import { formatTokens } from "./format.ts";
 import { getLocaleSetting, normalizeLanguage, parseLocaleInput, resolveLanguage, setLocaleSetting, t, type LocaleSetting } from "./i18n.ts";
-import { timingLine } from "./metric-report.ts";
 import { pickRoleModels } from "./picker.ts";
 import {
   candidates, choice, loadProfile, loadStoredSettings, modelName, readStoredLocale, swapRoleChoices,
   type Profile, type Roles, type SettingsPatch, type StoredSettings,
 } from "./profile.ts";
 import type { ModelLimits } from "./provider.ts";
-import { actionLabel, latestTask, recoveryLines } from "./session-recovery.ts";
-import { taskAuditText, taskStatusLabel } from "./task-audit.ts";
+import { latestTask, recoveryLines } from "./session-recovery.ts";
+import { taskAuditText } from "./task-audit.ts";
+import { taskStatusLines } from "./task-status.ts";
 import { branchStatsText, pairStatsText } from "./session-stats.ts";
 import { executionModes, parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
-import { summarizeCallDiagnostics, type Activity } from "./workflow-state.ts";
-import { summarizeTotalsCacheHit, usageCostText } from "./usage.ts";
-import { contextLines, liveUsage, performanceLines, workingMessage } from "./workflow.ts";
+import type { Activity } from "./workflow-state.ts";
 
 export { parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
 
@@ -221,59 +219,7 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
   const language = languageNotice(current?.locale);
   if (language) lines.push(language);
   if (latest && latest.kind !== "finished") lines.push(...recoveryLines(latest, m));
-  if (details?.totals) {
-    if (details.status === "running") {
-      lines.push([m.workflow.currentTask, formatDuration(Date.now() - details.startedAt), workingMessage(details, m)].join(" · "));
-      const usage = liveUsage(details, m);
-      const operations = (details.operationOffset ?? 0) + details.operations.length;
-      if (operations) usage.push(m.workflow.toolCallsCount(operations));
-      if (usage.length) lines.push("  " + usage.join(" · "));
-    } else {
-      const statusText = taskStatusLabel(details, m);
-      const dur = details.durationMs !== undefined ? " · " + formatDuration(details.durationMs) : "";
-      lines.push(m.ext.statusLastTask(statusText, dur));
-      if (details.delivery === "pending") lines.push("  " + (deps.getReplyStatus() ?? m.ext.delivery.pending));
-      if (details.status === "partial") lines.push(m.audit.hint);
-      const interrupted = details.operations?.filter(op => op.state === "interrupted");
-      if (interrupted?.length) lines.push(m.run.verifyInterrupted, ...interrupted.map(op => "  " + actionLabel(op)));
-      for (const line of performanceLines(details, m)) lines.push("  " + line);
-      const timing = timingLine(details, m);
-      if (timing) lines.push("  " + timing);
-    }
-    if (details.historyChange && Object.hasOwn(m.workflow.rebuild, details.historyChange)) {
-      lines.push("  " + m.workflow.rebuilt + " · " + m.workflow.rebuild[details.historyChange]);
-    }
-    for (const line of contextLines(details, m)) lines.push("  " + line);
-    for (const [label, roleTotals] of [
-      [m.ext.statusRolePlanner, details.totals.planner],
-      [m.ext.statusRoleExecutor, details.totals.executor],
-    ] as const) {
-      if (!roleTotals.calls) {
-        lines.push("  " + label + " " + roleTotals.model + " · " + m.workflow.unused);
-        continue;
-      }
-      const cost = usageCostText([roleTotals], m);
-      lines.push(m.ext.statusRoleRow(
-        label,
-        roleTotals.model,
-        roleTotals.calls,
-        roleTotals.usage.totalTokens,
-        roleTotals.usage.input,
-        roleTotals.usage.output,
-        roleTotals.usage.cacheRead,
-        cost,
-      ));
-    }
-    const overall = summarizeTotalsCacheHit(details.totals);
-    if (overall) {
-      lines.push("  " + m.workflow.cacheHitRate(overall.percent, formatTokens(overall.cacheRead), formatTokens(overall.totalInput)));
-    }
-    const diag = details.status !== "running" ? summarizeCallDiagnostics(details.callMetrics) : undefined;
-    if (diag) {
-      const firstEvent = diag.slowestFirstEventMs !== undefined ? formatDuration(diag.slowestFirstEventMs) : undefined;
-      lines.push("  " + m.workflow.transportDiagnostics(diag.count, diag.fallbacks, diag.fallbackTransport, firstEvent, diag.latestMessage));
-    }
-  }
+  if (details?.totals) lines.push(...taskStatusLines(details, deps.getReplyStatus(), m));
   ctx.ui.notify(lines.join("\n"), current ? "info" : "warning");
 }
 
