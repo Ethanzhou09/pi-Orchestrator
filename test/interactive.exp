@@ -38,10 +38,10 @@ see {→ fixture-e/e}
 send -- "\033"
 after 200
 submit "Update sample.txt to OK and verify it."
-see {Orchestrator.*指派任务}
-see {Check its contents}
 see {执行者正在工作}
 send -- "\017"
+see {Orchestrator.*指派任务}
+see {Check its contents}
 see {E1 write sample.txt}
 see {提交验收}
 see {E2 read sample.txt}

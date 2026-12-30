@@ -52,21 +52,21 @@ test("workflowView renders Pi's empty error details in collapsed and expanded vi
   }
 });
 
-test("historical tool titles follow the recorded models after a switch and stay isolated by row", () => {
+test("expanded titles use the recorded models after a switch and stay isolated by row", () => {
   const theme = { fg: (_, text) => text, bold: text => text };
-  const current = { planner: "fresh/now", executor: "fresh/new" };
   const state = {};
-  const call = workflowCallView(theme, { isPartial: false, durationMs: 123, state }, current);
+  const call = workflowCallView(theme, { expanded: true, state });
   const roles = totals();
   roles.planner.model = "old/\x1b[31myesterday\x1b[0m";
   roles.executor.model = "old/worker";
-  workflowView({ status: "answered", totals: roles, operations: [] }, { expanded: false }, theme, { state });
+  workflowView({ status: "answered", totals: roles, operations: [] }, { expanded: true }, theme, { state });
   assert.deepEqual(call.render(90), ["Orchestrator · yesterday ⟶ worker"]);
-  assert.deepEqual(workflowCallView(theme, { state: {}, isPartial: false }, current).render(90), ["Orchestrator"]);
-  assert.match(workflowCallView(theme, { state: {}, isPartial: true }, current).render(90)[0], /now ⟶ new/);
-  const sameId = { planner: "local/model-1", executor: "cloud/\x1b[33mmodel-1\x1b[0m" };
-  assert.deepEqual(workflowCallView(theme, { isPartial: true }, sameId).render(90),
-    ["Orchestrator · local/model-1 ⟶ cloud/model-1"]);
+  assert.deepEqual(workflowCallView(theme, { state: {}, expanded: true }).render(90), ["Orchestrator"]);
+  assert.deepEqual(workflowCallView(theme, { state, expanded: false }).render(90), []);
+  roles.planner.model = "local/model-1";
+  roles.executor.model = "cloud/\x1b[33mmodel-1\x1b[0m";
+  workflowView({ status: "running", totals: roles, operations: [] }, { expanded: true }, theme, { state });
+  assert.deepEqual(call.render(90), ["Orchestrator · local/model-1 ⟶ cloud/model-1"]);
 });
 
 test("cost labels distinguish billed zero, partial pricing, unpriced roles, and unused models", () => {
@@ -214,13 +214,13 @@ test("live handoffs wrap once per layout while counts, stage changes and new rep
   assert.match(changed, /✓ Review[^]*● Repair[^]*new work/);
   assert.equal(reads, 1);
   assert.doesNotMatch(view(3, false).render(80).join("\n"), /fourth/);
-  assert.equal(reads, 2);
+  assert.equal(reads, 1, "the compact view does not traverse the handoff");
   const reopened = view(3, true);
   assert.match(reopened.render(80).join("\n"), /fourth/);
   reopened.render(60);
   reopened.invalidate();
   reopened.render(60);
-  assert.equal(reads, 5);
+  assert.equal(reads, 4);
 });
 
 test("resolveStageStates handles running, terminal, repair, and legacy states", () => {

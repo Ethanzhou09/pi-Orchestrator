@@ -5,6 +5,8 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Keep the folded terminal view to five live rows and two result rows. Conversations leave only the reply. Prioritize failed checks, confirmed file changes and test summaries, with the full timeline behind Pi's expand shortcut.
+- Track foreground and background workers independently in the terminal. Keep outstanding targets in a stable order, distinguish staged drafts from confirmed writes, and attribute the latest Executor context sample to its worker.
 - Run optional workers in isolated sessions, with background read batches, exclusive live work and private drafts for disjoint text files. The Planner decides how many workers to start. All independent assignments in a batch start together. Pi read batches retain native scheduling.
 - Request a fresh independent review, including a review-only path with no automatic edits. Track routes, worker counts and worker IDs in progress, receipts and local reports.
 - Report P50, P95 and sample sizes for first activity, first public text, longest silence and active time. Separate direct answers from delegated tasks and exclude manual approval waits. Track Planner reuse, rebuilds, read grouping, Executor truncation by window and recovery in local branch statistics.

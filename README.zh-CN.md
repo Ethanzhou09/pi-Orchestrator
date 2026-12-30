@@ -127,7 +127,7 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 
 ## 交互式 TUI 展示
 
-底栏显示当前模型组合和思考级别。界面默认使用英语。可通过 `/orchestrator config lang auto` 跟随系统语言，或用 `PI_ORCHESTRATOR_LANG` 临时指定语言。输入缓存命中率按 `cacheRead / (input + cacheRead + cacheWrite)` 计算。
+底栏显示主模型和思考级别。用 `/orchestrator status` 查看完整配置。界面默认使用英语。可通过 `/orchestrator config lang auto` 跟随系统语言，或用 `PI_ORCHESTRATOR_LANG` 临时指定语言。输入缓存命中率按 `cacheRead / (input + cacheRead + cacheWrite)` 计算。
 
 ### 模型选择器
 
@@ -150,9 +150,17 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 
 ### 实时工作流与展开审计视图
 
-卡片随实际流程显示直接操作、协作和复核状态。并行时可以看到执行者编号、活跃数与已完成数。文件草稿只显示安全的文件名和字符数。准备阶段不代表工具已执行，折叠视图保留最近几次操作，并发读取时展示最多三个仍在等待的目标。
+**折叠视图**最多占 5 行，任务结束后最多保留 2 行。纯对话直接显示回复。单次查询只占 1 行，影响未知的工具仅标明已返回。执行中可以看到当前工具、文件改动和命令退出码。失败时优先显示受阻的检查和已经写入的文件。草稿待写入和实际写入分开标明。
 
-Bash、构建、测试、自定义和 MCP 工具通过 Pi 上报进度时，卡片会滚动展示清理后的日志。工具结束后，最后三行会保留到下一次模型请求中，最多 512 个字符。静默工具仍显示耗时。读取、搜索和文件修改不会在预览中回显源码。展开长清单时，当前动作和日志位于最下方。
+前台和后台任务按执行者编号分别更新。失败、重试、恢复和等待较久的任务优先显示，其余入选任务按启动顺序排好。显示行数不限制并发数量。下面是 40 个任务只剩两个仍在等待时的折叠视图。
+
+```text
+● 委派任务 · 38/40 已结束         ctrl+o
+  W39 src/module-39.ts · 等待模型
+  W40 src/module-40.ts · 等待模型
+```
+
+Pi 的工作提示显示当前阶段和等待时间。Bash、构建、测试、自定义和 MCP 工具上报日志时，卡片优先展示失败行和测试汇总。工具结束后，下一次模型请求期间最多保留 3 行脱敏摘录，共 512 个字符以内。读取、搜索和文件修改不会在预览中回显源码。展开长清单时，当前动作和日志位于最下方。
 
 **终端交互、JSON 和 RPC 默认开启正式正文流式输出。** 通过校验后，规划者会额外发起一次无工具请求，正文以同一条 assistant 消息交付。此次请求会增加用量和首段等待。卡片不显示规划草稿、私有推理或验收草稿。
 
@@ -161,10 +169,10 @@ Bash、构建、测试、自定义和 MCP 工具通过 Pi 上报进度时，卡�
 
 用 `/orchestrator config stream off` 或仅本进程有效的 `--orchestrator-stream off` 跳过额外请求，直接交付工具回执中的原文。关闭后，直接回答仍可在卡片中显示临时预览。纯文本 `pi -p`、只交付计划和未完成任务也会跳过该请求。脚本可用 `pi --mode json --model orchestrator -p "介绍这个项目"` 读取流式正文。
 
-按 `Ctrl+O` 展开完整时间线、返工原因、写入的文件、工具耗时、逐项验收和分角色上下文。每个角色可查看最近一次请求的输入、输出及输入缓存命中率。请求尚未返回时标明估算。分支累计包括已有有效任务记录和本次编排的用量。阶段耗时只计算一次并发读取的重叠时间。
+按 `Ctrl+O` 展开完整时间线、返工原因、写入的文件、工具耗时、逐项验收和分角色上下文。并发执行者各有独立窗口，汇总处标明最近采样的执行者编号。请求尚未返回时标明估算。每个角色可查看最近一次请求的输入、输出及输入缓存命中率。本轮用量和当前分支累计单独显示。阶段耗时只计算一次并发读取的重叠时间。
 
 <div align="center">
-<img src="docs/assets/tui-workflow.svg" alt="Pi Orchestrator 工作流视图" width="92%" />
+<img src="docs/assets/tui-workflow.svg" alt="Pi Orchestrator 展开复核详情示意图" width="92%" />
 </div>
 
 ---
@@ -230,12 +238,12 @@ pi --model orchestrator \
 **JSON 与 RPC 客户端。** 每条 `tool_execution_update.partialResult.details` 都是当时的进度快照。筛选 `toolName === "orchestrate_run"`，用每条新快照替换旧快照。聊天正文只保留最终 assistant 消息。
 
 - `modelState` 包含阶段、计时起点以及可选的当前分块字符数、工具名和调用序号 `toolIndex`。交错返回的工具调用独立计数。`modelState.draft` 只含计数或文件名，其中 `contentChars` 统计已生成的内容长度，核对记录数不代表通过数。`batchProgress.pending` 最多列出三个尚未完成的读取目标。
-- `toolProgress.output` 是当前滚动日志，`recentOutput` 关联最近一次操作的 ID 和脱敏后的日志末尾。两者只用于过程展示。关闭正文流式输出时，`answerPreview` 和 `streamingPreview` 仅用于卡片预览。
+- `toolProgress.output` 是当前滚动日志，`recentOutput` 关联最近一次操作的 ID 和脱敏后的日志摘录。两者只用于过程展示。关闭正文流式输出时，`answerPreview` 和 `streamingPreview` 仅用于卡片预览。
 - 工具返回后，终端工作提示和 RPC 的 `setStatus` 会区分复核文件、等待响应、整理答复和生成正文。正式正文继续通过原生 assistant 文本事件交付。
 - 正文从 `message_update.assistantMessageEvent` 中的 `text_delta` 事件读取，逐段追加 `delta`。收到 `message_end` 且 `stopReason: "stop"` 时，用最终消息**替换**当前正文。收到 `error` 或 `aborted` 时丢弃本次草稿。用户已经看到的片段无法撤回。首段出现前遇到普通供应商故障会回退到核验过的回答，正文开始后不会重试或再发一份。
 - 工具回执的 `details.delivery: "pending"` 表示生成正文时这条回执已经写入，其中的文字可用于回退。会话条目 `pi-orchestrator.delivery` 另存交付状态、供应商上报的用量、可用时的首段耗时和原生增量数。状态、审计与统计命令按当前分支的任务 ID 合并记录。用 `/orchestrator status` 或 `/orchestrator audit` 查看正文耗时、首段等待和实际增量数。
 - 新回执的 `details.metrics` 包含 `timing`、`plannerReads`、`executor` 和可选的 `plannerContinued`。交付条目中的 `timing` 覆盖工具阶段计时，不累加。`firstReplyMs` 从扩展接收请求起算，`metric.firstTextMs` 仅从交付请求开始计到首个可公开的原生增量。`approvedText: true` 表示按工程验收原文交付。发生 `fallback` 时，`textDeltas` 只计已转发的原生增量。
-- `contexts.planner` 和 `contexts.executor` 分别提供占用量 `tokens`、窗口 `window`、可选的估算标记 `estimated`、最近请求 `request` 和裁剪原因 `reduction`。`sessionTokens` 表示当前分支累计。`historyChange` 说明重建原因。`summarizing` 和 `recovery` 表示正在生成摘要或恢复。最终 `callMetrics` 包含摘要调用。
+- `contexts.planner` 和 `contexts.executor` 分别提供占用量 `tokens`、窗口 `window`、可选的估算标记 `estimated`、最近请求 `request` 和裁剪原因 `reduction`。委派时 `contexts.executor.workerId` 指出读数所属的执行者。`sessionTokens` 表示当前分支累计。`historyChange` 说明重建原因。`summarizing` 和 `recovery` 表示正在生成摘要或恢复。最终 `callMetrics` 包含摘要调用。
 
 - `executionMode` 记录生效模式。等待确认时的进度包含 `approvalStartedAt`。RPC 客户端会收到方法为 `confirm` 的 `extension_ui_request`。要执行，回复 `{"type":"extension_ui_response","id":"<请求 ID>","confirmed":true}`。拒绝或取消确认只保留计划。未设时限时会等到收到响应或任务中断，无法处理确认的客户端可使用 `plan`。
 - `planned` 表示只交付计划。`approval` 记录适用时的决定和等候时长。`accepted` 表示工程结果通过对应校验，不能据此推断有独立复核。
@@ -351,6 +359,7 @@ flowchart TD
 | [`src/requirements.ts`](src/requirements.ts) | 用户明确要求和结构化验收条件的绑定 |
 | [`src/work-proof.ts`](src/work-proof.ts) | 校验最终文件、命令和引用，生成操作回执 |
 | [`src/task-progress.ts`](src/task-progress.ts) | 阶段进度、心跳、稳定的快照与终态回执 |
+| [`src/worker-progress.ts`](src/worker-progress.ts) | 分别跟踪当前批次执行者的阶段、工具、草稿元数据和上下文采样 |
 | [`src/task-metrics.ts`](src/task-metrics.ts) | 跨工具和公开交付的计时、计数与校验 |
 | [`src/metric-report.ts`](src/metric-report.ts) | 分支和模型组合的延迟分位数、执行恢复及上下文连续性 |
 | [`src/stage-config.ts`](src/stage-config.ts) | 选择阶段所用模型、工具权限和提示词，校验规划者提交的答复或计划 |
@@ -380,7 +389,9 @@ flowchart TD
 | [`src/picker.ts`](src/picker.ts) | 角色选择、筛选、键盘和鼠标输入处理 |
 | [`src/picker-view.ts`](src/picker-view.ts) | 宽屏和窄屏布局、可见行计算、模型能力和价格展示 |
 | [`src/terminal-text.ts`](src/terminal-text.ts) | 清理终端控制字符，按显示宽度缩短模型 ID 和路径 |
-| [`src/workflow.ts`](src/workflow.ts) | 响应式 TUI 渲染器（`workflowCallView` 与 `workflowView`），支持 O(1) 折叠计数、模型响应实时状态、嵌套工具日志、验收矩阵与分角色用量/费用/缓存命中率明细 |
+| [`src/workflow.ts`](src/workflow.ts) | Pi 工作提示、预览、展开的时间线、验收和分角色用量明细 |
+| [`src/compact-view.ts`](src/compact-view.ts) | 折叠视图的行数、列宽和快捷键提示 |
+| [`src/task-presentation.ts`](src/task-presentation.ts) | 从结构化记录选择文件、检查和执行者，筛选展示用日志 |
 | [`src/i18n.ts`](src/i18n.ts) | 系统语言自动识别与中英文双语界面文案目录 |
 | [`src/format.ts`](src/format.ts) | Token 数量、美元费用、耗时、短模型名与文本截断的统一工具 |
 

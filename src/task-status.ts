@@ -12,7 +12,7 @@ type Labels = ReturnType<typeof t>;
 function runningLines(details: Activity, m: Labels) {
   const elapsed = formatDuration(Date.now() - details.startedAt);
   const lines = [[m.workflow.currentTask, elapsed, workingMessage(details, m)].join(" · ")];
-  const usage = liveUsage(details, m);
+  const usage = liveUsage(details, m, false);
   const operations = (details.operationOffset ?? 0) + details.operations.length;
   if (operations) usage.push(m.workflow.toolCallsCount(operations));
   if (usage.length) lines.push("  " + usage.join(" · "));

@@ -12,6 +12,7 @@ import { PlannerThread } from "../src/planner-thread.ts";
 import { runTask } from "../src/run.ts";
 import { emptyUsage } from "../src/workflow-state.ts";
 import { workflowView } from "../src/workflow.ts";
+import { WorkerProgress } from "../src/worker-progress.ts";
 import { workspaceFingerprint } from "../src/workspace.ts";
 
 const model = id => ({ id, provider: "fixture", api: "fixture", input: ["text"], contextWindow: 8192, maxTokens: 1024 });
@@ -216,6 +217,36 @@ function measureDraw() {
 const draws = Array.from({ length: 6 }, measureDraw).slice(1);
 const mid = field => Number(draws.map(item => item[field]).sort((a,b) => a - b)[2].toFixed(2));
 console.log(JSON.stringify({ operations: 1000, redraws: 50, liveMs: mid("liveMs"), scrollbackMs: mid("scrollbackMs") }));
+
+// Advance one assignment per event, painting a fixed number of frames. The
+// folded screen must still identify the two outstanding targets at any scale.
+for (const count of [40, 1000]) {
+  const jobs = Array.from({ length: count }, (_, i) => ({
+    id: "W" + (i + 1), assignment: { mode: "read", task: "src/feature-" + (i + 1) + ".ts" },
+  }));
+  const workers = new WorkerProgress(jobs);
+  const state = {};
+  let maxRows = 0, previous = -1, frames = 0;
+  const start = performance.now();
+  for (let i = 0; i <= count - 2; i++) {
+    if (i) workers.settle(jobs[i - 1].id, false);
+    const workerBatch = workers.snapshot();
+    const frame = Math.floor((i * 32) / (count - 2));
+    if (frame === previous) continue;
+    previous = frame;
+    const view = workflowView({ ...base, status: "running", operations: [], workerBatch },
+      { expanded: false, isPartial: true }, theme, { state, isError: false, keyHint: () => "" });
+    for (const width of [42, 80]) {
+      const rows = view.render(width);
+      maxRows = Math.max(maxRows, rows.length);
+      frames++;
+      assert.ok(rows.some(row => row.includes("W" + (i + 1) + " ")));
+      if (i === count - 2) assert.equal(rows.length, 3);
+    }
+  }
+  assert.ok(maxRows <= 5);
+  console.log(JSON.stringify({ workers: count, frames, maxRows, ms: Number((performance.now() - start).toFixed(2)) }));
+}
 
 // Four review rounds with unchanged multilingual reports while the reviewer reads more files.
 const report = "该脚本把最近 48 个小时的事件写入文件。结合 src/services/timeline.ts 中核对过的记录完成了 12 处改动，证据 E47、E72、E93。\n".repeat(24);

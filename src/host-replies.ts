@@ -82,7 +82,9 @@ export class HostReplies {
         ...request, registry: ctx.modelRegistry, cwd: ctx.cwd, signal,
         onProgress: ({ phase, chars }) => {
           if (this.#active !== active) return;
-          const message = labels[phase] + (chars ? " · " + m.workflow.streamed(chars) : "");
+          // Pi is already painting text deltas. A throttled count beside the
+          // visible reply falls behind and causes a second redraw for each update.
+          const message = labels[phase] + (chars && ctx.mode !== "tui" ? " · " + m.workflow.streamed(chars) : "");
           if (this.#status === message) return;
           this.#status = message;
           if (ctx.mode === "rpc") ctx.ui.setStatus(ENTRY, message);

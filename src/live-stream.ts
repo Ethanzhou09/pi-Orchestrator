@@ -4,6 +4,7 @@ import { answerTool, planTool, reportTool, reviewTool, stageFileTool } from "./c
 import { displayText } from "./diagnostics.ts";
 import { sliceText } from "./format.ts";
 import { READ_TOOLS, WRITE_TOOLS } from "./host-tools.ts";
+import { logExcerpt } from "./task-presentation.ts";
 import { capStreamPreview, MAX_STREAM_PREVIEW_CHARS, type LiveActivity, type ModelPhase, type ModelState } from "./workflow-state.ts";
 
 // Bound repaint work independently of provider chunk size. First output and transitions are immediate.
@@ -223,8 +224,11 @@ export function toolUpdates(name: string, signal: AbortSignal, publish: Publish)
       // The next model request may start before Pi paints the final onUpdate.
       // Retain only a small, already masked excerpt, never the tool result.
       if (!output || signal.aborted) return;
-      const tail = output.split("\n").filter(line => line.trim()).slice(-3).join("\n");
-      return tail.length > 512 ? "…" + sliceText(tail, tail.length - 511) : tail;
+      const lines = logExcerpt(output, 3);
+      if (!lines.length) return;
+      const limit = Math.floor((513 - lines.length) / lines.length);
+      return lines.map(line => line.length <= limit ? line :
+        sliceText(line, 0, limit - 41) + "…" + sliceText(line, line.length - 40)).join("\n");
     },
   };
 }

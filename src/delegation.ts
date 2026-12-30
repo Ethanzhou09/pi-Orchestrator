@@ -96,7 +96,10 @@ async function runWorkers(runtime: StageRuntime, jobs: Job[], guard: Guard) {
     } finally {
       counts.active--;
       counts.finished++;
-      if (!signal.aborted) events.publish();
+      if (!signal.aborted) {
+        if (job.error) counts.failed++;
+        events.workerSettled(job.id, !!job.error);
+      }
     }
   }
   const settled = await Promise.allSettled(jobs.map(run));
@@ -120,7 +123,7 @@ async function publish(runtime: StageRuntime, jobs: Job[], guard: Guard) {
     }
     // No publication until every target passes. Pi still authorizes each individual
     // write. Never replay or undo earlier writes if a later target is rejected.
-    for (const { job, call, check } of pending) {
+    for (const [index, { job, call, check }] of pending.entries()) {
       signal.throwIfAborted();
       const result = await ledger.executeAndRecordTool({
         ctx,
@@ -134,7 +137,6 @@ async function publish(runtime: StageRuntime, jobs: Job[], guard: Guard) {
         beforeDispatch: check,
         onStart: operation => events.publish({ operation, workerId: job.id, operationStartedAt: Date.now() }),
       });
-      events.publish();
       const { record } = result;
       if (
         result.isError ||
@@ -147,6 +149,9 @@ async function publish(runtime: StageRuntime, jobs: Job[], guard: Guard) {
           "Publication not confirmed at " + result.record.id + ". Inspect the operation ledger before continuing."
         );
       }
+      // Publications from one job are contiguous. Don't report completion on its first file.
+      if (job !== pending[index + 1]?.job) events.filesPublished(job.id);
+      events.publish();
     }
   } catch (error) {
     signal.throwIfAborted();
@@ -179,10 +184,17 @@ export function delegation(runtime: StageRuntime): Delegate {
     const counts = (events.workers ??= { total: 0, active: 0, peak: 0, finished: 0, failed: 0 });
     counts.total += jobs.length;
     events.route = "delegated";
+    events.startBatch(jobs);
     const execute = async (scope: StageRuntime) => {
-      await runWorkers(scope, jobs, guard);
-      await publish(scope, jobs, guard);
-      counts.failed += jobs.filter(job => job.error).length;
+      const previousFailures = counts.failed;
+      try {
+        await runWorkers(scope, jobs, guard);
+        await publish(scope, jobs, guard);
+      } finally {
+        // A rejected publication may fail additional jobs after execution ended.
+        if (!scope.signal.aborted) counts.failed = previousFailures + jobs.filter(job => job.error).length;
+        events.endBatch();
+      }
       if (jobs.some(j => j.error && j.assignment.mode && j.assignment.mode !== "read")) lastFailure = ledger.entries.length;
       return jobs.map(job => reply(scope, job));
     };
@@ -215,6 +227,7 @@ export function delegation(runtime: StageRuntime): Delegate {
     async collect() {
       if (!pending) throw new Error("No running background workers.");
       try {
+        events.publish();
         return await pending.result;
       } finally {
         pending = undefined;

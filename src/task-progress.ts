@@ -6,6 +6,7 @@ import type { PreparedPlanTurn } from "./planner-thread.ts";
 import { modelName, type Profile } from "./profile.ts";
 import { ProgressClock, type TaskMetrics } from "./task-metrics.ts";
 import { cloneTotals, emptyUsage, sumUsage, type Totals } from "./usage.ts";
+import { WorkerProgress, type WorkerJob } from "./worker-progress.ts";
 import {
   capStreamPreview, previewHandoff, type Activity, type BudgetInfo, type CallMetric, type ContextStatus,
   type FinishedDetails, type LiveActivity, type Milestone, type Stage, type WorkerCounts, type Route,
@@ -32,7 +33,8 @@ export class TaskProgress {
   readonly #executor: TaskMetrics["executor"] = { requests: 0, truncated: 0, recovered: 0, overflows: 0, overflowRecovered: 0 };
   readonly totals: Totals;
   readonly clock: ProgressClock;
-  #live: LiveActivity = {};
+  #main: LiveActivity = {};
+  #batch?: WorkerProgress;
   #preview?: ReturnType<typeof previewHandoff>;
   #budget?: BudgetInfo;
   #contexts?: ContextStatus["contexts"];
@@ -66,6 +68,25 @@ export class TaskProgress {
 
   get nodeIndex() { return this.#timeline.length - 1; }
 
+  startBatch(jobs: readonly WorkerJob[]) {
+    this.#main = {};
+    this.#batch = new WorkerProgress(jobs);
+  }
+
+  workerSettled(id: string, failed: boolean) {
+    this.#batch?.settle(id, failed);
+    this.clock.activity();
+    this.#render();
+  }
+
+  filesPublished(id: string) {
+    this.#batch?.published(id);
+  }
+
+  endBatch() {
+    this.#batch = undefined;
+  }
+
   #dispatchState() {
     const route = this.route ?? (this.ledger.hasActions ? "direct" : undefined);
     return {
@@ -95,18 +116,25 @@ export class TaskProgress {
     const input = metric.input + metric.cacheRead + metric.cacheWrite;
     const tokens = metric.totalTokens ?? input + metric.output;
     if (metric.summary || !metric.contextWindow || !tokens || metric.stopReason === "error" || metric.stopReason === "aborted") return;
-    this.#contexts = { ...this.#contexts, [metric.role]: {
+    const context = {
+      ...(metric.workerId ? {workerId: metric.workerId} : {}),
       window: metric.contextWindow, tokens, reduction: metric.reduction,
       request: { input, output: metric.output, cacheRead: metric.cacheRead },
-    } };
+    };
+    this.#contexts = { ...this.#contexts, [metric.role]: context };
+    if (metric.workerId) this.#batch?.sample(metric.workerId, context);
   }
 
-  setBudget(budget: BudgetInfo, role: "planner" | "executor" = this.stage === "execute" ? "executor" : "planner") {
+  setBudget(budget: BudgetInfo, role: "planner" | "executor" = this.stage === "execute" ? "executor" : "planner", workerId?: string) {
     if ((this.stage === "execute") === (role === "executor")) this.#budget = budget;
-    this.#contexts = { ...this.#contexts, [role]: {
-      window: budget.contextWindow, tokens: budget.estimatedInput, estimated: true,
-      reduction: budget.reduction, request: this.#contexts?.[role]?.request,
-    } };
+    const previous = workerId ? this.#batch?.get(workerId)?.context : this.#contexts?.[role];
+    const context = {
+      ...(workerId ? {workerId} : {}),
+      window: budget.contextWindow, tokens: budget.estimatedInput, estimated: true as const,
+      reduction: budget.reduction, request: workerId === previous?.workerId ? previous?.request : undefined,
+    };
+    if (workerId) this.#batch?.sample(workerId, context);
+    this.#contexts = { ...this.#contexts, [role]: context };
     if (budget.contextReduced) this.#reduced = true;
   }
 
@@ -121,13 +149,12 @@ export class TaskProgress {
     };
   }
 
-  #render() {
+  #render(activity = this.#main) {
     const { local, onActivity, profile } = this.#start;
     const operations = this.ledger.operationsSnapshot(local ? undefined : LIVE_OPERATION_LIMIT);
     const operationOffset = this.ledger.operations.length - operations.length;
     const criteria = this.#preview?.criteria ?? this.criteria;
     const { recentOutput } = this.ledger;
-    const activity = this.#live;
     onActivity({
       status: "running", executionMode: profile.executionMode ?? "auto", stage: this.stage,
       timeline: [...(this.#preview?.timeline ?? this.#timeline)],
@@ -138,6 +165,7 @@ export class TaskProgress {
       ...(!activity.operation && !activity.streamingPreview && !activity.answerPreview && recentOutput &&
         recentOutput.id === operations.at(-1)?.id ? { recentOutput } : {}),
       ...activity,
+      ...(local && this.#batch ? {workerBatch: this.#batch.snapshot()} : {}),
       startedAt: this.#startedAt, totals: cloneTotals(this.totals),
       criteria: criteria ? [...criteria] : undefined,
       repairRound: this.repairRound, currentBudget: this.#budget,
@@ -147,6 +175,8 @@ export class TaskProgress {
 
   publish = (activity: LiveActivity = {}) => {
     const model = activity.modelState;
+    const id = activity.workerId;
+    const previous = id && this.#batch ? this.#batch.get(id)?.phase : this.#main.modelState?.phase;
     const last = this.ledger.operations.at(-1);
     const settled = last && !last.state && last.id !== this.#lastSettled;
     if (settled) this.#lastSettled = last.id;
@@ -154,11 +184,14 @@ export class TaskProgress {
     // A heartbeat, a waiting spinner or another private reasoning character is not.
     if (settled || activity.operation || activity.retrying || activity.recovery || activity.answerPreview ||
         activity.streamingPreview || activity.approvalStartedAt !== undefined ||
-        (model && model.phase !== "waiting" && (model.phase !== this.#live.modelState?.phase || model.tool))) {
+        (model && model.phase !== "waiting" && (model.phase !== previous || model.tool))) {
       this.clock.activity();
     }
-    this.#live = activity;
-    this.#render();
+    // TUI can keep a complete batch alongside the parent. Preserve individual
+    // worker events on the wire, without serializing a whole batch for each delta.
+    if (id) this.#batch?.update(id, activity);
+    else this.#main = activity;
+    this.#render(this.#start.local ? this.#main : activity);
   };
 
   enter(stage: Stage, title: string, messages: string[] = []) {
@@ -187,9 +220,9 @@ export class TaskProgress {
 
   heartbeat(signal: AbortSignal) {
     const timer = setInterval(() => {
-      const live = this.#live;
+      const live = this.#main;
       const since = live.approvalStartedAt ?? live.modelState?.startedAt ?? live.operationStartedAt;
-      if (!signal.aborted && (live.retrying?.retryAt || (since !== undefined && Date.now() - since >= 3000))) this.#render();
+      if (!signal.aborted && (this.#batch || live.retrying?.retryAt || (since !== undefined && Date.now() - since >= 3000))) this.#render();
     }, 2000);
     const stop = () => clearInterval(timer);
     // Keep timed headless runs alive when only AbortSignal.timeout() remains.
@@ -209,7 +242,7 @@ export class TaskProgress {
     const { profile } = this.#start;
     const success = status === "answered" || status === "accepted";
     if (success && !profile.streamFinal) this.publish({
-      modelState: { phase: "generating", startedAt: this.#live.modelState?.startedAt ?? Date.now() },
+      modelState: { phase: "generating", startedAt: this.#main.modelState?.startedAt ?? Date.now() },
       streamingPreview: capStreamPreview(displayText(text)),
     });
     const details: FinishedDetails = {

@@ -199,7 +199,7 @@ function stageRequests(scope: StageScope, sessionId: string, tools: StageTools) 
     runtime.events.setBudget({
       model: modelName(model), estimatedInput, contextWindow: window, maxTokens,
       ...(request.contextReduced ? { contextReduced: true, reduction } : {}),
-    }, role);
+    }, role, runtime.workerId);
     runtime.progress(labels.budgetProgress(phase, modelName(model), estimatedInput, window));
     const { response } = await requestStageModel({
       ...base, context: request.context, maxTokens, sessionId,
@@ -279,7 +279,7 @@ export async function runStage(runtime: StageRuntime, stage: Stage) {
       pending = recovery.check(response, model, kind, maxTokens, ledger);
       if (pending) {
         appendStageExchange(contextState, [userMessage(pending.hint)]);
-        runtime.events.publish({ recovery: pending.issue });
+        runtime.events.publish({ recovery: pending.issue, workerId: runtime.workerId });
         continue;
       }
       const outcome = await tools.handle(response, {

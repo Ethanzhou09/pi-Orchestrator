@@ -1,7 +1,7 @@
 import type { AssistantMessageDiagnostic } from "@earendil-works/pi-ai";
 import type { ReductionReason } from "./context.ts";
 import type { HistoryChange } from "./planner-thread.ts";
-import type { Review, Stage, TaskStatus } from "./contracts.ts";
+import type { Assignment, Review, Stage, TaskStatus } from "./contracts.ts";
 import { diagnosticText } from "./diagnostics.ts";
 import type { CommandCheck } from "./evidence-checks.ts";
 import { sliceText } from "./format.ts";
@@ -42,16 +42,19 @@ export type BudgetInfo = {
   contextReduced?: true;
   reduction?: ReductionReason;
 };
+export type RoleContext = {
+  /** Concurrent executors have separate windows. This sample belongs to this worker only. */
+  workerId?: string;
+  window: number;
+  tokens: number;
+  estimated?: true;
+  reduction?: ReductionReason;
+  request?: { input: number; output: number; cacheRead: number };
+};
 export type ContextStatus = {
   historyChange?: HistoryChange;
   sessionTokens?: number;
-  contexts?: Partial<Record<Role, {
-    window: number;
-    tokens: number;
-    estimated?: true;
-    reduction?: ReductionReason;
-    request?: { input: number; output: number; cacheRead: number };
-  }>>;
+  contexts?: Partial<Record<Role, RoleContext>>;
 };
 export type RetryInfo = { attempt: number; maxAttempts: number; reason: string; retryAt?: number };
 export type ModelPhase = "waiting" | "thinking" | "generating";
@@ -111,9 +114,30 @@ export type CallMetric = {
 
 export type Route = "direct" | "delegated" | "reviewed" | "independent";
 export type WorkerCounts = {total: number; active: number; finished: number; peak: number; failed: number};
+/** Transient TUI metadata. Never store assignments, worker replies or tool output here. */
+export type WorkerRow = {
+  id: string;
+  mode: NonNullable<Assignment["mode"]>;
+  file?: string;
+  phase: ModelPhase | "tool" | "retry" | "recovery" | "staged" | "publishing" | "finished" | "failed";
+  since: number;
+  operation?: string;
+  preparing?: string;
+  draft?: ModelState["draft"];
+  context?: RoleContext;
+};
+export type WorkerBatch = {
+  background: boolean;
+  finished: number;
+  failed: number;
+  rows: readonly WorkerRow[];
+  /** Sanitized, transient onUpdate output of a single live work assignment. */
+  output?: string;
+};
 export type Activity = ContextStatus & {
   route?: Route;
   workers?: WorkerCounts;
+  workerBatch?: WorkerBatch;
   workerId?: string;
   status: "running";
   executionMode?: ExecutionMode;

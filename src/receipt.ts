@@ -79,7 +79,8 @@ export function usableReceipt(details: FinishedDetails): boolean {
   for (const role of ["planner", "executor"] as const) {
     const ctx = details.contexts?.[role];
     if (ctx === undefined) continue;
-    if (!nonnegative(ctx?.window) || !nonnegative(ctx.tokens)) return false;
+    if (!nonnegative(ctx?.window) || !nonnegative(ctx.tokens) ||
+        (ctx.workerId !== undefined && (role !== "executor" || !validWorker(ctx.workerId, details)))) return false;
     const req = ctx.request;
     if (req !== undefined && ![req?.input, req?.output, req?.cacheRead].every(nonnegative)) return false;
   }

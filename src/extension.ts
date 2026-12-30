@@ -15,7 +15,7 @@ import { applyRecovery, cancellationEntry, cancellationRecord, replayResult, res
 import { branchTokens } from "./session-stats.ts";
 import { RUN_TOOL, type TaskSnapshot } from "./task-input.ts";
 import { resolveHostStreamOptionsForContext, RoleSessionPool } from "./transport.ts";
-import { modelPairLabels, workingMessage, workflowCallView, workflowView, type WorkflowDetails } from "./workflow.ts";
+import { modelPairLabels, tuiWorkingMessage, workingMessage, workflowCallView, workflowView, type WorkflowDetails } from "./workflow.ts";
 import { SteerAbortError, type Activity } from "./workflow-state.ts";
 
 const selected = (model?: { provider: string; id: string }) => model?.provider === ENTRY && model.id === ENTRY;
@@ -75,7 +75,8 @@ export default function orchestrator(pi: ExtensionAPI) {
       lastConfig = config;
       const pair = modelPairLabels({ planner: modelName(config.planner), executor: modelName(config.executor) });
       const mode = config.executionMode === "auto" ? "" : " · " + t().mode.names[config.executionMode];
-      const label = `Orchestrator${mode} · ${pair.planner} (${config.planner.thinkingLevel}) → ${pair.executor} (${config.executor.thinkingLevel})`;
+      const main = `Orchestrator${mode} · ${pair.planner} (${config.planner.thinkingLevel})`;
+      const label = ctx.mode === "tui" ? main : main + ` → ${pair.executor} (${config.executor.thinkingLevel})`;
       ctx.ui.setStatus(ENTRY, label);
     } else {
       if (config) lastConfig = config;
@@ -255,6 +256,7 @@ export default function orchestrator(pi: ExtensionAPI) {
     exposure: "model-only",
     defaultActive: false,
     executionMode: "sequential",
+    renderShell: "self",
     parameters: runParameters,
     async execute(id, { runId }, hostSignal, update, ctx) {
       const m = t();
@@ -295,10 +297,10 @@ export default function orchestrator(pi: ExtensionAPI) {
           { ...config, streamFinal: !!model },
           snapshot,
           signal,
-          s => ctx.ui.setStatus(ENTRY, s),
+          s => { if (ctx.mode !== "tui") ctx.ui.setStatus(ENTRY, s); },
           activity => {
             currentActivity = activity;
-            const nextWorking = workingMessage(activity, m);
+            const nextWorking = ctx.mode === "tui" ? tuiWorkingMessage(activity, m) : workingMessage(activity, m);
             if (nextWorking !== lastWorking) ctx.ui.setWorkingMessage(nextWorking);
             lastWorking = nextWorking;
             const publicOutput = activity.answerPreview ?? activity.toolProgress?.output;
@@ -340,11 +342,7 @@ export default function orchestrator(pi: ExtensionAPI) {
       }
     },
     renderCall(_args, theme, context) {
-      return workflowCallView(
-        theme,
-        context,
-        lastConfig ? { planner: modelName(lastConfig.planner), executor: modelName(lastConfig.executor) } : undefined,
-      );
+      return workflowCallView(theme, context);
     },
     renderResult(result, options, theme, context) {
       const errorText = context.isError ? result.content.filter(b => b.type === "text").map(b => b.text).join(" ") : undefined;

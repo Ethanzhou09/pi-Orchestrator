@@ -612,7 +612,7 @@ test("workflowView shows input cache hit rate when expanded in zh and en, and om
   writeFileSync(probePath, `import assert from "node:assert/strict";
     import { setLocaleSetting } from ${JSON.stringify(join(root, "src/i18n.ts"))};
     import { emptyUsage } from ${JSON.stringify(join(root, "src/workflow-state.ts"))};
-    import { workflowView } from ${JSON.stringify(join(root, "src/workflow.ts"))};
+    import { tuiWorkingMessage, workflowView } from ${JSON.stringify(join(root, "src/workflow.ts"))};
     export default function(pi) {
       pi.registerCommand("probe-cache-ui", {
         async handler() {
@@ -683,9 +683,11 @@ test("workflowView shows input cache hit rate when expanded in zh and en, and om
             modelState: { phase: "thinking", startedAt: Date.now() - 4000 },
           };
           setLocaleSetting("zh");
-          assert.match(workflowView(runningThinking, { expanded: false }, theme, ctx).render(100).join("\\n"), /正在思考/);
+          assert.match(tuiWorkingMessage(runningThinking), /正在思考/);
+          assert.deepEqual(workflowView(runningThinking, { expanded: false }, theme, ctx).render(100), []);
           setLocaleSetting("en");
-          assert.match(workflowView(runningThinking, { expanded: false }, theme, ctx).render(100).join("\\n"), /Thinking/);
+          assert.match(tuiWorkingMessage(runningThinking), /Thinking/);
+          assert.deepEqual(workflowView(runningThinking, { expanded: false }, theme, ctx).render(100), []);
 
           const previewLines = Array.from({ length: 15 }, (_, i) => "Line " + (i + 1) + "\\x1b[31m!");
           const runningPreview = {

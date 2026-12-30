@@ -127,7 +127,7 @@ The Planner chooses how many workers to use, including zero. All independent ass
 
 ## Interactive TUI
 
-The footer shows the active pairing and thinking levels. The UI defaults to English. Run `/orchestrator config lang auto` to follow the system locale or set `PI_ORCHESTRATOR_LANG` for a temporary override. Input cache hit rate is calculated as `cacheRead / (input + cacheRead + cacheWrite)`.
+The footer shows the main model and its thinking level. Use `/orchestrator status` to inspect the full configuration. The UI defaults to English. Run `/orchestrator config lang auto` to follow the system locale or set `PI_ORCHESTRATOR_LANG` for a temporary override. Input cache hit rate is calculated as `cacheRead / (input + cacheRead + cacheWrite)`.
 
 ### Model picker
 
@@ -150,9 +150,17 @@ Run `/orchestrator` to configure both roles. Below 62 columns, the picker shows 
 
 ### Live Workflow &amp; Expanded Audit View
 
-The live card follows the active path. It shows worker IDs, active and finished counts, and file names and character counts for drafts. Preparation is provisional. The card keeps recent operations visible, and parallel reads show the completed count and up to three outstanding targets.
+**The folded view** uses up to five lines during a task and at most two afterwards. A conversation shows just the reply. A single lookup fits on one line. If Pi cannot determine the workspace impact, the line reports that the tool returned. Edits and command exit codes stay visible during the next request. When work stops, the blocking check and any confirmed write take precedence. A draft is marked as staged until Pi writes it.
 
-When Bash, a test runner or a custom or MCP tool sends Pi progress, the card shows the cleaned log tail. The last three lines remain visible during the next model request, up to 512 characters. Silent tools still show elapsed time. File reads, searches and edits never echo source text in the preview. The active row stays below long checklists in the expanded view.
+Foreground and background workers update independently. Failures, retries, recovery and longer waits get priority. Other visible workers stay in launch order. The display limit leaves concurrency unchanged. With two of forty workers still waiting, the view looks like this.
+
+```text
+● Workers · 38/40 finished        ctrl+o
+  W39 src/module-39.ts · Waiting
+  W40 src/module-40.ts · Waiting
+```
+
+Pi's working indicator shows the phase and wait time. When Bash, a test runner or a custom or MCP tool sends Pi progress, the log preview prioritizes failures and test summaries. Up to three sanitized lines totaling at most 512 characters remain visible during the next model request. File reads, searches and edits never echo source text in the preview. The active row stays below long checklists in the expanded view.
 
 **The final answer streams by default** in the terminal, JSON and RPC modes. After validation, the Planner makes one extra request without tools. Pi displays the result in a single assistant message. This adds usage and can increase time to first text. Planning, reasoning and review drafts stay private.
 
@@ -161,10 +169,10 @@ When Bash, a test runner or a custom or MCP tool sends Pi progress, the card sho
 
 Use `/orchestrator config stream off` or pass `--orchestrator-stream off` for one process to deliver the tool receipt verbatim and skip the extra request. Direct answers can then show a labeled preview in the card. Plain `pi -p`, plans and incomplete tasks also skip the extra call. For a script, use `pi --mode json --model orchestrator -p "Explain this project"` to read the stream.
 
-Press `Ctrl+O` for the full timeline, repairs, files written, tool durations, checks and separate context readings. Each role shows its latest input/output and input cache hit rate when available. A pending request shows an estimate. The branch total counts orchestration usage across valid receipts, including this task. Stage time counts overlapping reads once.
+Press `Ctrl+O` for the full timeline, repairs, files written, tool durations, checks and separate context readings. Concurrent workers have independent context windows. The Executor reading identifies the sampled worker. Each role shows its latest input/output and input cache hit rate when available. A pending request shows an estimate. Task usage and the cumulative branch total appear separately. Stage time counts overlapping reads once.
 
 <div align="center">
-<img src="docs/assets/tui-workflow.svg" alt="Pi Orchestrator Workflow View" width="92%" />
+<img src="docs/assets/tui-workflow.svg" alt="Example of an expanded review in Pi Orchestrator" width="92%" />
 </div>
 
 ---
@@ -231,12 +239,12 @@ pi --model orchestrator \
 Filter for `toolName === "orchestrate_run"`. Replace the previous snapshot on each event. Only the final assistant message belongs in the chat transcript.
 
 - `modelState` reports phase, start time and optional current block size, tool name and `toolIndex`. Interleaved calls keep separate counts. The optional `modelState.draft` holds counts such as `contentChars` or a filename. Check counts are provisional until validation. `batchProgress.pending` lists up to three outstanding reads.
-- `toolProgress.output` is the live log. `recentOutput` pairs the last operation ID with a short sanitized tail. Both are transient. With streaming off, `answerPreview` and `streamingPreview` are card updates only.
+- `toolProgress.output` is the live log. `recentOutput` pairs the last operation ID with a short sanitized excerpt. Both are transient. With streaming off, `answerPreview` and `streamingPreview` are card updates only.
 - After the tool returns, the terminal working message and RPC `setStatus` distinguish file verification, waiting, reply preparation and writing. Only the native assistant text events carry the streamed answer.
 - For the reply, append each `message_update.assistantMessageEvent.delta` of type `text_delta`. On `message_end` with `stopReason: "stop"`, **replace** the live text with the final message. Discard the live text on `error` or `aborted`. Already displayed text cannot be recalled. An ordinary provider failure before any text falls back to the validated answer. Once output starts, there is no retry or second answer.
 - A tool receipt with `details.delivery: "pending"` predates the public request. Its text is the validated fallback. The session entry `pi-orchestrator.delivery` records the outcome, reported usage, time to first text and native delta count where available. Status, audit and stats join it to the same run on the current branch. Use `/orchestrator status` or `/orchestrator audit` to check delivery time, time to first text and the number of deltas.
 - New `details.metrics` include `timing`, `plannerReads`, `executor` and optional `plannerContinued`. The delivery entry's `timing` replaces the tool measurement. `firstReplyMs` starts at the initial request. `metric.firstTextMs` starts at public delivery and ends at the first forwarded native delta. `approvedText: true` indicates an exact reviewed reply. During `fallback`, `textDeltas` counts only forwarded native chunks.
-- `contexts.planner` and `contexts.executor` report `tokens`, `window`, optional `estimated`, latest `request` and a `reduction` reason. `sessionTokens` is cumulative for the branch. `historyChange` explains a rebuild. `summarizing` and `recovery` indicate summary work or a bounded continuation. The final `callMetrics` includes any summary attempt.
+- `contexts.planner` and `contexts.executor` report `tokens`, `window`, optional `estimated`, latest `request` and a `reduction` reason. For delegated work, `contexts.executor.workerId` identifies the worker that produced the sample. `sessionTokens` is cumulative for the branch. `historyChange` explains a rebuild. `summarizing` and `recovery` indicate summary work or a bounded continuation. The final `callMetrics` includes any summary attempt.
 
 - `executionMode` records the effective setting. In `ask`, `approvalStartedAt` marks the wait. RPC clients receive an `extension_ui_request` with method `confirm`. Reply with `{"type":"extension_ui_response","id":"<request id>","confirmed":true}` to proceed. A negative response or dismissal keeps the plan. With no deadline, the wait lasts until a reply or interruption. Use `plan` if your client cannot handle dialogs.
 - `planned` means a plan was delivered without execution. `approval` records the decision and wait where applicable. `accepted` means the engineering result passed the applicable checks. Inspect the route to distinguish independent review.
@@ -352,6 +360,7 @@ Explicit writes, detected changes and unknown effects advance the revision. Inde
 | [`src/requirements.ts`](src/requirements.ts) | Literal user requirements and typed acceptance criteria |
 | [`src/work-proof.ts`](src/work-proof.ts) | Verification of files, commands and citations, plus mechanical receipts |
 | [`src/task-progress.ts`](src/task-progress.ts) | Stage progress, heartbeat, snapshots and the final tool receipt |
+| [`src/worker-progress.ts`](src/worker-progress.ts) | Per-worker phases, tools, draft metadata and context samples for the open batch |
 | [`src/task-metrics.ts`](src/task-metrics.ts) | Time and counters across the tool and the public request, with validation |
 | [`src/metric-report.ts`](src/metric-report.ts) | Branch and model-pair percentiles, recovery and continuity |
 | [`src/stage-config.ts`](src/stage-config.ts) | Role model, tool permissions, instructions, and planner completion rules for each stage |
@@ -381,7 +390,9 @@ Explicit writes, detected changes and unknown effects advance the revision. Inde
 | [`src/picker.ts`](src/picker.ts) | TUI model selection, filtering, keyboard and mouse input |
 | [`src/picker-view.ts`](src/picker-view.ts) | Wide and compact layouts, visible ranges, model capabilities and prices |
 | [`src/terminal-text.ts`](src/terminal-text.ts) | Terminal-safe labels and width-aware shortening of model IDs and filenames |
-| [`src/workflow.ts`](src/workflow.ts) | Responsive TUI renderer (`workflowCallView` &amp; `workflowView`) with O(1) collapsed counts, live model-phase status, nested tool logs, criteria matrix, and usage/cost/cache-hit breakdown |
+| [`src/workflow.ts`](src/workflow.ts) | Pi working indicator, previews, expanded timeline, checks and per-role usage breakdown |
+| [`src/compact-view.ts`](src/compact-view.ts) | Folded rows, terminal width and key hints |
+| [`src/task-presentation.ts`](src/task-presentation.ts) | Select files, checks and workers from recorded events and rank log lines for display |
 | [`src/i18n.ts`](src/i18n.ts) | Automatic system locale detection and bilingual Chinese/English UI message catalogs |
 | [`src/format.ts`](src/format.ts) | Shared formatting and clipping helpers for tokens, USD costs, durations, short model IDs, and bounded text |
 

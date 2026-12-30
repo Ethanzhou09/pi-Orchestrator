@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAssistantMessageEventStream, fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
 import { HostReplies } from "../src/host-replies.ts";
+import { t } from "../src/i18n.ts";
 import { localProvider } from "../src/provider.ts";
 import { deliveryEntry } from "../src/session-recovery.ts";
 import { emptyUsage } from "../src/usage.ts";
@@ -16,7 +17,7 @@ const messages = [
   { role: "toolResult", toolName: "orchestrate_run", toolCallId: runId, content: [fauxText(approved)] },
 ];
 
-function fixture({separate = true, ownsRun = () => true} = {}) {
+function fixture({separate = true, ownsRun = () => true, mode = "rpc"} = {}) {
   const entries = [], bills = [], remembered = [], invalidations = [], statuses = [];
   const source = createAssistantMessageEventStream();
   const started = Promise.withResolvers();
@@ -27,7 +28,10 @@ function fixture({separate = true, ownsRun = () => true} = {}) {
   };
   const replies = new HostReplies(pi, {invalidate: reason => invalidations.push(reason)}, () => statuses.push("idle"));
   const ctx = {
-    mode: "rpc", cwd: process.cwd(), ui: {setStatus: (_key, state) => statuses.push(state)},
+    mode, cwd: process.cwd(), ui: {
+      setStatus: (_key, state) => { assert.equal(mode, "rpc"); statuses.push(state); },
+      setWorkingMessage: state => { assert.equal(mode, "tui"); statuses.push(state); },
+    },
     modelRegistry: {streamSimple() { started.resolve(); return source; }},
   };
   replies.enqueue(ctx, {
@@ -39,6 +43,28 @@ function fixture({separate = true, ownsRun = () => true} = {}) {
   const start = () => provider.streamSimple({...planner, provider: "orchestrator"}, {messages});
   return {entries, bills, remembered, statuses, replies, start, invalidations, source, started: started.promise};
 }
+
+test("Pi receives both native deltas while only RPC reports a character counter", async () => {
+  const m = t();
+  for (const mode of ["tui", "rpc"]) {
+    const f = fixture({mode});
+    const chunks = ["Both ", "passed."];
+    let body = "";
+    for (const delta of chunks) {
+      body += delta;
+      f.source.push({type: "text_delta", contentIndex: 0, delta, partial: fauxAssistantMessage(body)});
+    }
+    f.source.push({type: "done", message: fauxAssistantMessage(body), reason: "stop"});
+    f.source.end();
+    const delivered = [];
+    for await (const event of f.start()) if (event.type === "text_delta") delivered.push(event.delta);
+    assert.deepEqual(delivered, chunks);
+    const writing = f.statuses.filter(status => status?.startsWith(m.ext.writing));
+    if (mode === "tui") assert.deepEqual(writing, [m.ext.writing]);
+    else assert.ok(writing[0]?.includes(m.workflow.streamed(chunks[0].length)));
+    assert.equal(f.entries[0].data.metric.textDeltas, chunks.length);
+  }
+});
 
 for (const separate of [true, false]) {
   test("Pi charges exactly once using " + (separate ? "host usage" : "assistant usage"), async () => {
