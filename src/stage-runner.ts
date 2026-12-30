@@ -149,22 +149,14 @@ export async function runStage(runtime: StageRuntime, stage: PlanStage | Execute
         : handoff;
 
       let cut: HistoryCut | undefined;
-      const prepare = () => prepareRoleRequest(
-        model,
-        systemPrompt,
-        closeStage ? completionTools : tools,
-        role === "planner" ? runtime.plannerHistory ?? snapshot.history : snapshot.history,
-        stageHandoff,
-        observations,
-        contextState,
-        window,
-        evidenceIndex,
-        stage.kind === "plan" ? undefined : stage.workerReport,
-        {
-          compaction, review: stage.kind === "review", recover: recovering,
-          onHistoryCut: maySummarize ? input => { cut = input; } : undefined,
-        },
-      );
+      const prepare = () => prepareRoleRequest({
+        model, systemPrompt, tools: closeStage ? completionTools : tools,
+        history: role === "planner" ? runtime.plannerHistory ?? snapshot.history : snapshot.history,
+        handoff: stageHandoff, observations, state: contextState, window, evidenceIndex,
+        workerReport: stage.kind === "plan" ? undefined : stage.workerReport,
+        compaction, review: stage.kind === "review", recover: recovering,
+        onHistoryCut: maySummarize ? input => { cut = input; } : undefined,
+      });
       let request = prepare();
       recovering = undefined;
       if (cut) {

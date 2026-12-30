@@ -1,10 +1,10 @@
-import type { Plan } from "./contracts.ts";
+import type { ShellTool } from "./contracts.ts";
 import { commandLabel, diagnosticText } from "./diagnostics.ts";
 
 export const READ_TOOLS = new Set(["read", "find", "grep", "ls"]);
 export const WRITE_TOOLS = new Set(["edit", "write"]);
 
-export type ShellTool = NonNullable<Plan["requiredCommands"]>[number]["tool"];
+export type { ShellTool } from "./contracts.ts";
 export const defaultShell: ShellTool = process.platform === "win32" ? "powershell" : "bash";
 
 export function isShellTool(name: string): name is ShellTool {

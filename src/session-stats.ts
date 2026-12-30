@@ -4,9 +4,8 @@ import { commandStates, type CommandCheck } from "./evidence-checks.ts";
 import { formatCost, formatDuration, formatTokens } from "./format.ts";
 import { t } from "./i18n.ts";
 import { includeDelivery, latestTask, readDelivery, receipt } from "./session-recovery.ts";
-import {
-  emptyUsage, hasUnknownCost, sumUsage, summarizeInputCacheHit, summarizePerformance, usageCostText, type FinishedDetails, type UsageTotal,
-} from "./workflow-state.ts";
+import { emptyUsage, hasUnknownCost, sumUsage, summarizeInputCacheHit, usageCostText, type UsageTotal } from "./usage.ts";
+import { summarizePerformance, type FinishedDetails } from "./workflow-state.ts";
 
 function roleStats() {
   return { calls: 0, usage: emptyUsage(), unknownCost: false };

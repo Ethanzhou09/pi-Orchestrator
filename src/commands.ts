@@ -13,7 +13,8 @@ import { actionLabel, latestTask, recoveryLines } from "./session-recovery.ts";
 import { taskAuditText, taskStatusLabel } from "./task-audit.ts";
 import { branchStatsText, pairStatsText } from "./session-stats.ts";
 import { executionModes, parseConfigArgs, parseInteractiveNumber } from "./settings.ts";
-import { summarizeCallDiagnostics, summarizeTotalsCacheHit, usageCostText, type Activity } from "./workflow-state.ts";
+import { summarizeCallDiagnostics, type Activity } from "./workflow-state.ts";
+import { summarizeTotalsCacheHit, usageCostText } from "./usage.ts";
 import { contextLines, liveUsage, performanceLines, workingMessage } from "./workflow.ts";
 
 export { parseConfigArgs, parseInteractiveNumber } from "./settings.ts";

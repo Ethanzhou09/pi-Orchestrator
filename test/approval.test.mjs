@@ -7,7 +7,7 @@ import { t } from "../src/i18n.ts";
 import { canAsk, confirmPlan, planPreview } from "../src/plan-approval.ts";
 import { defaults, parseConfigArgs, validateSettings } from "../src/settings.ts";
 import { performanceLines, workflowView, workingMessage } from "../src/workflow.ts";
-import { usableReceipt } from "../src/workflow-state.ts";
+import { usableReceipt } from "../src/receipt.ts";
 
 const profile = { ...defaults, executor: { provider: "example", id: "executor" } };
 

@@ -8,10 +8,8 @@ import { limits } from "./pi-budget.ts";
 import { modelName, type Role } from "./profile.ts";
 import { callModelWithRetry, isTransientStreamError, retryDelayFromHeaders, retryDelayMs } from "./retry.ts";
 import { DEFAULT_MAX_RETRY_DELAY_MS, type HostStreamOptions } from "./transport.ts";
-import {
-  summarizeDiagnostics, sumUsage, type LiveActivity, type CallMetric,
-  type RetryInfo, type Stage, type Totals,
-} from "./workflow-state.ts";
+import { summarizeDiagnostics, type LiveActivity, type CallMetric, type RetryInfo, type Stage } from "./workflow-state.ts";
+import { sumUsage, type Totals } from "./usage.ts";
 
 // A custom provider may support a window smaller than Pi's safety margin. If the
 // transport actually collapsed its public output limit to one, stop before HTTP.

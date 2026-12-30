@@ -78,7 +78,7 @@ test("32K/10K: Pi's actual payload drops to one with stale usage and recovers af
   const m = model("executor");
   const state = createStageContextState();
   const history = [user("Inspect project files.", 1)];
-  const build = () => prepareRoleRequest(m, "SYS", [tool("read")], history, "Plan", [], state);
+  const build = () => prepareRoleRequest({ model: m, systemPrompt: "SYS", tools: [tool("read")], history, handoff: "Plan", state });
   const originals = [];
   let request = build();
   for (const [i, length] of [35000, 35000, 37500].entries()) {
@@ -121,8 +121,10 @@ test("Pi model overrides, native clamp below the output ceiling and foreign hist
   assert.equal(settings.thinkingBudgets.high, 9000);
   const outer = reply(model("outer"), { type: "text", text: "earlier" }, { stopReason: "stop", usage: usage(31990, 9) });
   const history = [user("earlier"), outer, user("x".repeat(71000))];
-  const request = prepareRoleRequest(m, "system", [tool("read")], history, "work", [], createStageContextState(),
-    m.contextWindow, [], undefined, { compaction: settings.compactionFor(m) });
+  const request = prepareRoleRequest({
+    model: m, systemPrompt: "system", tools: [tool("read")], history,
+    handoff: "work", state: createStageContextState(), window: m.contextWindow, compaction: settings.compactionFor(m),
+  });
   const native = normalizeContext(request.context);
   assert.equal(request.contextReduced, false);
   assert.equal(request.estimatedInput, estimateContextTokens(native).tokens);
@@ -684,7 +686,7 @@ test("review rechecks cited executor files after external edits during the model
 test("the visible output ceiling follows the real SDK margin on a large reasoning window", async () => {
   const m = { ...model("large", 128000), maxTokens: 64000, reasoning: true };
   const history = [user("a".repeat(210000))];
-  const request = prepareRoleRequest(m, "system", [], history, "work", [], createStageContextState());
+  const request = prepareRoleRequest({ model: m, systemPrompt: "system", tools: [], history, handoff: "work", state: createStageContextState() });
   assert.ok(request.maxTokens < m.maxTokens);
   assert.equal(request.maxTokens, clampMaxTokensToContext(m, normalizeContext(request.context), m.maxTokens));
   assert.equal(await payloadLimit(m, request.context, request.maxTokens), request.maxTokens);
@@ -705,7 +707,10 @@ test("a tiny custom window may work, but Pi's actual one-token payload never rea
 
 test("same-named tools with a changed schema invalidate the old usage on replay only", () => {
   const m = model("planner"), state = createStageContextState(), history = [user("inspect")];
-  const request = (description = "read") => prepareRoleRequest(m, "SYS", [{ ...tool("read"), description }], history, "plan", [], state);
+  const request = (description = "read") => prepareRoleRequest({
+    model: m, systemPrompt: "SYS", tools: [{ ...tool("read"), description }], history,
+    handoff: "plan", state,
+  });
   request();
   const prior = reply(m, { type: "text", text: "not a receipt" }, { stopReason: "stop", usage: usage(3000, 3) });
   appendStageExchange(state, [prior]);
@@ -803,8 +808,10 @@ test("Pi and role budgets stay aligned over 360 actual packs with receipts, usag
     const m = { ...model("worker", window), maxTokens: window === 8192 ? 1024 : window === 32000 ? 10000 : 64000 };
     const state = createStageContextState(), history = [user("Inspect the tree", 0)];
     const tools = [tool("read")];
-    const build = recover => prepareRoleRequest(m, "Project rules", tools, history, "Verify current contents", [], state,
-      window, [], undefined, { recover });
+    const build = recover => prepareRoleRequest({
+      model: m, systemPrompt: "Project rules", tools, history,
+      handoff: "Verify current contents", state, window, recover,
+    });
     let request = build();
     let trimmed = false;
     for (let i = 1; i <= 120; i++) {

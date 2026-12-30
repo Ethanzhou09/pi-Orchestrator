@@ -427,7 +427,10 @@ test("C3: small stage windows retain only the packed exchanges and release old i
   const state = createStageContextState();
   const window = 2400;
   const current = { ...model("executor", window), input: ["text", "image"] };
-  const prepare = (limit = window) => prepareRoleRequest(current, "Fixture", [], history, "Handoff", [], state, limit);
+  const prepare = (limit = window) => prepareRoleRequest({
+    model: current, systemPrompt: "Fixture", tools: [], history,
+    handoff: "Handoff", state, window: limit,
+  });
   const prefix = prepare().context.messages;
   let request;
   let latestId;
@@ -532,7 +535,7 @@ test("overflow repacking recovers folded text under the new ID without reviving 
       content: [{ type: "text", text: JSON.stringify(envelope) }],
     }], [id], prior && new Map([[id, prior]]));
   }
-  const pack = window => prepareRoleRequest(current, "SYS", [], history, "Plan", [], state, window);
+  const pack = window => prepareRoleRequest({ model: current, systemPrompt: "SYS", tools: [], history, handoff: "Plan", state, window });
   add("E1", first);
   add("E2", "[Unchanged content already shown in E1]", "E1");
   const before = pack(12000);
@@ -1369,8 +1372,10 @@ test("changing the range or content of a large read allows continued exploration
 
 test("budget errors use the active retry window and reserve no notice for a single intact request", () => {
   const current = model("small", 4096);
-  const prepare = (length, window) => prepareRoleRequest(current, "Fixture", [],
-    [{ role: "user", content: "x".repeat(length), timestamp: 0 }], "Answer", [], createStageContextState(), window);
+  const prepare = (length, window) => prepareRoleRequest({
+    model: current, systemPrompt: "Fixture", tools: [], history: [{ role: "user", content: "x".repeat(length), timestamp: 0 }],
+    handoff: "Answer", state: createStageContextState(), window,
+  });
   // This custom transport has a window smaller than the SDK safety margin.
   // Find the exact native token boundary without encoding a chars/token constant.
   const overhead = prepare(0, 4096).estimatedInput;
@@ -1408,7 +1413,7 @@ test("context packing uses the available space for CJK, JSON escapes and emoji w
       role: "toolResult", toolName: "read", toolCallId: tc.id, timestamp: 0, isError: false,
       content: [{ type: "text", text: JSON.stringify({ evidenceId: "E1", isError: false, output }) }],
     }]);
-    const request = prepareRoleRequest(current, "Fixture", [], history, "Read", [], state);
+    const request = prepareRoleRequest({ model: current, systemPrompt: "Fixture", tools: [], history, handoff: "Read", state });
     const envelope = resultEnvelope(request.context.messages.at(-1));
     assert.equal(envelope.outputReduced, true);
     assert.equal(envelope.output.isWellFormed(), true);
@@ -1428,7 +1433,10 @@ test("oversize fresh reads displace optional history, and omitting oversized too
   const previous = { role: "user", content: "a".repeat(10240), timestamp: 1 };
   for (const withImage of [true, false]) {
     const state = createStageContextState();
-    const prepare = () => prepareRoleRequest(current, "Fixture", [], [previous, ...history], "Read", [], state);
+    const prepare = () => prepareRoleRequest({
+      model: current, systemPrompt: "Fixture", tools: [], history: [previous, ...history],
+      handoff: "Read", state,
+    });
     assert.ok(prepare().context.messages.includes(previous));
     const tc = read("note.md");
     const output = withImage ? "REPORT.".repeat(500) : "中文设计说明".repeat(3300);
@@ -1772,7 +1780,10 @@ test("latest exact attempt supersedes a prior pass without trusting display text
 test("append-only context matches rebuilt requests through clipping, window changes and old snapshots", () => {
   const state = createStageContextState();
   const current = model("executor", 24000);
-  const request = (s, window) => prepareRoleRequest(current, "System", [], history, "Handoff", [], s, window);
+  const request = (s, window) => prepareRoleRequest({
+    model: current, systemPrompt: "System", tools: [], history,
+    handoff: "Handoff", state: s, window,
+  });
   const saved = [];
   let fast = 0, packed = 0;
   for (let i = 0; i < 160; i++) {

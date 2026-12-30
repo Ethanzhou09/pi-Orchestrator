@@ -1,10 +1,10 @@
 import { createInitialSystemMessage, normalizeContext, type Api, type Context, type Message, type Model, type Tool, type ToolCall } from "@earendil-works/pi-ai";
-import { DEFAULT_COMPACTION_SETTINGS, DEFAULT_MAX_BYTES, findCutPoint, shouldCompact, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, findCutPoint, type DEFAULT_COMPACTION_SETTINGS, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { clipOneLine, sliceText } from "./format.ts";
 import { t } from "./i18n.ts";
-import { estimateInput, estimateMessageTokens as size, estimateTextTokens, limits } from "./pi-budget.ts";
-import { modelName } from "./profile.ts";
-import { emptyUsage } from "./workflow-state.ts";
+import { estimateInput, estimateMessageTokens as size, estimateTextTokens } from "./pi-budget.ts";
+import { roleBudget } from "./context-budget.ts";
+import { emptyUsage } from "./usage.ts";
 
 function sanitizeImagesForModel(message: Message, supportsImages: boolean): Message {
   if (supportsImages || (message.role !== "user" && message.role !== "toolResult")) return message;
@@ -520,23 +520,24 @@ export function insertPlannerSummary(state: StageContextState, summary: string, 
   invalidateUsage(state, 0);
 }
 
-export function prepareRoleRequest(
-  model: Model<Api>,
-  systemPrompt: string,
-  tools: Tool[],
-  history: Message[],
-  handoff: string,
-  observations: string[],
-  state: StageContextState,
-  window = model.contextWindow,
-  evidenceIndex: string[] = [],
-  workerReport?: string,
-  options: RoleContextOptions = {},
-) {
+export type RoleRequest = RoleContextOptions & {
+  model: Model<Api>;
+  systemPrompt: string;
+  tools: Tool[];
+  history: Message[];
+  handoff: string;
+  state: StageContextState;
+  observations?: string[];
+  evidenceIndex?: string[];
+  workerReport?: string;
+  window?: number;
+};
+
+function prepareHandoff(request: RoleRequest) {
+  const { model, tools, systemPrompt, history, handoff, state, window = model.contextWindow,
+    observations = [], evidenceIndex = [], workerReport, review } = request;
   const current = history.at(-1);
   if (current?.role !== "user") throw new Error(t().context.missingRequest);
-  const before = state.groups.at(-1)?.folded ? state.groups.slice(0, -1) : undefined;
-  const settings = options.compaction ?? DEFAULT_COMPACTION_SETTINGS;
   const system = createInitialSystemMessage(systemPrompt, tools);
   const systemCost = system ? size(system) : 0;
   const key = JSON.stringify([model.provider, model.id, model.api, window, systemPrompt, tools, handoff, workerReport]);
@@ -550,35 +551,29 @@ export function prepareRoleRequest(
   };
   if (!state.current) initialize(state, history, model.input.includes("image"));
   if (!state.packet || state.key !== key) {
-    if (options.review && state.planPacket === undefined) {
+    if (review && state.planPacket === undefined) {
       state.planPacket = state.packet ?? null;
       state.packet = undefined;
     }
     const previous = state.packet && state.groups.indexOf(state.packet);
     if (previous !== undefined && previous >= 0) state.groups.splice(previous, 1);
     const next = packetFor(Infinity);
-    const slot = options.review ? state.groups.length : previous ?? state.groups.indexOf(state.current!) + 1;
+    const slot = review ? state.groups.length : previous ?? state.groups.indexOf(state.current!) + 1;
     state.groups.splice(slot, 0, next);
     state.packet = next;
     state.key = key;
     invalidateUsage(state, 0);
   }
 
-  // Pi's configured reserve can be larger than a small local model's entire context.
-  // For those models only pack on actual capacity pressure, using their declared output ceiling.
-  const effectiveModel = window === model.contextWindow ? model : { ...model, contextWindow: window };
-  const nativeRoom = limits?.clampMaxTokensToContext(effectiveModel, normalizeContext({ messages: [] }), window) ?? window;
-  const tiny = nativeRoom <= 1;
-  const capacity = tiny ? window : nativeRoom;
-  const compactAt = settings.enabled && settings.reserveTokens < window ? window - settings.reserveTokens : undefined;
-  // Pi exposes an answer floor for shared thinking/output budgets. Use that floor
-  // for pressure detection only. The actual request is capped by the provider SDK.
-  const answerRoom = tiny ? model.maxTokens : Math.min(limits?.MIN_ANSWER_TOKENS ?? 0, model.maxTokens);
-  const available = capacity > answerRoom ? capacity - answerRoom : capacity - 1;
-  const inputLimit = Math.min(compactAt ?? available, available);
-  const tooLarge = (used: number) => new Error(t().context.windowTooSmall({
-    model: modelName(model), window, modelWindow: model.contextWindow, used, inputLimit, reserve: window - inputLimit,
-  }));
+  return { systemCost, packetFor };
+}
+
+/** Assemble a new outbound snapshot. Retained state never aliases the outbound message array. */
+export function prepareRoleRequest(request: RoleRequest) {
+  const { model, window = model.contextWindow, systemPrompt, tools, state, recover } = request;
+  const before = state.groups.at(-1)?.folded ? state.groups.slice(0, -1) : undefined;
+  const { systemCost, packetFor } = prepareHandoff(request);
+  const budget = roleBudget(model, window, request.compaction);
   const existing = trails.get(state);
   let trail = existing ?? buildTrail(state);
   // Without a usage anchor, Pi sums estimateMessageTokens over the normalized transcript.
@@ -587,42 +582,34 @@ export function prepareRoleRequest(
     ? estimateInput(normalizeContext({ systemPrompt, tools, messages: trail.messages }))
     : systemCost + trail.cost;
   let estimatedInput = estimate();
-  const threshold = compactAt !== undefined && shouldCompact(estimatedInput, window, settings);
-  const pressure = estimatedInput > available;
-  if (threshold || pressure || options.recover) {
-    const reason = options.recover ?? (threshold ? "threshold" : "capacity");
-    let target = inputLimit;
-    if (options.recover) {
+  const reason = recover ?? budget.pressure(estimatedInput);
+  if (reason) {
+    let target = budget.inputLimit;
+    if (recover) {
       // With a confirmed mismatch the provider counted more than the SDK. Make room for
       // the continuation and omit older optional data even when the local estimate fits.
       const latest = state.groups.at(-1);
       const required = systemCost + state.current!.cost + packetFor(0).cost + (latest?.cost ?? 0);
       const beforeHint = systemCost + trail.cost - (latest?.cost ?? 0);
-      target = Math.min(target, Math.max(required, Math.min(beforeHint - 1, settings.keepRecentTokens)));
+      target = Math.min(target, Math.max(required, Math.min(beforeHint - 1, budget.keepRecentTokens)));
     }
-    if (tiny) {
+    if (budget.tiny) {
       const last = state.groups.at(-1);
       if (last && last !== state.current && last !== state.packet) {
         const needed = systemCost + state.current!.cost + packetFor(0).cost + last.cost;
         if (needed < window) target = Math.max(target, needed);
       }
     }
-    compactRole(state, target - systemCost, settings.keepRecentTokens, reason, packetFor, options.onHistoryCut);
+    compactRole(state, target - systemCost, budget.keepRecentTokens, reason, packetFor, request.onHistoryCut);
     trail = buildTrail(state);
     estimatedInput = estimate();
-    if (tiny && systemCost + trail.cost > target) throw tooLarge(estimatedInput);
+    if (budget.tiny && systemCost + trail.cost > target) throw budget.tooLarge(estimatedInput);
   }
   if (before && restoreFoldedReads(state, before, trail.intact)) {
-    return prepareRoleRequest(model, systemPrompt, tools, history, handoff, observations, state, window,
-      evidenceIndex, workerReport, { ...options, recover: undefined });
+    return prepareRoleRequest({ ...request, recover: undefined });
   }
   const context: Context = { systemPrompt, tools, messages: trail.messages.slice() };
-  // The SDK estimates again on the actual normalized transcript. Its safety margin can
-  // vary with the input size even when the declared maximum fits the nominal window.
-  const maxTokens = tiny || !limits ? Math.min(model.maxTokens, window - estimatedInput)
-    : model.maxTokens <= answerRoom && estimatedInput <= available ? model.maxTokens
-    : limits.clampMaxTokensToContext(effectiveModel, normalizeContext(context), model.maxTokens);
-  if (maxTokens <= 1) throw tooLarge(estimatedInput);
+  const maxTokens = budget.outputLimit(context, estimatedInput);
   return {
     context, maxTokens, estimatedInput,
     contextReduced: !!state.reduction || trail.shortened,

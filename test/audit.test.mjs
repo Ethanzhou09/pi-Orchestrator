@@ -6,7 +6,8 @@ import { t } from "../src/i18n.ts";
 import { cancellationEntry, startEntry } from "../src/session-recovery.ts";
 import { pairStatsText } from "../src/session-stats.ts";
 import { taskAuditText } from "../src/task-audit.ts";
-import { emptyUsage, usableReceipt } from "../src/workflow-state.ts";
+import { emptyUsage } from "../src/usage.ts";
+import { usableReceipt } from "../src/receipt.ts";
 import { workflowView } from "../src/workflow.ts";
 
 const user = id => ({ type: "message", id, message: { role: "user", content: "PRIVATE_USER" } });

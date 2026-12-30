@@ -1220,7 +1220,7 @@ test("PlannerThread matches continuity signatures and auto-invalidates on sessio
   assert.equal(prep1.continued, false);
   assert.equal(prep1.startEvidenceId, 1);
 
-  prepareRoleRequest(model, "SYS", tools, [u1], "HANDOFF", [], prep1.contextState);
+  prepareRoleRequest({ model, systemPrompt: "SYS", tools, history: [u1], handoff: "HANDOFF", state: prep1.contextState });
   appendStageExchange(prep1.contextState, [assistantTurn1, readEnv("E1", "AAA")]);
   const doneAssistant = {
     role: "assistant", api: model.api, provider: model.provider, model: model.id,
@@ -1264,7 +1264,7 @@ test("PlannerThread matches continuity signatures and auto-invalidates on sessio
     // Re-seed using prepCheck -> commit wasn't needed when testing fresh invalidation, so seed via fresh thread
     const t2 = new PlannerThread();
     const p1 = await t2.prepareTurn({ signature: baseSig, publicHistory: [u1], cwd });
-    prepareRoleRequest(model, "SYS", tools, [u1], "HANDOFF", [], p1.contextState);
+    prepareRoleRequest({ model, systemPrompt: "SYS", tools, history: [u1], handoff: "HANDOFF", state: p1.contextState });
     appendStageExchange(p1.contextState, [assistantTurn1, readEnv("E1", "AAA")]);
     t2.commitTurn({
       signature: baseSig, publicHistory: [u1], finalText: "Answer 1", contextState: p1.contextState,
@@ -1301,7 +1301,7 @@ test("PlannerThread detects equal-length file mutations, evicts stale IDs, and c
   const thread = new PlannerThread();
   const u1 = { role: "user", content: "Turn 1", timestamp: 1 };
   const p1 = await thread.prepareTurn({ signature: sig, publicHistory: [u1], cwd });
-  prepareRoleRequest(model, "SYS", [], [u1], "H", [], p1.contextState);
+  prepareRoleRequest({ model, systemPrompt: "SYS", tools: [], history: [u1], handoff: "H", state: p1.contextState });
 
   const reads = [];
   const exchanges = [];
@@ -1369,7 +1369,7 @@ test("EvidenceLedger(startId) and StageContextState preserve multi-turn prefix a
   const model = { id: "p", api: "fixture", provider: "fixture", input: ["text"], contextWindow: 1200, maxTokens: 200 };
   const state = createStageContextState();
   const u1 = { role: "user", content: "Turn 1 user prompt", timestamp: 1 };
-  const r1 = prepareRoleRequest(model, "SYS", [], [u1], "H", [], state, 1200);
+  const r1 = prepareRoleRequest({ model, systemPrompt: "SYS", tools: [], history: [u1], handoff: "H", state, window: 1200 });
   const t1Prefix = structuredClone(r1.context.messages);
 
   const a1 = { role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "x" } }], stopReason: "toolUse", usage: emptyUsage(), timestamp: 2 };
@@ -1380,7 +1380,7 @@ test("EvidenceLedger(startId) and StageContextState preserve multi-turn prefix a
   const u2 = { role: "user", content: "Turn 2 unique user message", timestamp: 5 };
   appendStageUserTurn(state, u2, "Freshness notice: verify note.txt");
 
-  const r2 = prepareRoleRequest(model, "SYS", [], [u1, a1Done, u2], "H", [], state, 1200);
+  const r2 = prepareRoleRequest({ model, systemPrompt: "SYS", tools: [], history: [u1, a1Done, u2], handoff: "H", state, window: 1200 });
   // Anchor remains u1 and Turn 1 prefix is byte-for-byte identical
   assert.deepEqual(r2.context.messages.slice(0, t1Prefix.length), t1Prefix);
 
@@ -1389,7 +1389,7 @@ test("EvidenceLedger(startId) and StageContextState preserve multi-turn prefix a
   const tr2 = { role: "toolResult", toolCallId: "c2", toolName: "read", content: [{ type: "text", text: JSON.stringify({ evidenceId: "E2", isError: false, output: "Y".repeat(3600) }) }], isError: false, timestamp: 7 };
   appendStageExchange(state, [a2, tr2]);
 
-  const r3 = prepareRoleRequest(model, "SYS", [], [u1, a1Done, u2], "H", [], state, 1200);
+  const r3 = prepareRoleRequest({ model, systemPrompt: "SYS", tools: [], history: [u1, a1Done, u2], handoff: "H", state, window: 1200 });
   const serialized = r3.context.messages.filter(m => m.role === "user").map(m => m.content);
   assert.equal(serialized.filter(c => c === "Turn 2 unique user message").length, 1, "current turn user message must appear exactly once after rollover");
   assert.match(JSON.stringify(r3.context.messages), /Freshness notice: verify note.txt/);
@@ -1500,7 +1500,10 @@ test("small reviewers see a labeled excerpt of top evidence even when the comple
   const observations = Array.from({ length: 200 }, (_, i) =>
     `[E${i + 1}] read sample.txt (rev 2, ok)\nSTART${i + 1} ` + "测试".repeat(1900) + ` END${i + 1}`);
   const ids = observations.map((_, i) => `E${i + 1} (read sample.txt)`);
-  const req = prepareRoleRequest(model, "SYS", [], history, "Verify", observations, createStageContextState(), 2048, ids);
+  const req = prepareRoleRequest({
+    model, systemPrompt: "SYS", tools: [], history,
+    handoff: "Verify", observations, state: createStageContextState(), window: 2048, evidenceIndex: ids,
+  });
   const packet = req.context.messages.at(-1).content;
   assert.match(packet, /\[E200\] read sample\.txt \(rev 2, ok\)\nSTART200 .*abbreviated.* END200/s);
   assert.match(packet, /Current-revision valid evidence: .*E200/);

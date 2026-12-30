@@ -1,8 +1,7 @@
 import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { clipOneLine, sliceText } from "./format.ts";
-import type { ShellTool } from "./host-tools.ts";
+import type { ShellTool, Stage } from "./contracts.ts";
 import { t } from "./i18n.ts";
-import type { Stage } from "./workflow-state.ts";
 
 // Match the entire quoted value even when the provider cut off the closing quote.
 // Plain words such as "key" only introduce a value after a separator or a CLI flag.

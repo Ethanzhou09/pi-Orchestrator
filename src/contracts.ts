@@ -47,3 +47,7 @@ export type Plan = Static<typeof planTool.parameters>;
 export type DirectAnswer = Static<typeof answerTool.parameters>;
 export type WorkReport = Static<typeof reportTool.parameters>;
 export type Review = Static<typeof reviewTool.parameters>;
+
+export type Stage = "plan" | "execute" | "review";
+export type TaskStatus = "answered" | "planned" | "accepted" | "partial" | "steered";
+export type ShellTool = NonNullable<Plan["requiredCommands"]>[number]["tool"];

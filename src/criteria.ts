@@ -1,6 +1,5 @@
-import type { Plan, Review } from "./contracts.ts";
+import type { Plan, Review, TaskStatus } from "./contracts.ts";
 import { defaultShell, isShellTool } from "./host-tools.ts";
-import type { FinishedDetails } from "./workflow-state.ts";
 
 export { defaultShell, isShellTool, type ShellTool } from "./host-tools.ts";
 
@@ -62,7 +61,7 @@ export function findCriterionCheck(
 /** Separate whether a criterion passed overall review from whether evidence IDs exist to display. */
 export function resolveCriterionDisplay(
   checks: Review["checks"] | undefined,
-  status: FinishedDetails["status"],
+  status: TaskStatus,
   index: number,
   criterionText: string,
 ): CriterionDisplay {

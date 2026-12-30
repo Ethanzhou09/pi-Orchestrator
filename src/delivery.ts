@@ -7,7 +7,8 @@ import { currentPlanReadIds } from "./planner-thread.ts";
 import { modelName } from "./profile.ts";
 import type { ReplyHandoff } from "./run.ts";
 import type { TaskSnapshot } from "./task-input.ts";
-import { emptyUsage, type CallMetric, type FinishedDetails, type Totals } from "./workflow-state.ts";
+import { emptyUsage, type Totals } from "./usage.ts";
+import { type CallMetric, type FinishedDetails } from "./workflow-state.ts";
 
 export type DeliveryRecord = {
   runId: string;
@@ -96,13 +97,13 @@ export async function streamPublicReply(request: Request, emit: (delta: string) 
   };
   try {
     if (!await fresh()) return finish("interrupted");
-    const prepared = prepareRoleRequest(
-      model, snapshot.system + instructions(status), [], approvedText
-        ? [{ role: "user", content: "Deliver the approved answer exactly.", timestamp: Date.now() }]
+    const prepared = prepareRoleRequest({
+      model, systemPrompt: snapshot.system + instructions(status), tools: [],
+      history: approvedText ? [{ role: "user", content: "Deliver the approved answer exactly.", timestamp: Date.now() }]
         : snapshot.history,
-      JSON.stringify({ approvedAnswer: fallback }), [], createStageContextState(),
-      model.contextWindow, [], undefined, { compaction: hostOptions?.compactionFor?.(model) },
-    );
+      handoff: JSON.stringify({ approvedAnswer: fallback }), state: createStageContextState(),
+      compaction: hostOptions?.compactionFor?.(model),
+    });
     const { response } = await requestStageModel({
       model, registry: request.registry, role: "planner", stage: status === "accepted" ? "review" : "plan",
       thinking: request.thinking, signal, sessionId, hostOptions, window: model.contextWindow,

@@ -860,7 +860,10 @@ test("StageContextState keeps prefix immutable across turns and tracks intactEvi
             {role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [{type: "text", text: "Earlier reply"}], stopReason: "stop", usage: {input:1,output:1,cacheRead:0,cacheWrite:0,totalTokens:2,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}, timestamp: 2},
             {role: "user", timestamp: 3, content: "Current request"},
           ];
-          const req1 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], state, 2200);
+          const req1 = prepareRoleRequest({
+            model, systemPrompt: "SYS", tools: [], history,
+            handoff: "HANDOFF", observations: ["[E0] obs"], state, window: 2200,
+          });
           const prefix0 = structuredClone(req1.context.messages);
 
           const makeTurn = (id, text) => ([
@@ -869,19 +872,28 @@ test("StageContextState keeps prefix immutable across turns and tracks intactEvi
           ]);
 
           appendStageExchange(state, makeTurn("E1", "A".repeat(1200)));
-          const req2 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], state, 2200);
+          const req2 = prepareRoleRequest({
+            model, systemPrompt: "SYS", tools: [], history,
+            handoff: "HANDOFF", observations: ["[E0] obs"], state, window: 2200,
+          });
           assert.deepEqual(req2.context.messages.slice(0, prefix0.length), prefix0);
           assert.equal(req2.intactEvidenceIds.has("E1"), true);
 
           appendStageExchange(state, makeTurn("E2", "B".repeat(1200)));
-          const req3 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], state, 2200);
+          const req3 = prepareRoleRequest({
+            model, systemPrompt: "SYS", tools: [], history,
+            handoff: "HANDOFF", observations: ["[E0] obs"], state, window: 2200,
+          });
           assert.deepEqual(req3.context.messages.slice(0, prefix0.length), prefix0);
           assert.equal(req3.intactEvidenceIds.has("E1"), true);
           assert.equal(req3.intactEvidenceIds.has("E2"), true);
 
           // Exceed the 2200-token window under Pi AI’s native estimator while preserving prefix0.
           appendStageExchange(state, makeTurn("E3", "C".repeat(5600)));
-          const req4 = prepareRoleRequest(model, "SYS", [], history, "HANDOFF", ["[E0] obs"], state, 2200);
+          const req4 = prepareRoleRequest({
+            model, systemPrompt: "SYS", tools: [], history,
+            handoff: "HANDOFF", observations: ["[E0] obs"], state, window: 2200,
+          });
           assert.deepEqual(req4.context.messages.slice(0, prefix0.length), prefix0);
           assert.equal(req4.intactEvidenceIds.has("E3"), true);
           assert.equal(req4.intactEvidenceIds.has("E1"), false);
