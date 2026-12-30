@@ -20,6 +20,7 @@ export { emptyUsage, sumUsage, summarizeInputCacheHit, summarizeTotalsCacheHit, 
 export type Milestone = { stage: Stage; title: string; model: string; messages: string[]; startedAt?: number };
 export type BatchProgress = { completed: number; total: number; pending?: string[] };
 export type Operation = {
+  workerId?: string;
   id: string; tool: string; target?: string; detail?: string; error: boolean; node: number;
   durationMs?: number; fingerprintMs?: number;
   /** Structured host metadata from a completed shell command, never parsed from its output. */
@@ -80,6 +81,7 @@ export type CallDiagnosticsSummary = {
   slowestFirstEventMs?: number;
 };
 export type CallMetric = {
+  workerId?: string;
   stage: Stage;
   callIndex: number;
   /** One-based retry number within a provider request. Absent on the initial attempt. */
@@ -107,7 +109,12 @@ export type CallMetric = {
   diagnostics?: CallDiagnostic[];
 };
 
+export type Route = "direct" | "delegated" | "reviewed" | "independent";
+export type WorkerCounts = {total: number; active: number; finished: number; peak: number; failed: number};
 export type Activity = ContextStatus & {
+  route?: Route;
+  workers?: WorkerCounts;
+  workerId?: string;
   status: "running";
   executionMode?: ExecutionMode;
   approvalStartedAt?: number;
@@ -141,9 +148,11 @@ export type Activity = ContextStatus & {
   streamingPreview?: string;
 };
 
-export type LiveActivity = Pick<Activity, "operation" | "operationDetail" | "operationStartedAt" | "batchProgress" | "modelState" | "answerPreview" | "toolProgress" | "retrying" | "recovery" | "summarizing" | "streamingPreview" | "approvalStartedAt">;
+export type LiveActivity = Pick<Activity, "workerId" | "operation" | "operationDetail" | "operationStartedAt" | "batchProgress" | "modelState" | "answerPreview" | "toolProgress" | "retrying" | "recovery" | "summarizing" | "streamingPreview" | "approvalStartedAt">;
 
 export type FinishedDetails = ContextStatus & {
+  route?: Route;
+  workers?: WorkerCounts;
   status: TaskStatus;
   /** A verified result exists. Delivery runs in the following host turn. */
   delivery?: "pending" | "streamed" | "single" | "fallback" | "interrupted";
@@ -328,7 +337,10 @@ export function resolveStageStates(details: WorkflowDetails): StageStates {
     return { plan: "done", execute: "done", review: "active" };
   }
   if (details.status === "answered" || details.status === "planned") return { plan: "done", execute: "pending", review: "pending" };
-  if (details.status === "accepted") return { plan: "done", execute: "done", review: "done" };
+  if (details.status === "accepted") {
+    const reviewed = details.route !== "direct" && details.route !== "delegated";
+    return {plan: "done", execute: "done", review: reviewed ? "done" : "pending"};
+  }
   const terminal: StageChipState = details.status === "partial" ? "warn" : "steer";
   const stopped = resolveStoppedStage(details);
   if (stopped === "plan") return { plan: terminal, execute: "pending", review: "pending" };

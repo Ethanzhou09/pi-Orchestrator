@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.png" alt="Pi Orchestrator — Plan & Review with One Model · Execute with Another" width="100%" />
+<img src="docs/assets/hero-banner.png" alt="Pi Orchestrator" width="100%" />
 
 # Pi Orchestrator
 
-**Dual-model orchestration for [Pi Coding Agent](https://docs.pi.dev) — plan &amp; verify with a reasoning model, execute with a fast coding model, deliver one clean reply.**
+**Work directly in [Pi Coding Agent](https://docs.pi.dev), delegate independent tasks when useful and stream a verified reply.**
 
 [![Pi Coding Agent](https://img.shields.io/badge/Pi_Coding_Agent-1.6.1%2B-6366F1?style=flat-square)](https://docs.pi.dev)
 [![Node.js](https://img.shields.io/badge/Node.js-22.19%2B-339933?style=flat-square)](https://nodejs.org)
@@ -22,13 +22,13 @@
 
 Choose `orchestrator` in Pi’s `/model` menu to investigate, edit and verify code in one conversation. Use a different model for each role or assign one model to both.
 
-- The **Planner** can answer questions and inspect code directly. For changes or independent verification, it defines steps and acceptance criteria (`C1`, `C2` and so on).
-- The **Executor** edits files, runs commands and tests, and reports what happened.
-- During **review**, the Planner checks tool results (`E1`, `E2` and so on) against the current workspace revision. It can approve delivery, request repairs or explain a blocker.
+- In the default `auto` mode, the **Planner** can inspect code, edit files and run tests with Pi tools. A simple change can finish with zero Executor calls.
+- The **Executor** model can handle several assignments in parallel. The Planner decides how much work to delegate.
+- **Review** can follow a formal plan or examine existing work in a fresh context. All engineering results require evidence from actual tools.
 
-Pi shows progress in a workflow card and returns one public reply in the conversation.
+**Upgrading**　Existing `auto` profiles adopt this behavior automatically. Use `/orchestrator config mode reviewed` to require delegation and review for actions or `ask` to approve a plan first. You still configure both roles and may use the same model for both.
 
-**What can the models see?** Each model involved in a task can receive your request, project instructions, relevant history, attachments and tool results, including source code. A read-only question can stay with the Planner. When work is delegated, the Executor also receives the plan and acceptance criteria. Choose providers appropriate for the project data in both roles.
+**Data sharing**　The Planner and a formal Executor may see public history, instructions, attachments and tool results. On-demand workers receive project instructions, their own assignment and data they read. Assignments may include source code. Choose providers appropriate for your project.
 
 ---
 
@@ -71,15 +71,16 @@ Updates preserve your saved settings. To use the current defaults of three repai
 
 ## Features
 
-### Choose when to start the Executor
+### Choose an execution mode
 
-| Save a preference in Pi | What happens after planning |
+| Save a preference in Pi | Behavior |
 | --- | --- |
-| `/orchestrator config mode auto` | Start the Executor immediately. This is the default, including for existing profiles. |
-| `/orchestrator config mode ask` | Show the executor model, repair limit, steps, acceptance criteria and any required commands. Wait for approval. |
-| `/orchestrator config mode plan` | Return the proposed plan in the conversation and stop before execution. |
+| `/orchestrator config mode auto` | Default. The Planner can act directly, delegate or submit a formal plan. No separate model classifies the request. |
+| `/orchestrator config mode reviewed` | Read-only planning, execution by the Executor and formal review. No approval dialog. |
+| `/orchestrator config mode ask` | Review the model, repair limit, steps, criteria and required commands. Execution and review follow approval. Without a confirmation UI, Pi returns the plan. |
+| `/orchestrator config mode plan` | Investigate and return a plan without running commands or changing files. |
 
-Direct answers and clarifying questions skip the dialog in all three modes. Planning can still use Pi's read tools and custom tools marked `readOnlyHint: true`. Choose trusted tools. Both roles must be configured.
+All four modes allow direct answers. In `ask`, `plan` and `reviewed` the Planner cannot start an on-demand worker or run actions directly. Read-only roles can use `read`, `grep`, `find`, `ls` and enabled custom or MCP tools marked `readOnlyHint: true`. Enable only trusted tools.
 
 In the terminal, scroll with ↑/↓, Page Up/Down or the mouse wheel. **Enter keeps the plan by default.** Press → then Enter to run it. Esc keeps the plan. Approval covers the whole task, including repair rounds. The Executor can use other enabled tools and commands beyond the required checks. Pi's tool restrictions still apply.
 
@@ -87,17 +88,31 @@ When you approve, the extension rechecks files the Planner read. Changed files, 
 
 Use `/orchestrator stats` to see approval decisions and total waiting time on the current conversation branch. Approval and review outcomes are counted separately. An approved task can still fail review.
 
+### Assigning work
+
+`/orchestrator config workers 4` sets the number of on-demand workers that can run simultaneously. The default is 4, with a range of 1–32. Extra assignments queue. Pi's own read parallelism is unchanged. Each worker has its own context and temporary session and cannot start more workers.
+
+| Planner tool | Use and boundaries |
+| --- | --- |
+| `delegate`, default `read` | Investigate independent questions in parallel. With `background: true` the Planner can continue reading and must call `collect_workers` before other actions or completion. |
+| `delegate`, `patch` | Prepare private in-memory drafts for disjoint `paths`. Workers read existing files in full before using `stage_file`. After the batch passes preflight, Pi receives writes in assignment order. |
+| `delegate`, `work` | Use live Pi tools exclusively. Suitable for commands, large edits and interdependent changes. |
+| `submit_plan` | Request execution and review. `independent: true` starts review in a fresh context. In `auto`, `reviewOnly: true` checks existing work independently without starting an Executor or automatic repairs. |
+
+**Limits of parallel edits**　Drafts support complete text files. Workers share live reads and have no private shell or Git checkout. The host checks paths, links, aliases, file versions and worker outcomes, then sends each write through Pi's permission hooks. Another program can still change a file between the last check and the actual write. Multi-file publication is non-atomic. A later failure stops publication and preserves the record of earlier writes. Check `/orchestrator audit` before retrying.
+
 ### Questions and acceptance
 
-- For a read-only question, the Planner can use `answer_directly` with zero Executor calls. For edits, commands or independent verification, it submits a plan with `submit_plan`. Once execution finishes, the Planner records a decision with `finish_review`.
+- The Planner uses `answer_directly` for both questions and engineering results. On-demand workers contribute to the same evidence ledger. Formal reviews use `finish_review`. Simple operations can use a host-generated receipt with evidence IDs.
 - **Follow-up questions about code.** After the Planner reads `paginate.ts`, ask “What happens if the list is empty?” in the same session. The Planner checks the file version and can reuse the earlier read if the file is unchanged and the full result is still in context. A changed file needs a fresh read. Questions about current directory contents or search matches need a fresh listing or search. [File version benchmark](docs/orchestrator/verification.md#规划者的文件版本检查)
-- **Evidence and revisions.** Each tool result gets an evidence ID (`E1..En`) and workspace revision (`rev`). The revision advances after observed changes, successful writes, or unknown side effects. Acceptance requires one check per criterion (`C1..Cn`) with current successful evidence for each work criterion. After a change, the reviewer must cite at least one successful check that left the final revision unchanged.
-- **Required commands.** For each binding the reviewer must cite the latest run of that exact command in the specified shell. It must have a host-confirmed exit code of zero on the final revision. A newer failure or an unconfirmed rerun invalidates an earlier pass. Quoted UI labels such as `Save changes` do not create command requirements.
+- **File evidence**　Pi tool results have evidence IDs such as `E1` and workspace revisions. A write can be checked against its actual target, version and final bytes. An edit must have changed the file to serve as its own proof. Exact content requirements also check the final bytes. An unrelated read or a worker summary cannot establish a matching file.
+- **Required commands**　Cite the latest run of the exact command in the specified shell, with a host-confirmed zero exit status on the final revision. A later failed or unconfirmed rerun supersedes a pass. A successful build confirms execution. The generated files may need additional checks.
+- **Stating requirements**　Examples include “Run `npm test`” and “Create `note.txt` containing exactly `OK`.” The host recognizes a small set of literal English and Chinese requests and never executes a command inferred from text. For complex tasks the model binds `requiredCommands` and `requiredFiles` to criteria such as `C1`, or names `commands` on direct completion. Implicit goals still require judgment.
 
 ### Long tasks and interruptions
 
-- **Project memory.** Planning, review and follow-up requests share a Planner transcript on the active Pi branch. It retains the original request, accepted plan, work report, changes, verdict and public answer while they fit. A still-visible, complete file read can be cited again after a version check. A restart, tree change, model change or host compaction rebuilds from visible history and matching accepted receipts. Refresh evidence after a rebuild.
-- **Separate roles.** The Executor gets public history and the current assignment, with its own tools and model-specific `sessionId`. Planning and review share the Planner's ID but have different completion tools. Pi's outer context indicator uses the smaller window. Each role uses its own model's physical window.
+- **Project memory**　Planning, regular review and follow-ups share a Planner transcript on the active Pi branch. The delivered answer is recorded. Changed files need fresh evidence. A restart, tree change, model change or host compaction rebuilds from visible history and matching receipts.
+- **Separate roles**　An independent review gets public history, the plan and evidence without the prior private planning transcript. Pi's outer indicator uses the smaller window. Each role uses its model's actual window. With a deadline enabled the model also receives remaining time and reported usage.
 - **When context fills.** Pi settings, including model overrides, control compaction. The extension uses the SDK's normalized token estimates and output clamp. It keeps tool calls paired with results and preserves the current request. When Pi's threshold evicts earlier decisions, the Planner may make one additional, metered summary request. Ending a turn alone does not trigger compaction.
 - **Truncated responses.** A `length` response cannot run tools or finish a stage. The role gets one continuation per stage to split large operations and reuse recorded results. A confirmed overflow allows up to two repacks at the same window size. The recovery guard rejects identical previously dispatched writes and shell commands, including uncertain outcomes. Check any side effects if recovery stops.
 - **Concurrent reads.** Both roles are prompted to group independent reads in one response. The extension submits consecutive read-only calls to Pi together without adding a concurrency cap. Evidence stays in call order. Tools marked `sequential`, shell commands and writes run in sequence. Calls in separate responses still require separate model round trips.
@@ -105,7 +120,7 @@ Use `/orchestrator stats` to see approval decisions and total waiting time on th
 - **Interrupted work.** After a timeout or steering, a dispatched operation may have taken effect. The next Planner can inspect its exact target or retrieve a long path, URL or command in read-only slices. Looking up this data never runs the command or visits the URL.
 - **Manual cancellation.** Pi can discard the final tool result. `/orchestrator status` and `/orchestrator audit` show the cancelled stage and up to six recent labels for tools that could have changed state. Check the workspace before retrying. A missing receipt is marked as unknown, even if the preceding task succeeded.
 - **Session recovery.** Pi records a checkpoint before work starts. On retry, the extension reuses the matching result from that task. If the result is missing or the command summary contradicts the saved operations, check the workspace before starting a new task.
-- **Tool access.** The Executor can use Pi’s enabled work tools. Planning and review can use `read`, `grep`, `find`, `ls` and enabled custom or MCP tools marked `readOnlyHint: true`.
+- **Permissions**　Direct work, formal execution, on-demand workers and draft publication use Pi's tool interface and respect the enabled tools and permission hooks.
 
 ---
 
@@ -134,13 +149,13 @@ Run `/orchestrator` to configure both roles. Below 62 columns, the picker shows 
 
 ### Live Workflow &amp; Expanded Audit View
 
-The live card distinguishes preparation, execution and completion. While the model builds a tool call, you can see plan and review counts, or a filename and write size when available. These are provisional. A checkmark appears only after the tool returns. The card keeps the latest two or three operations visible as work moves into review. Parallel reads show up to three outstanding targets and the completed count.
+The live card follows the active path. It shows worker IDs, active and finished counts, and file names and character counts for drafts. Preparation is provisional. The card keeps recent operations visible, and parallel reads show the completed count and up to three outstanding targets.
 
 When Bash, a test runner or a custom or MCP tool sends Pi progress, the card shows the cleaned log tail. The last three lines remain visible during the next model request, up to 512 characters. Silent tools still show elapsed time. File reads, searches and edits never echo source text in the preview. The active row stays below long checklists in the expanded view.
 
 **The final answer streams by default** in the terminal, JSON and RPC modes. After validation, the Planner makes one extra request without tools. Pi displays the result in a single assistant message. This adds usage and can increase time to first text. Planning, reasoning and review drafts stay private.
 
-- **Accepted work** uses the complete, trimmed `finish_review.message`. The extension checks each native delta before showing it. If the model ends normally but changes the answer, Pi receives only the remaining approved text. This prevents changes to file names, counts or caveats during delivery. It cannot detect a mistake the reviewer already made.
+- **Accepted work** uses the complete, trimmed `answer_directly.answer`, `finish_review.message` or host receipt. Each forwarded native delta must match the approved text. If the model ends normally but changes the wording, Pi receives only the remaining approved text. This protects the delivery step. It cannot detect a mistake already present in the approved reply.
 - **Direct answers and read-only analysis** may expand on the validated answer using the public conversation. Providers that only return a full message display it once. A transport error after text starts, steering, timeout, cancellation or a stale file reference interrupts the reply.
 
 Use `/orchestrator config stream off` or pass `--orchestrator-stream off` for one process to deliver the tool receipt verbatim and skip the extra request. Direct answers can then show a labeled preview in the card. Plain `pi -p`, plans and incomplete tasks also skip the extra call. For a script, use `pi --mode json --model orchestrator -p "Explain this project"` to read the stream.
@@ -167,8 +182,9 @@ Press `Ctrl+O` for the full timeline, repairs, files written, tool durations, ch
 | `/orchestrator stats` | Compare first-pass accepts, results after repairs and unresolved checks. See time, retries, tools, costs and input cache hits |
 | `/orchestrator stats pairs` | Compare delegated results, time, usage and cost for each recorded Planner → Executor pair |
 | `/orchestrator swap` | Swap the saved Planner and Executor models. Temporary CLI overrides stay in effect for this process and stay out of the saved pairing |
-| `/orchestrator config` | Choose execution mode, language, repair limit or deadline interactively |
-| `/orchestrator config mode <auto\|ask\|plan>` | Save the execution mode for future tasks. Can be combined with other inline settings |
+| `/orchestrator config` | Choose mode, worker concurrency, streaming, language, repair limit or deadline interactively |
+| `/orchestrator config mode <auto\|ask\|plan\|reviewed>` | Save the execution mode for future tasks. Can be combined with other settings |
+| `/orchestrator config workers <n>` | Set concurrent on-demand workers from 1 to 32 |
 | `/orchestrator config stream <on\|off>` | Enable or disable the extra Planner request for final text. Check the effective setting with `/orchestrator status` |
 | `/orchestrator config repair <n> timeout <s> lang <l>` | Update repair rounds, timeout (`0` disables the limit), and/or UI language inline |
 
@@ -178,9 +194,9 @@ Tab completes partial arguments. A fully typed command submits on Enter. `help`,
 
 For example, if `npm test` passed as `E1` and a rerun failed as `E2`, the audit points to `E2`. A successful retry on the final revision supplies new evidence, such as `E3`. The reviewer must cite `E3` for that criterion.
 
-**Reading the statistics.** `stats` counts each user turn with a valid receipt once, including `steered` turns. It skips running tasks, malformed receipts and host errors. The delegated breakdown includes accepted tasks and tasks that stopped during execution or review. “Accepted after repair 2/3” means two of the three tasks that entered repair eventually passed. Average time excludes confirmation waits. Required commands count once per criterion binding using the final observed result. Missing prices are labeled unknown or partial. A provider-reported zero displays as `$0`.
+**Reading the statistics**　`stats` counts each valid turn once, including `steered` turns. It reports direct work, on-demand delegation, formal reviews and independent reviews separately. Worker totals include peak concurrency and failures. The pairing breakdown excludes work with zero Executor calls. Invalid receipts, running tasks and host errors are skipped.
 
-**Latency and reliability.** `stats` reports P50, P95 and sample sizes for first activity, time to first public text, longest silence and elapsed time. Direct answers and delegated tasks have separate distributions. Timing starts when the extension receives the request and excludes approval waits. Timers, heartbeats and repeated reasoning counts never reset silence. Disabling streaming omits the first text sample. Older receipts with missing metrics add no samples. The report also shows Planner continuity and rebuild reasons, read grouping, Executor truncation, overflow and recovery counts.
+**Latency and reliability**　`stats` separates replies and engineering tasks, showing P50, P95 and sample sizes for first activity, first public text, longest silence and elapsed time. Timing excludes approval waits. Heartbeats and repeated reasoning counts do not reset silence. Disabling streaming omits the first text sample. The report also covers Planner continuity, grouped reads, Executor truncation, overflow and recovery.
 
 **Comparing model pairs.** `stats pairs` groups delegated tasks by the original provider and model for each role. Tokens per accepted task include unsuccessful attempts and delivery calls. Spending $0.90 on three tasks with two accepted gives $0.45 per accepted task. Missing prices omit the cost average. Groups with no acceptances have neither average. Compare similar tasks and permissions. Thinking levels and execution modes share a group. When the recorded Executor window varies, truncation counts are broken down by actual window size. Missing window data stays outside that breakdown.
 
@@ -223,7 +239,8 @@ Filter for `toolName === "orchestrate_run"`. Replace the previous snapshot on ea
 - `contexts.planner` and `contexts.executor` report `tokens`, `window`, optional `estimated`, latest `request` and a `reduction` reason. `sessionTokens` is cumulative for the branch. `historyChange` explains a rebuild. `summarizing` and `recovery` indicate summary work or a bounded continuation. The final `callMetrics` includes any summary attempt.
 
 - `executionMode` records the effective setting. In `ask`, `approvalStartedAt` marks the wait. RPC clients receive an `extension_ui_request` with method `confirm`. Reply with `{"type":"extension_ui_response","id":"<request id>","confirmed":true}` to proceed. A negative response or dismissal keeps the plan. With no deadline, the wait lasts until a reply or interruption. Use `plan` if your client cannot handle dialogs.
-- The final receipt records `approval.decision` and `approval.waitMs` when applicable. Decisions are `approved`, `declined`, `unavailable` or `interrupted`. The `planned` status means no execution took place. It has a separate count in `/orchestrator stats`. Only `accepted` means delegated work passed review.
+- `planned` means a plan was delivered without execution. `approval` records the decision and wait where applicable. `accepted` means the engineering result passed the applicable checks. Inspect the route to distinguish independent review.
+- Optional `route` values are `direct`, `delegated`, `reviewed` and `independent`. `workers` contains `total`, `active`, `peak`, `finished` and `failed` for on-demand workers. `operations`, `callMetrics` and live events can include `workerId`. Plain answers and older sessions may omit these fields.
 - A final `partial` receipt can include a short `failureReason`. For bound commands, `commandChecks` contains the criterion, shell, masked preview, latest matching evidence ID if present and a state of `passed`, `failed`, `missing`, `stale`, `interrupted` or `unverified`. A plan-only receipt lists checks without executing them. These fields are diagnostic and may be absent from older sessions.
 - `operations[].workspaceEffect` records a successful explicit write (`write`), a detected workspace difference (`changed`) or uncertain impact (`unknown`). A missing field cannot rule out external effects.
 - `operations` contains the last 32 operations. `operationOffset` counts earlier entries and defaults to zero. `nodeOperationCounts` covers all stages. Shell operations include `exitCode` when the host reports one.
@@ -239,6 +256,7 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
 {
   "version": 1,
   "executionMode": "auto",
+  "maxWorkers": 4,
   "streamFinal": true,
   "planner": {
     "provider": "anthropic",
@@ -259,7 +277,8 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
 | Field | Range / Type | Default | Description |
 | --- | --- | --- | --- |
 | `planner` / `executor` | `{ provider, id, thinkingLevel }` | — | Physical model references and reasoning levels (reuses Pi credentials) |
-| `executionMode` | `"auto"` \| `"ask"` \| `"plan"` | `"auto"` | Automatic execution, approval before delegation or plan only |
+| `executionMode` | `"auto"` \| `"ask"` \| `"plan"` \| `"reviewed"` | `"auto"` | Adaptive, approve before execution, plan only, or delegate and review |
+| `maxWorkers` | Integer `1–32` | `4` | Maximum simultaneous on-demand workers. Old profiles load the default |
 | `streamFinal` | Boolean | `true` | Stream final answers with one extra Planner call in supported modes. Existing profiles default to on. |
 | `maxRepairRounds` | Integer `0–5` | `3` | Maximum rework rounds after `verdict: "revise"` |
 | `deadlineSeconds` | Integer `0` or `1–3600` | `0` | Total task timeout in seconds. `0` means no time limit, so long exploratory tasks keep running until they finish, are cancelled, or are steered |
@@ -284,78 +303,31 @@ On a provider error, check the stage and model named in the reply. For authentic
 
 ## Architecture
 
-<div align="center">
-<img src="docs/assets/architecture.svg" alt="Pi Orchestrator System Architecture" width="96%" />
-</div>
-
-### Request &amp; Verification Sequence
-
 ```mermaid
-sequenceDiagram
-    actor U as User
-    participant P as Pi Session (orchestrator)
-    participant A as Local Adapter (provider.ts)
-    participant O as orchestrate_run (run.ts)
-    participant PL as Planner / Reviewer
-    participant EX as Executor
-    participant T as Pi Host Tools
-
-    U->>P: Submit prompt
-    P->>A: Route non-direct request
-    A->>O: Emit toolCall orchestrate_run({ runId })
-    O->>PL: Context budget + read-only tools + prompt
-
-    alt Conversational or read-only inquiry
-        opt Inspect source files
-            PL->>O: read / grep / find / ls / readOnlyHint
-            O->>T: ctx.executeTool()
-            T-->>O: Tool result + Evidence ID (E1..En)
-            O-->>PL: JSON envelope { evidenceId, isError, output }
-        end
-        PL-->>O: answer_directly(evidence?, preview?, answer)
-    else Workspace action or verification needed
-        PL-->>O: submit_plan(kind, steps, criteria C1..Cn)
-        break Plan only, declined or approval unavailable
-            O-->>A: planned
-            A-->>P: Return the plan without starting the Executor
-            P-->>U: Plan and next steps
-        end
-        loop Until accepted, blocked, or maxRepairRounds reached
-            O->>EX: Approved steps, C1..Cn & planning evidence
-            loop Implement & check
-                EX->>O: Tool calls (edit, write, bash, MCP...)
-                O->>T: ctx.executeTool() (tracks revision rev)
-                T-->>O: Result + E_k
-                O-->>EX: JSON envelope
-            end
-            EX-->>O: submit_work(summary)
-            O->>PL: Plan, modified files, rev-valid E_k & evidence
-            opt Reviewer verifies final state
-                PL->>O: read / grep / readOnlyHint
-                O->>T: ctx.executeTool()
-                T-->>O: Fresh evidence
-            end
-            PL-->>O: finish_review(verdict, checks, message)
-        end
-    end
-
-    O-->>A: Terminal toolResult (answered | planned | accepted | partial | steered)
-    alt Streaming enabled and answered or accepted
-        A->>PL: Public conversation + verified answer, no tools
-        PL-->>A: Native text deltas
-        A-->>P: Forward each delta
-    else Other results or plain print
-        A-->>P: Return the validated result once
-    end
-    P-->>U: One assistant reply
+flowchart TD
+    U[User request] --> M[Planner]
+    M -->|Question or analysis| Q[Check references]
+    M -->|auto| T[Direct Pi tools]
+    M -->|auto delegation| W[Read, draft or exclusive live work]
+    W -->|Results and evidence| M
+    T --> M
+    M -->|Submit work result| V[Check evidence, commands and files]
+    M -->|Formal plan| P{Mode and approval}
+    P -->|Plan only or no approval| H[Deliver plan]
+    P -->|Authorized| E[Executor]
+    E --> R[Regular or independent review]
+    R -->|Bounded repair| E
+    M -->|auto review only| I[Fresh read-only review]
+    I --> V
+    R --> V
+    V -->|Gap| B[Correct or report blocker]
+    Q --> D[Tool-free public delivery]
+    V -->|Pass| D
 ```
 
-### Core Design Principles
+`orchestrate_run` reports live progress and authorizes one final reply from the local provider after validation. Pi's own `reason === "direct"` summary requests use the Executor in `auto` and the Planner in other modes. They do not create an orchestration task.
 
-1. **Public delivery.** `orchestrate_run` reports live progress. Its return value authorizes the local provider to stream the final answer in the next assistant turn. The public request has no access to the internal role transcripts or action tools. Pi's own `reason === "direct"` compaction requests use the Executor in `auto` and the Planner in `ask` or `plan`.
-2. **Stage boundaries.** TypeBox validates `answer_directly`, `submit_plan`, `submit_work` and `finish_review`. Only the active stage's completion tools are available.
-3. **Evidence.** Explicit writes advance the revision. Shell and custom tools use workspace fingerprints. Unknown effects invalidate old evidence. Every cited result must be successful and current. Acceptance after a change also requires a non-mutating verification and all bound commands. Git changes are scanned in pages. Oversized, timed out or incomplete scans return `unknown` and invalidate earlier evidence. Ignored files, external effects and changes reverted between snapshots can escape detection.
-4. **Usage.** A changed prefix invalidates affected usage anchors only in replay copies. The original provider usage, costs and cache counts stay in the task ledger. Only complete results in the outgoing request count as intact evidence.
+Explicit writes, detected changes and unknown effects advance the revision. Independently changed files can be rechecked against their current versions. Shell and custom tools use workspace fingerprints. Git changes are scanned in pages. An incomplete scan invalidates earlier evidence. Ignored files, external systems and changes reverted between snapshots can escape detection.
 
 ### Module Map
 
@@ -377,6 +349,10 @@ sequenceDiagram
 | [`src/steering.ts`](src/steering.ts) | Planner-only reminders and read-only recovery of interrupted commands, paths and URLs |
 | [`src/planner-thread.ts`](src/planner-thread.ts) | Planner conversation reuse and file version checks across turns |
 | [`src/run.ts`](src/run.ts) | Task lifecycle, handoffs, repair rounds, planner continuity, and terminal results |
+| [`src/delegation.ts`](src/delegation.ts) | Scheduling, joining, cancellation and publication of on-demand work |
+| [`src/worker-workspace.ts`](src/worker-workspace.ts) | Private file drafts, paths and conflict detection |
+| [`src/requirements.ts`](src/requirements.ts) | Literal user requirements and typed acceptance criteria |
+| [`src/work-proof.ts`](src/work-proof.ts) | Verification of files, commands and citations, plus mechanical receipts |
 | [`src/task-progress.ts`](src/task-progress.ts) | Stage progress, heartbeat, snapshots and the final tool receipt |
 | [`src/task-metrics.ts`](src/task-metrics.ts) | Time and counters across the tool and the public request, with validation |
 | [`src/metric-report.ts`](src/metric-report.ts) | Branch and model-pair percentiles, recovery and continuity |
@@ -402,7 +378,7 @@ sequenceDiagram
 | [`src/pi-budget.ts`](src/pi-budget.ts) | Resolve public budget helpers from the matching host SDK and use Pi’s built-in estimates in standalone installations |
 | [`src/context-budget.ts`](src/context-budget.ts) | Model window, output headroom and compaction thresholds |
 | [`src/context.ts`](src/context.ts) | Named role request, paired history and visible evidence |
-| [`src/contracts.ts`](src/contracts.ts) | TypeBox schemas for `answer_directly`, `submit_plan`, `submit_work`, and `finish_review` |
+| [`src/contracts.ts`](src/contracts.ts) | TypeBox contracts for delegation, drafts, completion and review |
 | [`src/profile.ts`](src/profile.ts) | Pure candidate model resolution (zero locale side effects), role swapping/validation, config version guards, atomic `orchestrator.json` persistence, and settings updates |
 | [`src/picker.ts`](src/picker.ts) | TUI model selection, filtering, keyboard and mouse input |
 | [`src/picker-view.ts`](src/picker-view.ts) | Wide and compact layouts, visible ranges, model capabilities and prices |
@@ -425,6 +401,8 @@ npm run benchmark
 ```
 
 The offline benchmark measures small and large context windows, live progress serialization, delivery of up to 10,000 assistant deltas, workspace hashing, expanded terminal redraws and long conversations. See the [measurement method and sample results](docs/orchestrator/verification.md). No API keys are needed.
+
+The [adaptive specification](docs/orchestrator/adaptive-spec.md) is covered by `test/direct-work.test.mjs`, `test/delegation.test.mjs` and `test/pi-adaptive.test.mjs`. Real Pi with scripted responses checks files, commands, streaming and request counts. Provider quality, cost and latency require separate online measurements.
 
 The [optimization specification](docs/orchestrator/spec.md) defines release criteria for delivery, workspace checks, context and costs. Run `node --test test/architecture.test.mjs` to check static dependency cycles, orchestration complexity and the role request interface. `npm run benchmark` also compares grouped reads and checks that prior conversations do not increase the input for exact delivery.
 

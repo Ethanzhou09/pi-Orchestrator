@@ -24,7 +24,7 @@ for (const embedded of [false, true]) {
     mkdirSync(installed, {recursive: true});
     cpSync(join(root, "src"), join(installed, "src"), {recursive: true});
     copyFileSync(join(root, "package.json"), join(installed, "package.json"));
-    copyFileSync(join(root, "test/models.ts"), join(cwd, "models.ts"));
+    for (const file of ["models.ts", "adaptive-models.ts"]) copyFileSync(join(root, "test", file), join(cwd, file));
     writeFileSync(join(agent, "settings.json"), JSON.stringify({packages: ["git:" + source]}));
     const env = { ...process.env, NODE_PATH: "", PI_CODING_AGENT_DIR: agent, GIT_ALLOW_PROTOCOL: "file",
       PI_TELEMETRY: "0", PI_OFFLINE: "1", ORCHESTRATOR_TEST: "public-direct" };

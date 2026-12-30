@@ -8,7 +8,7 @@ import { ProgressClock, type TaskMetrics } from "./task-metrics.ts";
 import { cloneTotals, emptyUsage, sumUsage, type Totals } from "./usage.ts";
 import {
   capStreamPreview, previewHandoff, type Activity, type BudgetInfo, type CallMetric, type ContextStatus,
-  type FinishedDetails, type LiveActivity, type Milestone, type Stage,
+  type FinishedDetails, type LiveActivity, type Milestone, type Stage, type WorkerCounts, type Route,
 } from "./workflow-state.ts";
 
 // JSON/RPC snapshots stay bounded. The local TUI and final receipt keep the whole ordered ledger.
@@ -41,6 +41,8 @@ export class TaskProgress {
   #continued?: boolean;
   #lastSettled?: string;
   stage: Stage = "plan";
+  route?: Route;
+  workers?: WorkerCounts;
   ledger = new EvidenceLedger();
   repairRound = 0;
   criteria?: string[];
@@ -63,6 +65,14 @@ export class TaskProgress {
   }
 
   get nodeIndex() { return this.#timeline.length - 1; }
+
+  #dispatchState() {
+    const route = this.route ?? (this.ledger.hasActions ? "direct" : undefined);
+    return {
+      ...(route ? {route} : {}),
+      ...(this.workers ? {workers: {...this.workers}} : {}),
+    };
+  }
 
   recordReads(count: number) {
     this.#reads.calls += count;
@@ -91,9 +101,8 @@ export class TaskProgress {
     } };
   }
 
-  setBudget(budget: BudgetInfo) {
-    this.#budget = budget;
-    const role = this.stage === "execute" ? "executor" : "planner";
+  setBudget(budget: BudgetInfo, role: "planner" | "executor" = this.stage === "execute" ? "executor" : "planner") {
+    if ((this.stage === "execute") === (role === "executor")) this.#budget = budget;
     this.#contexts = { ...this.#contexts, [role]: {
       window: budget.contextWindow, tokens: budget.estimatedInput, estimated: true,
       reduction: budget.reduction, request: this.#contexts?.[role]?.request,
@@ -132,7 +141,7 @@ export class TaskProgress {
       startedAt: this.#startedAt, totals: cloneTotals(this.totals),
       criteria: criteria ? [...criteria] : undefined,
       repairRound: this.repairRound, currentBudget: this.#budget,
-      ...this.#contextStatus(),
+      ...this.#contextStatus(), ...this.#dispatchState(),
     });
   }
 
@@ -219,7 +228,7 @@ export class TaskProgress {
         timing: this.clock.snapshot(), plannerReads: { ...this.#reads }, executor: { ...this.#executor },
         ...(this.#continued !== undefined ? { plannerContinued: this.#continued } : {}),
       },
-      ...this.#contextStatus(), ...extra,
+      ...this.#contextStatus(), ...this.#dispatchState(), ...extra,
     };
     return { content: [{ type: "text" as const, text }], details, usage };
   }

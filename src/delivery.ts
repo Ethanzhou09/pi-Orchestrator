@@ -111,7 +111,7 @@ export async function streamPublicReply(request: ReplyRequest, emit: (delta: str
       compaction: hostOptions?.compactionFor?.(model),
     });
     const { response } = await requestStageModel({
-      model, registry: request.registry, role: "planner", stage: status === "accepted" ? "review" : "plan",
+      model, registry: request.registry, role: "planner", stage: handoff.stage ?? (status === "accepted" ? "review" : "plan"),
       thinking: request.thinking, signal, sessionId, hostOptions, window: model.contextWindow,
       context: prepared.context, maxTokens: prepared.maxTokens,
       totals: planner,

@@ -5,6 +5,8 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Run optional workers in isolated sessions, with background read batches, exclusive live work and private drafts for disjoint text files. Set concurrency with `/orchestrator config workers 4`. Pi read batches retain native scheduling.
+- Request a fresh independent review, including a review-only path with no automatic edits. Track routes, worker counts and worker IDs in progress, receipts and local reports.
 - Report P50, P95 and sample sizes for first activity, first public text, longest silence and active time. Separate direct answers from delegated tasks and exclude manual approval waits. Track Planner reuse, rebuilds, read grouping, Executor truncation by window and recovery in local branch statistics.
 - Show tokens per accepted task in `/orchestrator stats pairs`, counting unsuccessful attempts and public delivery. Add offline checks for dependency cycles, orchestration complexity, request grouping and progress payload size.
 - Show live plan, edit and review counts, pending read targets, and recent actions in the workflow. Keep a short, sanitized tool log visible while the next model call runs. Indicate file checks, waiting, preparation and writing during the final reply in the terminal and RPC.
@@ -18,7 +20,7 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - Show first-pass acceptance, results after repairs, average time excluding approval waits and final command outcomes in `/orchestrator stats`.
 - Compare the original Planner and Executor combinations with `/orchestrator stats pairs`. Cost per accepted task includes unsuccessful delegated work and is shown only when pricing is complete.
 - Record `commandChecks`, `failureReason` and `operations[].workspaceEffect` when applicable. Keep masked cancellation labels on the current branch when Pi discards a tool result.
-- Choose when to delegate with `/orchestrator config mode auto|ask|plan` or the process-only `--orchestrator-mode` flag. Existing profiles keep automatic execution. Direct answers skip approval.
+- Select a workflow with `/orchestrator config mode auto|ask|plan|reviewed` or the process-only `--orchestrator-mode` flag. Direct answers skip approval.
 - In `ask` mode, inspect a scrollable plan in the terminal or answer Pi's RPC confirmation. Declining or running without a dialog returns a `planned` receipt with zero Executor calls. Approval covers this task and its repair rounds. File reads are rechecked before handoff.
 - Track approval decisions and wait time separately from task outcomes and model timings in local branch statistics. In `ask` and `plan`, session compaction uses the Planner.
 - Look up commands with `/orchestrator help`, inspect an active task with `/orchestrator status` and summarize completed requests on the current conversation branch with `/orchestrator stats`. All three work locally.
@@ -27,6 +29,8 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - Add `npm run typecheck` for strict TypeScript checks and `npm run benchmark` for offline progress serialization, workspace fingerprints, expanded terminal redraws and long conversations.
 
 ### Changed
+- **Upgrade behavior**　Existing `auto` profiles now let the Planner use Pi tools directly, delegate or request review. Select `reviewed` for mandatory delegation and review of engineering actions. The `ask` and `plan` permission boundaries remain in place.
+- Accept verified local writes and exact command results without an extra model review. Simple operations can request a host-generated receipt. Accepted work retains exact streaming and file freshness checks.
 - Keep the system prompt and approved answer for exact engineering delivery. Omit the conversation from this additional request. Direct answers may still use the public conversation to expand explanations.
 - Encourage both roles to group independent reads. Publish completed read batches with the next waiting snapshot before provider I/O. Preserve tool starts, slow progress, mutation boundaries and the complete ordered receipt.
 - Separate stage scheduling, failure recovery, tool dispatch, task progress, status rendering, receipt validation, usage and host billing. Internal callers now pass one named request to `prepareRoleRequest`.
@@ -42,6 +46,7 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - **Blank interactive input keeps the stored setting (`src/commands.ts`, `src/settings.ts`)**: the interactive `/orchestrator config` prompt now parses numeric answers with `parseInteractiveNumber`, so an empty or whitespace-only timeout answer keeps the current deadline instead of coercing `""` to `0` and silently disabling the limit; only an explicit `0` does. Non-integer input still raises the validation error.
 
 ### Fixed
+- Reject stale or unrelated evidence for exact file targets, mismatched bytes, false command successes and missing checks on retry. Keep direct work out of delegated model-pair totals.
 - Prevent public generation from changing an accepted review. Forward matching text immediately. On clean divergence, deliver only the missing approved text. Steering during the handoff also cancels the queued request.
 - Keep successful required commands current across the former 2,000-path boundary. Scan all reported Git paths in bounded pages. Incomplete snapshots still invalidate evidence.
 - Fix startup after `pi install git:github.com/Ethanzhou09/pi-Orchestrator` when Pi does not expose the SDK estimate or output-limit subpaths. Use the matching host SDK when accessible and support standalone binaries through Pi’s root exports.

@@ -38,7 +38,7 @@ export default function orchestrator(pi: ExtensionAPI) {
   for (const role of ["planner", "executor"] as const) {
     pi.registerFlag("orchestrator-" + role, { type: "string", description: "Use provider/model for the " + role + " in this process" });
   }
-  pi.registerFlag("orchestrator-mode", { type: "string", description: "Override delegation for this process (auto, ask, plan)" });
+  pi.registerFlag("orchestrator-mode", { type: "string", description: "Override execution for this process (auto, ask, plan, reviewed)" });
   pi.registerFlag("orchestrator-stream", { type: "string", description: "Stream verified replies with an extra planner call (on, off)" });
   const getStreamOverride = () => pi.getFlag("orchestrator-stream") as string | undefined;
   const getModeOverride = () => pi.getFlag("orchestrator-mode") as string | undefined;
@@ -251,7 +251,7 @@ export default function orchestrator(pi: ExtensionAPI) {
   pi.registerTool<typeof runParameters, WorkflowDetails>({
     name: RUN_TOOL,
     label: "Orchestrator",
-    description: "Let the planner answer the current request or delegate work to the executor for review.",
+    description: "Complete the current request with authorized Pi tools, optional delegation and evidence checks.",
     exposure: "model-only",
     defaultActive: false,
     executionMode: "sequential",
@@ -275,6 +275,7 @@ export default function orchestrator(pi: ExtensionAPI) {
       const readOnlyTools = new Set(pi.getAllTools().filter(tool => tool.annotations?.readOnlyHint === true).map(tool => tool.name));
       const interrupt = new AbortController();
       active = interrupt;
+      const deadlineAt = config.deadlineSeconds > 0 ? Date.now() + config.deadlineSeconds * 1000 : undefined;
       const signal = taskSignal(interrupt.signal, config.deadlineSeconds, hostSignal);
       try {
         const hostStreamOptions = await resolveHostStreamOptionsForContext(ctx);
@@ -306,7 +307,7 @@ export default function orchestrator(pi: ExtensionAPI) {
           },
           readOnlyTools,
           {
-            hostStreamOptions,
+            hostStreamOptions, deadlineAt,
             onReplyReady: reply => { handoff = reply; },
             resolveSessionId: (role, model) => roleSessions.sessionIdFor(role, model, hostSessionId),
             plannerThread,

@@ -3,7 +3,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { DeliveryRecord } from "./delivery.ts";
 import { validTiming } from "./task-metrics.ts";
 import { diagnosticText } from "./diagnostics.ts";
-import { isReadOnlyTool } from "./host-tools.ts";
+import { isReadOnlyTool, WRITE_TOOLS } from "./host-tools.ts";
 import { t } from "./i18n.ts";
 import { ENTRY } from "./profile.ts";
 import { appendInterruptedActions, RUN_TOOL, type TaskSnapshot } from "./task-input.ts";
@@ -19,7 +19,7 @@ type Cancellation = { runId: string; stage: Stage; actions: string[] };
 type IncompleteRun = { kind: "incomplete" } | ({ kind: "cancelled" } & Cancellation);
 
 export function actionLabel(op: Operation) {
-  return diagnosticText([op.id, op.tool, op.target].filter(Boolean).join(" "), 160);
+  return diagnosticText([op.workerId, op.id, op.tool, op.target].filter(Boolean).join(" "), 160);
 }
 
 /** Host cancellation discards the tool result. Retain display labels only, never raw commands, arguments or outputs. */
@@ -51,7 +51,7 @@ export function readDelivery(entry: SessionEntry) {
       !["streamed", "single", "fallback", "interrupted"].includes(item.status)) return;
   if (item.timing !== undefined && !validTiming(item.timing)) return;
   const metric = item.metric;
-  if (item.approvedText !== undefined && (item.approvedText !== true || (metric && metric.stage !== "review"))) return;
+  if (item.approvedText !== undefined && item.approvedText !== true) return;
   const deltas = metric?.textDeltas;
   if (item.planner.calls === 0 && (metric || item.planner.usage.totalTokens ||
       item.status === "streamed" || item.status === "single")) return;
@@ -221,10 +221,13 @@ export function restoredPlannerHistory(snapshot: TaskSnapshot, entries: readonly
     const saved = receipt(entry);
     if (saved?.details.status !== "accepted") continue;
     const { timeline, criteria, operations } = saved.details;
+    // Only a formal execution after the last planner handoff contains plan steps.
+    const formal = timeline?.slice(timeline.findLastIndex(node => node.stage === "plan") + 1);
     const handoff = {
-      plan: timeline?.find(node => node.stage === "execute")?.messages, criteria,
+      route: saved.details.route, plan: formal?.find(node => node.stage === "execute")?.messages, criteria,
       report: timeline?.findLast(node => node.stage === "review")?.messages,
-      files: operations?.filter(op => op.workspaceEffect === "write" && op.target).map(op => op.target),
+      files: operations?.filter(op => op.target && !op.error && (op.workspaceEffect === "write" ||
+        (op.workspaceEffect === "changed" && WRITE_TOOLS.has(op.tool)))).map(op => op.target),
     };
     const content = "[Historical accepted task. Re-check current state. Old evidence IDs are invalid.]\n" + JSON.stringify(handoff);
     history.splice(at, 0, { role: "user", content, timestamp: entry.message.timestamp });

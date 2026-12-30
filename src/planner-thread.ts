@@ -56,7 +56,13 @@ async function versionsForPaths(paths: Set<string>, cwd: string, signal: AbortSi
 /** A user may have edited files while reading the plan. Compare each read with its own dispatch version. */
 export async function currentPlanReadIds(reads: readonly PlanReadRecord[], cwd: string, signal: AbortSignal) {
   const current = await versionsForPaths(new Set(reads.map(read => read.targetPath)), cwd, signal);
-  return new Set(reads.filter(read => current.get(read.targetPath) === read.version).map(read => read.evidenceId));
+  // A file can be checked both at read dispatch and at acceptance. A later
+  // content check must never mask a stale observation under the same ID.
+  const valid = new Set(reads.map(read => read.evidenceId));
+  for (const read of reads) {
+    if (current.get(read.targetPath) !== read.version) valid.delete(read.evidenceId);
+  }
+  return valid;
 }
 
 export type HistoryChange = "restore" | "branch" | "model" | "profile" | "manual" | "threshold" | "overflow" | "interrupted";

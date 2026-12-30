@@ -26,7 +26,7 @@ function modelPhaseLabel(activity: Activity, m: ReturnType<typeof t>) {
       draft?.contentChars !== undefined && w.streamed(draft.contentChars),
     ].filter(Boolean);
     // Don't count JSON scaffolding as file or reply text, then jump back to zero.
-    const hasBody = tool === "write" || tool === "submit_work" || tool === "finish_review" || tool === "answer_directly";
+    const hasBody = tool === "write" || tool === "stage_file" || tool === "submit_work" || tool === "finish_review" || tool === "answer_directly";
     if ((!detail.length || draft?.edits) && !hasBody && chars) detail.push(w.streamed(chars));
     if (toolIndex) detail.unshift(w.toolIndex(toolIndex));
     return [action + (draft?.file ? " " + plain(draft.file) : ""), ...detail].join(" · ");
@@ -57,7 +57,11 @@ function operationSuffix(activity: Activity, m: ReturnType<typeof t>) {
 
 export function workingMessage(activity: Activity, m = t()): string {
   if (activity.approvalStartedAt !== undefined) return m.mode.waiting + elapsedSuffix(activity.approvalStartedAt);
-  const base = m.workflow.working[activity.stage];
+  const {workerId, workers} = activity;
+  const label = activity.route === "direct" ? m.workflow.routes.direct : m.workflow.working[activity.stage];
+  const base = workers && workers.finished < workers.total
+    ? [workerId, m.workflow.workerProgress(workers.active, workers.finished, workers.total)].filter(Boolean).join(" · ")
+    : label;
   if (activity.recovery) return base + " · " + m.workflow.resume[activity.recovery];
   if (activity.retrying) return m.ext.retryWorking(base, activity.retrying.attempt, activity.retrying.maxAttempts) + retryWait(activity, m);
   if (activity.operation) return base + " · " + plain(activity.operation) + operationSuffix(activity, m);
@@ -67,7 +71,8 @@ export function workingMessage(activity: Activity, m = t()): string {
 
 export function performanceLines(details: FinishedDetails, m = t()): string[] {
   const { stages, retries, failures, slowestFirstEventMs } = summarizePerformance(details);
-  const labels = { plan: m.workflow.stagePlan, execute: m.workflow.stageExecute, review: m.workflow.stageReview };
+  const labels = { plan: details.route === "direct" ? m.workflow.routes.direct : m.workflow.stagePlan,
+    execute: m.workflow.stageExecute, review: details.route === "independent" ? m.run.independent : m.workflow.stageReview };
   const times = (["plan", "execute", "review"] as const).flatMap(stage => {
     const duration = stages[stage];
     return duration === undefined ? [] : [labels[stage] + " " + formatDuration(duration)];
@@ -76,6 +81,7 @@ export function performanceLines(details: FinishedDetails, m = t()): string[] {
     times.splice(1, 0, m.mode.waitTime + " " + formatDuration(details.approval.waitMs));
   }
   const metrics = [
+    details.workers ? m.workflow.workerTotals(details.workers.total, details.workers.peak, details.workers.failed) : "",
     details.operations?.length ? m.workflow.toolCallsCount(details.operations.length) : "",
     failures ? m.workflow.failures(failures) : "",
     retries ? m.workflow.retries(retries) : "",
@@ -186,15 +192,31 @@ function renderStageChip(label: string, state: StageChipState, theme: Theme): st
 }
 
 function stageStepper(details: WorkflowDetails, theme: Theme, m: ReturnType<typeof t>): string {
+  if (details.route === "direct" || details.route === "delegated") {
+    const state = details.status === "running" ? "active" : details.status === "steered" ? "steer" :
+      details.status === "partial" ? "warn" : "done";
+    const chip = renderStageChip(m.workflow.routes[details.route], state, theme);
+    const w = details.workers;
+    if (!w) return chip;
+    const text = details.status === "running" ? m.workflow.workerProgress(w.active, w.finished, w.total)
+      : m.workflow.workerTotals(w.total, w.peak, w.failed);
+    return chip + theme.fg("muted", " · " + text);
+  }
   const states = resolveStageStates(details);
+  if (details.executionMode === "auto" && !details.route && details.stage === "plan") {
+    return renderStageChip(m.workflow.main, states.plan, theme);
+  }
+  if (details.executionMode === "plan" || details.status === "planned") {
+    return renderStageChip(m.workflow.stagePlan, states.plan, theme);
+  }
   const repairs = details.status === "running" ? details.repairRound : details.repairRounds;
   const sep = theme.fg("borderMuted", " ── ");
+  const reviewOnly = details.route === "independent" && !details.timeline?.some(node => node.stage === "execute");
   let line =
     renderStageChip(m.workflow.stagePlan, states.plan, theme) +
     sep +
-    renderStageChip(m.workflow.stageExecute, states.execute, theme) +
-    sep +
-    renderStageChip(m.workflow.stageReview, states.review, theme);
+    (reviewOnly ? "" : renderStageChip(m.workflow.stageExecute, states.execute, theme) + sep) +
+    renderStageChip(details.route === "independent" ? m.run.independent : m.workflow.stageReview, states.review, theme);
   if (repairs > 0) line += theme.fg("warning", "  ↻ " + m.workflow.repairBadge(repairs));
   return line;
 }
@@ -202,7 +224,7 @@ function stageStepper(details: WorkflowDetails, theme: Theme, m: ReturnType<type
 function renderOperationLine(op: Operation, expanded: boolean, width: number, theme: Theme): string {
   const [color, icon] = op.state === "interrupted" ? ["warning", "?"] as const
     : op.state === "running" ? ["accent", "…"] as const : op.error ? ["error", "×"] as const : ["muted", "✓"] as const;
-  const prefix = (width < 40 ? "  " : "    ") + icon + " " + plain(op.id + " " + op.tool);
+  const prefix = (width < 40 ? "  " : "    ") + icon + " " + plain([op.workerId, op.id, op.tool].filter(Boolean).join(" "));
   const room = width - visibleWidth(prefix);
   let info = op.detail ? plain(op.detail) : "";
   if (op.state === "interrupted") {
@@ -499,7 +521,8 @@ function renderLiveActivity(
     const suffix = truncateToWidth(visibleWidth(detail + elapsed) + 15 <= width ? detail + elapsed : elapsed, width);
     const room = Math.max(0, width - visibleWidth(suffix));
     const prefix = width < 40 ? "  → " : "    → ";
-    const label = theme.fg("accent", prefix + fitMiddle(details.operation, room - visibleWidth(prefix)));
+    const active = details.workerId ? details.workerId + " " + details.operation : details.operation;
+    const label = theme.fg("accent", prefix + fitMiddle(active, room - visibleWidth(prefix)));
     lines.push(truncateToWidth(label, room, "…") + theme.fg("dim", suffix));
     for (const pending of details.batchProgress?.pending ?? []) {
       if (pending === details.operation) continue;

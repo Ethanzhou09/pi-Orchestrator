@@ -1482,7 +1482,8 @@ test("Pi receives consecutive reads together without crossing writes, shell comm
     read("c"), read("d"), call("serial_lookup", {}), read("e"), read("f"),
   ];
   const script = [call("submit_plan", plan), batch, report(), call("finish_review", {
-    verdict: "accept", message: "Verified.", checks: [{ criterion: "C1", evidence: ["E" + batch.length] }],
+    // Cite the changed file and command. The final unrelated read of f cannot verify b.
+    verdict: "accept", message: "Verified.", checks: [{ criterion: "C1", evidence: ["E8", "E10"] }],
   })];
   const groups = [];
   let active = 0;

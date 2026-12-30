@@ -57,10 +57,11 @@ export function taskAuditText(entries: readonly SessionEntry[], position = 1, m 
   if (!task) return m.audit.empty;
   if (task.kind !== "finished") return recoveryLines(task, m, position).join("\n");
   const { details } = task;
-  const stage = { plan: m.workflow.stagePlan, execute: m.workflow.stageExecute, review: m.workflow.stageReview }[details.stage];
+  const stage = details.route ? m.workflow.routes[details.route] : { plan: m.workflow.stagePlan, execute: m.workflow.stageExecute, review: m.workflow.stageReview }[details.stage];
   const lines = [[m.audit.title(position), taskStatusLabel(details, m), stage,
     details.durationMs != null && formatDuration(details.durationMs),
     details.repairRounds && m.ext.statsRepairs(details.repairRounds)].filter(Boolean).join(" · ")];
+  if (details.workers) lines.push(m.workflow.workerTotals(details.workers.total, details.workers.peak, details.workers.failed));
   if (details.delivery) lines.push(deliveryLine(details, m));
   const timing = timingLine(details, m);
   if (timing) lines.push(timing);

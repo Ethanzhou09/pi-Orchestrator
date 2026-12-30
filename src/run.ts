@@ -1,6 +1,7 @@
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { Plan } from "./contracts.ts";
 import { appendControlExchange } from "./context.ts";
+import { delegation as createDelegate } from "./delegation.ts";
 import { diagnosticText, displayText } from "./diagnostics.ts";
 import { t } from "./i18n.ts";
 import { canAsk, confirmPlan, planPreview, type Approval } from "./plan-approval.ts";
@@ -21,6 +22,7 @@ export { SteerAbortError, sumUsage } from "./workflow-state.ts";
 export type { Activity, BudgetInfo, CallMetric, FinishedDetails, Milestone, ModelPhase, ModelState, Operation, RetryInfo, Stage, Totals } from "./workflow-state.ts";
 
 export type ReplyHandoff = {
+  stage?: "plan" | "review";
   reads: PlanReadRecord[];
   remember?: (text: string) => void;
   clock?: ProgressClock;
@@ -30,6 +32,7 @@ export type RunTaskOptions = Pick<StageRuntime, "hostStreamOptions" | "resolveSe
   hostSessionId?: string;
   previousTokens?: number;
   restoreHistory?: () => TaskSnapshot["history"];
+  deadlineAt?: number;
   onReplyReady?: (reply: ReplyHandoff) => void;
   onCancelled?: (stage: Stage, operations: readonly Operation[]) => void;
 };
@@ -64,13 +67,13 @@ function historyWriter(turn: PlanningTurn, decision: PlanStageResult, delegated:
   });
 }
 
-/** No executor request, including a repair, can precede this decision. */
+/** Authorize a submitted plan before its execution or repairs. Restricted modes cannot start inline workers. */
 async function authorizePlan(ctx: ExtensionToolContext, runtime: StageRuntime, events: TaskProgress, plan: Plan) {
   const { profile, signal } = runtime;
   const mode = profile.executionMode ?? "auto";
   const m = t();
   events.bindings = plan.requiredCommands ?? [];
-  const preview = mode === "auto" ? undefined : planPreview(plan, m);
+  const preview = mode === "auto" || mode === "reviewed" ? undefined : planPreview(plan, m);
   events.criteria = preview?.criteria ?? plan.criteria.map(displayText);
   if (mode === "ask" && preview) {
     if (canAsk(ctx)) {
@@ -100,8 +103,10 @@ function approvedHandoff(plan: Plan, refresh: boolean) {
   const steps = plan.steps.map((step, i) => `${i + 1}. ${step}`).join("\n");
   const commands = plan.requiredCommands?.map(({ criterion, tool, command }, i) =>
     `${i + 1}. ${criterion} ${tool}: ${JSON.stringify(command)}`).join("\n");
+  const files = plan.requiredFiles?.map(({criterion, path, content}) => criterion + " " + JSON.stringify(path) + " = " + JSON.stringify(content)).join("\n");
   return "Approved plan:\n" + steps + "\nAcceptance criteria:\n" + criteria +
     (commands ? "\nRequired commands (exact shell command arguments; run successfully on the final revision and cite under the bound criterion):\n" + commands : "") +
+    (files ? "\nExact required file contents:\n" + files : "") +
     (refresh ? "\nSome planning observations changed or could not be verified after approval. Re-check relevant state before acting and preserve intervening edits." : "");
 }
 
@@ -114,8 +119,9 @@ async function executePlan(runtime: StageRuntime, events: TaskProgress, planner:
   const { bindings } = events;
   const m = t().run;
   appendControlExchange(planner.contextState, planner.response, planner.completionCall,
-    JSON.stringify({ status: "delegated", executed: true }));
+    JSON.stringify(plan.reviewOnly ? {status: "reviewing", executed: false} : {status: "delegated", executed: true}));
   delegation.started = true;
+  events.route = plan.independent ? "independent" : "reviewed";
   let refresh = false;
   if (events.approval?.decision === "approved" && ledger.entries.length) {
     const ids = await currentPlanReadIds(planner.planReads, ctx.cwd, signal);
@@ -123,18 +129,25 @@ async function executePlan(runtime: StageRuntime, events: TaskProgress, planner:
   }
   const handoff = approvedHandoff(plan, refresh);
   let feedback = "";
-  events.enter("execute", m.titles.execute, steps);
+  if (!plan.reviewOnly) events.enter("execute", m.titles.execute, steps);
   while (true) {
-    const report = await runStage(runtime, { kind: "execute", handoff: handoff + feedback, workerReport: delegation.report });
-    delegation.report = report.summary;
-    events.enter("review", m.titles.review, [report.summary]);
+    if (!plan.reviewOnly) {
+      const report = await runStage(runtime, {kind: "execute", handoff: handoff + feedback, workerReport: delegation.report});
+      delegation.report = report.summary;
+      if (report.blocked) return {verdict: "blocked" as const, checks: [], message: report.summary};
+    }
+    events.enter("review", plan.independent ? m.independent : m.titles.review, delegation.report ? [delegation.report] : []);
     const review = await runStage(runtime, {
-      kind: "review", planner, plan, workerReport: report.summary,
+      kind: "review", planner, plan, workerReport: delegation.report,
       handoff: handoff + "\nModified operations: " + ledger.modifiedSummary() +
         (bindings.length ? "\nObserved evidence for required commands (by binding number):\n" + ledger.requiredCommandEvidence(bindings) : "") +
-        "\nCurrent workspace revision: " + ledger.revision,
+        "\nCurrent workspace revision: " + ledger.revision +
+        (plan.reviewOnly ? "\nReview existing work only. No automatic changes are authorized." :
+          "\nRemaining repair attempts: " + (profile.maxRepairRounds - events.repairRound)),
     });
-    if (review.verdict !== "revise" || events.repairRound >= profile.maxRepairRounds) return review;
+    if (review.verdict !== "revise") return review;
+    if (plan.reviewOnly) return {...review, verdict: "blocked" as const};
+    if (events.repairRound >= profile.maxRepairRounds) return review;
     events.repairRound++;
     events.enter("execute", m.titles.repair, [review.message]);
     feedback = "\nRequired repairs:\n" + review.message +
@@ -160,6 +173,7 @@ export async function runTask(
     profile, local: ctx.mode === "tui", onActivity, previousTokens: options.previousTokens, receivedAt: snapshot.receivedAt,
   });
   const fileReads: PlanReadRecord[] = [];
+  let runtime: StageRuntime | undefined;
   const delegation: Delegation = { started: false };
   let turn: PlanningTurn | undefined;
   let decision: PlanStageResult | undefined;
@@ -171,17 +185,19 @@ export async function runTask(
     const receipt = events.finish(status, text, extra);
     let remember: ReplyHandoff["remember"];
     if (turn && decision?.reusable && !signal.aborted && !ledger.hasInterruptedOperations) {
+      const includeReply = status === "partial" || ("plan" in decision
+        ? decision.plan.independent : !String(decision.completionCall.arguments.answer ?? "").trim());
       const result = status === "answered" ? { status: "delivered" }
         : status === "planned" ? { status, executed: false }
         : { status, verdict: extra.verdict, modifiedFiles: ledger.modifiedSummary(), executorSummary: delegation.report,
-          ...(status === "partial" ? { finalReply: text } : {}) };
+          ...(includeReply ? { finalReply: text } : {}) };
       remember = historyWriter(turn, decision, delegation.started, ledger.nextEvidenceId, text, result);
     }
     if (receipt.details.delivery === "pending" && options.onReplyReady) {
       const refs = status === "answered" ? decision?.completionCall.arguments.evidence : extra.checks?.flatMap(check => check.evidence);
       const cited = new Set(Array.isArray(refs) ? refs : []);
       const reads = fileReads.concat(turn?.prepared.priorReads ?? []).filter(read => cited.has(read.evidenceId));
-      options.onReplyReady({ reads, remember, clock: events.clock });
+      options.onReplyReady({ stage: events.stage === "review" ? "review" : "plan", reads: reads.concat(runtime?.verifiedFiles ?? []), remember, clock: events.clock });
     } else remember?.(text);
     savedOrDeferred = !!remember;
     return receipt;
@@ -204,15 +220,27 @@ export async function runTask(
     turn = await prepareTurn(options, config, snapshot.history, ctx.cwd, signal);
     const preparedTurn = turn?.prepared;
     if (preparedTurn) events.prepare(preparedTurn);
-    const runtime: StageRuntime = {
+    runtime = {
+      verifiedFiles: [], deadlineAt: options.deadlineAt,
       ctx, profile, snapshot, signal, readOnlyTools, fileReads, progress, events, ledger: events.ledger,
       hostStreamOptions: options.hostStreamOptions, resolveSessionId: options.resolveSessionId,
       plannerHistory: preparedTurn && !preparedTurn.continued ? options.restoreHistory?.() : undefined,
     };
-    const handoff = "Fulfill the latest user request. Answer questions using the conversation or read-only evidence. Delegate requested actions." +
+    if (config.adaptive) {
+      runtime.delegate = createDelegate(runtime);
+      if (config.requirements.commands.length || config.requirements.files.length) {
+        events.bindings = config.requirements.commands;
+        events.criteria = [m.run.directCriterion];
+      }
+    }
+    const handoff = "Fulfill the latest user request. Respect its constraints and verify the outcome." +
       (snapshot.recoveryNote ? "\n" + snapshot.recoveryNote : "");
     decision = await runStage(runtime, { kind: "plan", handoff, config, preparedTurn });
-    if ("answer" in decision) return finish("answered", decision.answer);
+    if ("answer" in decision) {
+      if (decision.blocked) return partial(decision.answer);
+      if (!decision.work) return finish("answered", decision.answer);
+      return finish("accepted", decision.answer, {checks: decision.work.checks, verdict: "accept"});
+    }
     const access = await authorizePlan(ctx, runtime, events, decision.plan);
     if (access.text !== undefined) return finish("planned", access.text);
     const { verdict, message, checks } = await executePlan(runtime, events, decision, access.steps, delegation);

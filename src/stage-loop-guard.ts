@@ -17,6 +17,7 @@ export class StageLoopGuard {
   #totalCorrections = 0;
   #idleBatches = 0;
   #previousReadKeys = new Set<string>();
+  #previousLocalKey?: string;
   readonly #recentFailures: Set<string>[] = [];
   #failureBlocker?: string;
 
@@ -41,7 +42,7 @@ export class StageLoopGuard {
     }
   }
 
-  observe(batchSize: number, results: readonly RecordedResult[], repeatedLookups: number, labels: LoopLabels): string[] {
+  observe(batchSize: number, results: readonly RecordedResult[], repeatedLookups: number, labels: LoopLabels, localKey?: string): string[] {
     if (this.mustConclude) return [];
     const warnings: string[] = [];
     // The newest exchange is always sent, even if its output had to be shortened.
@@ -52,9 +53,12 @@ export class StageLoopGuard {
     // A read and a recovery lookup can repeat together or alternate across responses.
     // A new page, a correction or a genuinely needed read breaks the idle sequence.
     const fullyObserved = results.length + repeatedLookups === batchSize;
-    const idle = batchSize > 0 && fullyObserved && results.every(idleRead);
+    const repeatedLocal = localKey !== undefined && localKey === this.#previousLocalKey;
+    this.#previousLocalKey = localKey;
+    const idle = repeatedLocal || (batchSize > 0 && fullyObserved && results.every(idleRead));
     this.#idleBatches = idle ? this.#idleBatches + 1 : 0;
     if (this.#idleBatches === 1) {
+      if (repeatedLocal) warnings.push("These calls returned the same result. Reuse it or investigate a specific remaining gap.");
       if (repeatedLookups) warnings.push(labels.commandPageRepeat);
       if (results.length) warnings.push(results.every(r => r.alreadyVisible)
         ? "The last reads repeated unchanged results. Use the existing evidence or target a specific missing section."

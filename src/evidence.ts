@@ -12,7 +12,7 @@ import {
   dispatchReadBatch, dispatchTool, hostError, shellExitCode, successfulCommand, type DispatchOptions, type HostResult,
 } from "./tool-dispatch.ts";
 import type { Activity, Operation, Stage } from "./workflow-state.ts";
-import { targetFileFingerprint, workspaceFingerprint, type WorkspaceFileCache } from "./workspace.ts";
+import { readFileVersion, resolveToolPath, targetFileFingerprint, workspaceFingerprint, type WorkspaceFileCache } from "./workspace.ts";
 
 export { extractCriterionKeywords, findCriterionCheck } from "./criteria.ts";
 export {
@@ -111,6 +111,8 @@ function actionKey(call: ToolCall) {
 
 type ToolExecutionOptions = DispatchOptions & {
   nodeIndex: number;
+  workerId?: string;
+  beforeDispatch?: () => Promise<void>;
   acceptsImages: boolean;
   readTracker: ReadLoopTracker;
   visibleEvidenceIds?: ReadonlySet<string>;
@@ -163,6 +165,8 @@ export class EvidenceLedger {
     return this.#startEvidenceId + this.#operations.length;
   }
 
+  get hasActions() { return this.#dispatchedActions.size > 0; }
+
   get revision(): number {
     return this.#revision;
   }
@@ -201,9 +205,9 @@ export class EvidenceLedger {
     return this.#countsSnapshot;
   }
 
-  #beginOperation(tool: string, node: number, desc: ReturnType<typeof describeToolCall>): number {
+  #beginOperation(tool: string, node: number, desc: ReturnType<typeof describeToolCall>, workerId?: string): number {
     const index = this.#operations.length;
-    this.#operations.push({ id: `E${this.#startEvidenceId + index}`, tool, ...desc, node, error: false, state: "running" });
+    this.#operations.push({ id: `E${this.#startEvidenceId + index}`, tool, ...desc, node, ...(workerId ? { workerId } : {}), error: false, state: "running" });
     this.#nodeOpCounts[node] = (this.#nodeOpCounts[node] ?? 0) + 1;
     this.#opsSnapshot = undefined;
     this.#countsSnapshot = undefined;
@@ -234,6 +238,7 @@ export class EvidenceLedger {
     const attemptDigest = attemptedCommand === undefined ? undefined : commandDigest(attemptedCommand);
     const record: Evidence = {
       id: op.id,
+      ...(op.workerId ? { workerId: op.workerId } : {}),
       tool: op.tool,
       target: op.target,
       detail: op.detail,
@@ -359,12 +364,16 @@ export class EvidenceLedger {
       }
     };
     const beforeFingerprint = mayMutate ? await captureFingerprint() : null;
+    const expectedBytes = toolCall.name === "write" && typeof toolCall.arguments.content === "string"
+      ? digest(toolCall.arguments.content) : undefined;
+    if (params.beforeDispatch) await params.beforeDispatch();
     signal.throwIfAborted();
 
     // Reserve an ID only at dispatch. A still-running write may have changed disk before it returns.
-    const operation = mayMutate ? this.#beginOperation(toolCall.name, nodeIndex, desc) : undefined;
+    const operation = mayMutate ? this.#beginOperation(toolCall.name, nodeIndex, desc, params.workerId) : undefined;
     if (operation !== undefined) this.#dispatchedActions.set(actionKey(toolCall), this.#operations[operation].id);
     const { host, durationMs } = await dispatchTool(params, toolCall, mayMutate);
+    let fileVersion: string | undefined;
     let advanceRevision = false;
     let workspaceChanged = false;
     try {
@@ -372,6 +381,14 @@ export class EvidenceLedger {
       if (mayMutate) {
         if (WRITE_TOOLS.has(toolCall.name) && !hostError(host)) {
           advanceRevision = true; // successful explicit write is conservatively a new revision
+          if (writeTarget && host.outcome?.toolCall?.name === toolCall.name &&
+              extractWriteTargetPath(toolCall.name, host.outcome.toolCall.arguments) === writeTarget) {
+            if (toolCall.name === "edit" && beforeFingerprint !== null) {
+              const after = await captureFingerprint();
+              workspaceChanged = after !== null && beforeFingerprint !== after;
+            }
+            if (workspaceChanged || expectedBytes) fileVersion = await readFileVersion(resolveToolPath(ctx.cwd, writeTarget));
+          }
         } else if (beforeFingerprint === null) {
           advanceRevision = true;
         } else {
@@ -397,12 +414,18 @@ export class EvidenceLedger {
     }
     if (advanceRevision) readTracker.clear();
 
-    return this.#finalizeOutcome({
-      toolCall, operation: operation ?? this.#beginOperation(toolCall.name, nodeIndex, desc),
+    const result = this.#finalizeOutcome({
+      toolCall, operation: operation ?? this.#beginOperation(toolCall.name, nodeIndex, desc, params.workerId),
       host, mayMutate, advanceRevision, workspaceChanged, beforeFingerprint, durationMs, command,
       fingerprintMs: mayMutate ? Math.round(fingerprintTotalMs) : undefined,
       acceptsImages, readTracker, visibleEvidenceIds, dedupMinChars,
     });
+    if (mayMutate) result.record.action = true;
+    if (fileVersion && !result.isError) {
+      result.record.fileVersion = fileVersion;
+      if (expectedBytes) result.record.expectedBytes = expectedBytes;
+    }
+    return result;
   }
 
   /** Submit all reads to Pi's nested tool scheduler, then record evidence in call order. */
@@ -414,7 +437,7 @@ export class EvidenceLedger {
     params.signal.throwIfAborted();
     return rawResults.map((raw, idx) => {
       const toolCall = toolCalls[idx];
-      const operation = this.#beginOperation(toolCall.name, nodeIndex, describeToolCall(toolCall.name, toolCall.arguments));
+      const operation = this.#beginOperation(toolCall.name, nodeIndex, describeToolCall(toolCall.name, toolCall.arguments), params.workerId);
       return { toolCall, ...this.#finalizeOutcome({
         toolCall, operation, ...raw, mayMutate: false, advanceRevision: false, workspaceChanged: false,
         acceptsImages, readTracker, visibleEvidenceIds, dedupMinChars,
@@ -468,7 +491,7 @@ export class EvidenceLedger {
     validateDirectAnswerEvidence(this.#entries, refs, isReadAllowed, priorValidReadIds);
   }
 
-  validateReview(review: Review, plan: Plan): void {
-    checkReview(review, plan, this.#entries, this.#revision);
+  validateReview(review: Review, plan: Plan, verifiedActions?: ReadonlySet<string>): void {
+    checkReview(review, plan, this.#entries, this.#revision, verifiedActions);
   }
 }

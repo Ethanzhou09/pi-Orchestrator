@@ -23,7 +23,7 @@ test("mode configuration rejects ambiguous values and supports inline completion
   assert.throws(() => parseConfigArgs(["mode", "run"]), /auto.*ask.*plan/);
   const complete = prefix => getOrchestratorCompletions(prefix, []).map(c => c.value);
   assert.equal(complete("config mo")[0], "config mode ");
-  assert.deepEqual(complete("config lang zh mode "), ["config lang zh mode auto", "config lang zh mode ask", "config lang zh mode plan"]);
+  assert.deepEqual(complete("config lang zh mode "), ["config lang zh mode auto", "config lang zh mode ask", "config lang zh mode plan", "config lang zh mode reviewed"]);
   assert.deepEqual(complete("config mode pl"), ["config mode plan"]);
 });
 

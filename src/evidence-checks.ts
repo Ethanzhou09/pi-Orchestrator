@@ -14,6 +14,11 @@ export type Evidence = {
   revision: number;
   mutated: boolean;
   interrupted?: true;
+  /** Private dispatch metadata. Never serialized into operation receipts. */
+  workerId?: string;
+  action?: true;
+  fileVersion?: string;
+  expectedBytes?: string;
   /** Requested command, including failed or interrupted attempts. Never sufficient for acceptance. */
   attemptDigest?: string;
   /** Host-confirmed shell success, keyed by the exact, unabridged command argument. */
@@ -89,14 +94,17 @@ export function prioritizeReviewEvidence(
   return { observations, validIndex };
 }
 
-export function checkReview(review: Review, plan: Plan, evidence: readonly Evidence[], revision: number): void {
+export function checkReview(review: Review, plan: Plan, evidence: readonly Evidence[], revision: number,
+  verifiedActions: ReadonlySet<string> = new Set()): void {
   if (!review.message.trim()) throw new Error("Provide a non-empty review message.");
   if (review.verdict !== "accept") return;
   const evidenceById = new Map(evidence.map(e => [e.id, e]));
-  const currentSuccessfulEvidence = evidence.filter(e => !e.error && !e.interrupted && e.revision === revision);
+  const current = (e: Evidence) => !e.error && !e.interrupted && (e.revision === revision || verifiedActions.has(e.id));
+  const currentSuccessfulEvidence = evidence.filter(current);
   const requiredCommands = requiredCommandsForPlan(plan);
   const needsEvidence = plan.kind === "work" || evidence.length > 0;
-  const verifications = currentSuccessfulEvidence.filter(e => !e.mutated);
+  const verifies = (e: Evidence) => !e.mutated || verifiedActions.has(e.id);
+  const verifications = currentSuccessfulEvidence.filter(verifies);
   if (revision > 0 && !verifications.length) {
     throw new Error("Re-read or test the final change before acceptance.");
   }
@@ -114,7 +122,7 @@ export function checkReview(review: Review, plan: Plan, evidence: readonly Evide
     if (check && used.has(check)) throw new Error(checkFormat);
     const cited = check?.evidence.flatMap(ref => {
       const entry = evidenceById.get(ref);
-      return entry && !entry.error && !entry.interrupted && entry.revision === revision ? [entry] : [];
+      return entry && current(entry) ? [entry] : [];
     }) ?? [];
     for (const binding of required) {
       const result = latestAttempt(binding, evidence, revision);
@@ -131,7 +139,7 @@ export function checkReview(review: Review, plan: Plan, evidence: readonly Evide
       );
     }
     used.add(check);
-    if (cited.some(e => !e.mutated)) citedVerification = true;
+    if (cited.some(verifies)) citedVerification = true;
   }
   if (revision > 0 && !citedVerification) {
     throw new Error("Cite a successful check of the final revision under the criterion it verifies. Available IDs: " +

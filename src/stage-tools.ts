@@ -1,14 +1,28 @@
 import type { AssistantMessage, Message, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
+import { collectTool, delegateTool, stageFileTool } from "./contracts.ts";
 import { ReadLoopTracker, type EvidenceLedger, type RecordedResult } from "./evidence.ts";
-import { capturePlanReadVersions, type PlanReadRecord } from "./planner-thread.ts";
+import { capturePlanReadVersions, hashText, type PlanReadRecord } from "./planner-thread.ts";
 import type { StageConfig } from "./stage-config.ts";
 import type { DispatchOptions } from "./tool-dispatch.ts";
 import type { LiveActivity } from "./workflow-state.ts";
 
-type Setup = Pick<DispatchOptions, "ctx" | "signal"> & {
+export type WorkerReply = { worker: string; summary: string; evidence: string[]; observations: string[]; error?: true };
+export type Delegate = {
+  run: (calls: ToolCall[], guard?: (call: ToolCall) => void) => Promise<WorkerReply[]>;
+  pending: () => boolean;
+  collect: () => Promise<WorkerReply[]>;
+  dispose: () => Promise<void>;
+  incomplete: () => boolean;
+};
+export type LocalTools = {
+  workerId?: string;
+  delegate?: Delegate;
+  stageFile?: (call: ToolCall) => string;
+};
+type Setup = Pick<DispatchOptions, "ctx" | "signal"> & LocalTools & {
   config: StageConfig;
   ledger: EvidenceLedger;
-  nodeIndex: number;
+  nodeIndex: () => number;
   fileReads: PlanReadRecord[];
   planReads: PlanReadRecord[];
   publish: (change?: LiveActivity) => void;
@@ -20,6 +34,8 @@ export type ToolExchange = {
   results: RecordedResult[];
   size: number;
   repeatedLookups: number;
+  localKey?: string;
+  backgroundStart?: true;
   issue?: { name: string; message: string };
 };
 
@@ -47,6 +63,7 @@ export class StageTools {
   readonly #execution: ReturnType<typeof executionOptions>;
   readonly #completion: Set<string>;
   readonly #pages = new Map<string, Message>();
+  #backgroundGoals?: string[];
   #attemptedAction = false;
 
   constructor(setup: Setup) {
@@ -83,7 +100,7 @@ export class StageTools {
     // Capture versions immediately before dispatch, after any earlier mutation in the same response.
     const versions = calls.length > 1 || calls[0].name === "read"
       ? await capturePlanReadVersions(calls, ctx.cwd, signal) : undefined;
-    const options = { ...this.#execution, visibleEvidenceIds };
+    const options = { ...this.#execution, nodeIndex: this.#execution.nodeIndex(), workerId: this.#setup.workerId, visibleEvidenceIds };
     if (config.parallelReadNames.has(calls[0].name)) recordReads(calls.length);
     if (calls.length > 1) {
       const reads = await ledger.executeReadBatch({ ...options, toolCalls: calls });
@@ -92,6 +109,51 @@ export class StageTools {
       const item = await ledger.executeAndRecordTool({ ...options, toolCall: calls[0], isReadAllowed: config.isReadAllowed });
       this.#record(exchange, calls[0], item, versions);
     }
+  }
+
+  // New worker and evidence IDs alone do not constitute progress. Compare the
+  // assignment, observations and summary without retaining another copy of them.
+  #readBatchKey(goals: string[], replies: WorkerReply[]) {
+    const jobs = new Map(replies.map((r, i) => [r.worker, i]));
+    const items = replies.map(() => [] as string[]);
+    for (const entry of this.#setup.ledger.entries) {
+      const index = entry.workerId && jobs.get(entry.workerId);
+      if (typeof index === "number") {
+        items[index].push(JSON.stringify([entry.tool, entry.args, entry.error, entry.revision, hashText(entry.result)]));
+      }
+    }
+    const summaries = replies.map(r => r.summary.replace(/\b([EW])\d+\b/g, "$1"));
+    return hashText(JSON.stringify([goals, items, summaries]));
+  }
+
+  async #delegate(calls: ToolCall[], exchange: ToolExchange, closed: boolean, guard?: (call: ToolCall) => void) {
+    const {config, signal, delegate} = this.#setup;
+    try {
+      if (closed || !config.adaptive || !delegate) throw new Error("Delegation is unavailable for this role.");
+      if (calls.some(call => call.name !== delegateTool.name || call.argumentsError)) {
+        throw new Error("Send only complete delegate calls in this batch. No tools ran.");
+      }
+      const results = await delegate.run(calls, guard);
+      signal.throwIfAborted();
+      if (results.length !== calls.length) throw new Error("Missing delegate result.");
+      if (calls.every(c => (c.arguments.mode ?? "read") === "read")) {
+        const goals = calls.map(c => String(c.arguments.task));
+        if (delegate.pending()) {
+          this.#backgroundGoals = goals;
+          exchange.backgroundStart = true;
+        } else exchange.localKey = this.#readBatchKey(goals, results);
+      }
+      for (const [i, result] of results.entries()) {
+        exchange.messages.push(toolResult(calls[i], [{type: "text", text: JSON.stringify(result)}], !!result.error));
+        if (result.error) exchange.issue = {name: delegateTool.name, message: result.summary};
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      const message = error instanceof Error ? error.message : String(error);
+      exchange.issue = {name: delegateTool.name, message};
+      for (const call of calls) exchange.messages.push(toolResult(call, [{type: "text", text: message}], true));
+    }
+    return {exchange};
   }
 
   /** Reject malformed or mixed batches as a whole and still pair every call with a result. */
@@ -117,6 +179,26 @@ export class StageTools {
     if (config.kind === "plan" && batch.some(call => !this.#completion.has(call.name) && !steering?.lookups.has(call.name) &&
         !allowed.has(call.name) && config.availableHostToolNames.has(call.name))) this.#attemptedAction = true;
 
+    const pool = this.#setup.delegate;
+    if (pool?.pending() && batch.some(call => !allowed.has(call.name) || !config.isReadAllowed(call.name))) {
+      const call = batch[0];
+      if (!malformed && batch.length === 1 && call.name === collectTool.name && !Object.keys(call.arguments).length) {
+        const results = await pool.collect();
+        signal.throwIfAborted();
+        exchange.localKey = this.#readBatchKey(this.#backgroundGoals ?? [], results);
+        this.#backgroundGoals = undefined;
+        exchange.messages.push(toolResult(call, [{type: "text", text: JSON.stringify(results)}]));
+      } else {
+        const message = "Read workers are pending. Call collect_workers alone before actions or completion. No tools ran.";
+        exchange.issue = {name: call.name, message};
+        for (const item of batch) exchange.messages.push(toolResult(item, [{type: "text", text: message}], true));
+      }
+      return {exchange};
+    }
+    if (batch.some(call => call.name === delegateTool.name)) {
+      if (config.kind === "plan" && !config.adaptive) this.#attemptedAction = true;
+      return this.#delegate(batch, exchange, options.closeStage, options.guardReplay);
+    }
     const delivered: [string, Message][] = [];
     for (let i = 0; i < batch.length;) {
       signal.throwIfAborted();
@@ -128,6 +210,10 @@ export class StageTools {
         if (malformed) throw new Error("This batch contained invalid arguments. No tools ran. Submit complete calls.");
         if (this.#completion.has(call.name)) return { completed: await options.complete(call) };
         if (options.closeStage) throw new Error("Conclude this stage with " + choices + ".");
+        if (call.name === stageFileTool.name && config.worker === "patch" && this.#setup.stageFile) {
+          exchange.messages.push(toolResult(call, [{type: "text", text: this.#setup.stageFile(call)}]));
+          continue;
+        }
         const lookup = steering?.lookups.get(call.name);
         if (lookup) {
           const page = lookup.read(call);
@@ -153,6 +239,10 @@ export class StageTools {
       }
     }
     for (const [key, page] of delivered) this.#pages.set(key, page);
+    if (!exchange.issue && batch.every(call => call.name === stageFileTool.name)) {
+      exchange.localKey = hashText(JSON.stringify([batch.map(call => call.arguments),
+        exchange.messages.slice(1).map(m => m.content)]));
+    }
     // A read-only batch goes straight to the next request, whose waiting snapshot
     // already carries the settled ledger before any provider I/O. Publish write
     // and sequential boundaries immediately, including when packing fails.

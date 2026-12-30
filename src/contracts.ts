@@ -2,52 +2,81 @@ import { Type, type Static } from "typebox";
 
 const text = Type.String({minLength: 1, maxLength: 8000});
 const list = (item: typeof text) => Type.Array(item, {minItems: 1, maxItems: 24});
+const criterion = Type.String({pattern: "^C[1-9][0-9]*$"});
 
 export const answerTool = {
   name: "answer_directly",
-  description: "Answer or clarify. For a public reply call this alone. Emit evidence (empty for ordinary questions), then preview=true, then answer. Delegate tasks requiring action.",
+  description: "Conclude alone. Cite evidence first (empty for ordinary questions), then preview=true, then the public answer.",
   parameters: Type.Object({
-    evidence: Type.Optional(Type.Array(Type.String({description: "Observed read-only evidence IDs supporting the answer (or failed read IDs when reporting missing files/gaps or asking for clarification)."}))),
-    preview: Type.Optional(Type.Boolean({description: "Allows live display of only the public answer. Never preview private drafts."})),
-    answer: Type.String({minLength: 1}),
+    evidence: Type.Optional(Type.Array(Type.String({description: "Supporting host evidence IDs, e.g. E1."}))),
+    preview: Type.Optional(Type.Boolean({description: "Allow live display of the public answer only."})),
+    answer: Type.String(),
+    blocked: Type.Optional(Type.Boolean({description: "Report unfinished work without claiming success."})),
+    commands: Type.Optional(Type.Array(text, {maxItems: 24, description: "Exact shell arguments for required checks on direct work."})),
   }),
 };
 export const planTool = {
   name: "submit_plan",
-  description: "Delegate to the executor. List concrete steps and verifiable criteria, numbered C1, C2, ... by the host. Bind each explicitly required test or command to its criterion with requiredCommands. Use exact commands that preserve the required exit status. Write steps in the user's language. Use work for files, commands or verification; use answer for self-contained text only when delegation is requested.",
+  description: "Delegate a plan for formal review. Use work for actions. Give steps and criteria in the user's language. Bind required commands and exact file contents to C1, C2, ...",
   parameters: Type.Object({
     kind: Type.Union([Type.Literal("work"), Type.Literal("answer")]),
     steps: list(text), criteria: list(text),
+    independent: Type.Optional(Type.Boolean({description: "Review in a fresh context."})),
+    reviewOnly: Type.Optional(Type.Boolean({description: "In auto, independently review existing work without starting an executor or automatic repairs."})),
+    requiredFiles: Type.Optional(Type.Array(Type.Object({
+      criterion, path: text, content: Type.String({maxLength: 8000}),
+    }), {maxItems: 24})),
     requiredCommands: Type.Optional(Type.Array(Type.Object({
-      criterion: Type.String({pattern: "^C[1-9][0-9]*$", description: "The criterion ID this command verifies, such as C1."}),
-      tool: Type.Union([Type.Literal("bash"), Type.Literal("powershell")]),
-      command: Type.String({minLength: 1, maxLength: 8000, description: "Exact shell tool command argument; must exit successfully on the final revision."}),
+      criterion, tool: Type.Union([Type.Literal("bash"), Type.Literal("powershell")]),
+      command: Type.String({minLength: 1, maxLength: 8000, description: "Exact command argument, successful on the final revision."}),
     }), {maxItems: 24})),
   }),
 };
 export const reportTool = {
   name: "submit_work",
-  description: "Finish this attempt. Give the user and reviewer a concise summary of actual changes, observed evidence IDs, and outstanding work in the user's language.",
-  parameters: Type.Object({summary: Type.String({minLength: 1})}),
+  description: "Finish this attempt. Summarize changes, evidence IDs and blockers in the user's language.",
+  parameters: Type.Object({summary: Type.String({minLength: 1}), blocked: Type.Optional(Type.Boolean())}),
 };
 export const reviewTool = {
   name: "finish_review",
-  description: "Decide whether to accept, request repairs or report a blocker. To accept, submit one check per criterion (C1, C2, ...). Cite current successful evidence for each work criterion and at least one verification after the last change. For revise or blocked give specific gaps. Write message in the user's language.",
+  description: "Accept with one check per criterion (C1, C2, ...). Cite current host evidence. For revise or blocked give specific gaps. Write message in the user's language.",
   parameters: Type.Object({
     verdict: Type.Union([Type.Literal("accept"), Type.Literal("revise"), Type.Literal("blocked")]),
     checks: Type.Array(Type.Object({
       criterion: Type.String({description: "Only the criterion ID, such as C1."}),
-      evidence: Type.Array(Type.String({description: "Only an observed ID such as E2, with no explanation."})),
+      evidence: Type.Array(Type.String({description: "Only an observed ID such as E2."})),
     })),
-    message: Type.String({minLength: 1}),
+    message: Type.String(),
   }),
 };
-export const controlToolNames = new Set([answerTool.name, planTool.name, reportTool.name, reviewTool.name]);
+
+/** One call per task. Pi tool parallelism is independent of the model concurrency budget. */
+export const delegateTool = {
+  name: "delegate",
+  description: "Optional isolated executor. Send independent calls together. read investigates, patch stages disjoint files for checked merge, work uses live tools alone. Give the goal and relevant context.",
+  parameters: Type.Object({
+    task: text,
+    background: Type.Optional(Type.Boolean({description: "Read batch only. Continue local reads before collect_workers."})),
+    mode: Type.Optional(Type.Union([Type.Literal("read"), Type.Literal("patch"), Type.Literal("work")])),
+    paths: Type.Optional(Type.Array(text, {minItems: 1, maxItems: 24, description: "Exclusive workspace-relative file names for patch."})),
+  }),
+};
+export type Assignment = Static<typeof delegateTool.parameters>;
+export const collectTool = {
+  name: "collect_workers",
+  description: "Wait for pending read workers before actions, further delegation or completion. Call alone.",
+  parameters: Type.Object({}),
+};
+export const stageFileTool = {
+  name: "stage_file",
+  description: "Set a private file draft. Omit content to inspect the draft. Read existing originals before replacing. Only the host publishes after all workers finish.",
+  parameters: Type.Object({path: text, content: Type.Optional(Type.String())}),
+};
+export const controlToolNames = new Set([answerTool.name, planTool.name, reportTool.name, reviewTool.name, delegateTool.name, collectTool.name, stageFileTool.name]);
 export type Plan = Static<typeof planTool.parameters>;
 export type DirectAnswer = Static<typeof answerTool.parameters>;
 export type WorkReport = Static<typeof reportTool.parameters>;
 export type Review = Static<typeof reviewTool.parameters>;
-
 export type Stage = "plan" | "execute" | "review";
 export type TaskStatus = "answered" | "planned" | "accepted" | "partial" | "steered";
 export type ShellTool = NonNullable<Plan["requiredCommands"]>[number]["tool"];

@@ -66,7 +66,7 @@ test("Pi rejects an unknown execution mode before dispatch", t => {
   const {args, cwd, env, sample} = modeFixture(t, "success", "typo");
   const output = spawnSync("pi", [...args, "-p", "Update sample.txt."], {cwd, env, encoding: "utf8", timeout: 15000});
   assert.notEqual(output.status, 0);
-  assert.match(output.stdout + output.stderr, /auto, ask or plan/);
+  assert.match(output.stdout + output.stderr, /auto, ask, plan or reviewed/);
   assert.equal(existsSync(sample), false);
 });
 
@@ -167,14 +167,14 @@ test("RPC mode changes use saved settings, report process overrides and preserve
   };
   assert.match(await send("config"), /ask .*--orchestrator-mode plan/s);
   assert.equal(saved().executionMode, "ask");
-  assert.match(await send("config mode maybe"), /auto, ask or plan/);
+  assert.match(await send("config mode maybe"), /auto, ask, plan or reviewed/);
   assert.equal(saved().executionMode, "ask");
   assert.match(await send("config mode auto timeout 30"), /--orchestrator-mode plan/);
   assert.equal(saved().executionMode, "auto");
   assert.equal(saved().deadlineSeconds, 30);
   assert.equal(saved().future, 1);
   assert.match(await send("status"), /Execution mode · plan/);
-  assert.match(await send("help"), /mode <auto\|ask\|plan>/);
+  assert.match(await send("help"), /mode <auto\|ask\|plan\|reviewed>/);
   assert.equal(events.filter(e => e.type === "agent_start").length, 0);
   await promptAndSettle("Update sample.txt.");
   assert.equal(modeReceipt(events)[0].status, "planned");

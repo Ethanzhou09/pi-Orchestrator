@@ -1,6 +1,6 @@
 import { ToolCallArgumentsStream, type AssistantMessageEvent, type ToolCall } from "@earendil-works/pi-ai";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
-import { answerTool, planTool, reportTool, reviewTool } from "./contracts.ts";
+import { answerTool, planTool, reportTool, reviewTool, stageFileTool } from "./contracts.ts";
 import { displayText } from "./diagnostics.ts";
 import { sliceText } from "./format.ts";
 import { READ_TOOLS, WRITE_TOOLS } from "./host-tools.ts";
@@ -39,9 +39,9 @@ function draftInfo(call: ToolCall, complete: boolean): ModelState["draft"] {
   }
   if (call.name === reportTool.name && typeof args.summary === "string") return { contentChars: args.summary.length };
   if (call.name === answerTool.name && typeof args.answer === "string") return { contentChars: args.answer.length };
-  if (!WRITE_TOOLS.has(call.name)) return;
+  if (!WRITE_TOOLS.has(call.name) && call.name !== stageFileTool.name) return;
   const draft: NonNullable<ModelState["draft"]> = {};
-  if (call.name === "write" && typeof args.content === "string") draft.contentChars = args.content.length;
+  if ((call.name === "write" || call.name === stageFileTool.name) && typeof args.content === "string") draft.contentChars = args.content.length;
   else if (call.name === "edit" && Array.isArray(args.edits)) draft.edits = args.edits.length;
   else return;
   // A path being streamed as the last property may still be incomplete.

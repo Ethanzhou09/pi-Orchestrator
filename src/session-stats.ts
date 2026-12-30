@@ -35,6 +35,7 @@ function executionStats() {
 
 /** Compare delegated outcomes separately from answers, planning failures and user interruptions. */
 function delegatedResult(details: FinishedDetails) {
+  if (details.route && !details.totals.executor.calls) return false;
   const delegated = details.stage === "execute" || details.stage === "review" || details.totals.executor.calls > 0;
   return details.status === "accepted" || (details.status === "partial" && delegated);
 }
@@ -152,6 +153,8 @@ export function summarizeBranch(entries: readonly SessionEntry[]) {
     tasks: 0, answered: 0, planned: 0, accepted: 0, partial: 0, steered: 0,
     repairs: 0, retries: 0, tools: 0, failures: 0, durationMs: 0,
     execution: executionStats(),
+    routes: {direct: 0, delegated: 0, reviewed: 0, independent: 0},
+    workers: {total: 0, peak: 0, failed: 0},
     approval: { approved: 0, declined: 0, unavailable: 0, interrupted: 0, waitMs: 0 },
     planner: roleStats(), executor: roleStats(), usage: emptyUsage(),
   };
@@ -160,7 +163,13 @@ export function summarizeBranch(entries: readonly SessionEntry[]) {
     stats[details.status]++;
     const delegated = delegatedResult(details);
     if (delegated) countExecution(stats.execution, details);
-    metrics.add(details, delegated);
+    metrics.add(details, delegated || details.route === "direct" || details.status === "accepted");
+    if (details.route) stats.routes[details.route]++;
+    if (details.workers) {
+      stats.workers.total += details.workers.total;
+      stats.workers.peak = Math.max(stats.workers.peak, details.workers.peak);
+      stats.workers.failed += details.workers.failed;
+    }
     if (details.approval) {
       stats.approval[details.approval.decision]++;
       stats.approval.waitMs += details.approval.waitMs;
@@ -201,6 +210,9 @@ export function branchStatsText(entries: readonly SessionEntry[], m = t()): stri
     m.ext.statsHeader(stats.tasks, formatDuration(stats.durationMs)),
     [m.ext.statsOutcomes(stats.answered, stats.accepted, stats.partial, stats.steered),
       stats.planned && m.mode.plannedCount(stats.planned)].filter(Boolean).join(" · "),
+    (Object.keys(stats.routes) as (keyof typeof stats.routes)[]).filter(key => stats.routes[key])
+      .map(key => m.workflow.routes[key] + " " + stats.routes[key]).join(" · "),
+    stats.workers.total && m.workflow.workerTotals(stats.workers.total, stats.workers.peak, stats.workers.failed),
     ...executionLines(stats.execution, m),
     ...metricLines(stats.metrics, m),
     decisions && m.mode.stats(approved, declined, unavailable, interrupted, formatDuration(waitMs)),

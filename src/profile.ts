@@ -134,6 +134,7 @@ async function updateStoredProfile(patch: Record<string, unknown>, lang?: Langua
     const stored = {
       ...next,
       ...(settings.executionMode === undefined && patch.executionMode === undefined ? { executionMode: undefined } : {}),
+      ...(settings.maxWorkers === undefined && patch.maxWorkers === undefined ? { maxWorkers: undefined } : {}),
       ...(settings.streamFinal === undefined && patch.streamFinal === undefined ? { streamFinal: undefined } : {}),
     };
     await writeFile(tmp, JSON.stringify(stored, null, 2) + "\n", { mode: 0o600 });
@@ -144,6 +145,7 @@ async function updateStoredProfile(patch: Record<string, unknown>, lang?: Langua
   return {
     version: 1,
     maxRepairRounds: next.maxRepairRounds,
+    maxWorkers: next.maxWorkers,
     deadlineSeconds: next.deadlineSeconds,
     locale: next.locale,
     executionMode: next.executionMode,

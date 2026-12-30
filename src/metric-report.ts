@@ -56,7 +56,7 @@ export class MetricReport {
   #unknownEffects = 0;
   #fallbacks = 0;
 
-  add(details: FinishedDetails, delegated: boolean) {
+  add(details: FinishedDetails, engineering: boolean) {
     const metrics = details.metrics;
     if (!metrics) return;
     const { plannerReads, executor, timing, plannerContinued } = metrics;
@@ -73,7 +73,7 @@ export class MetricReport {
     else if (plannerContinued === false) this.#initial++;
 
     if (details.delivery === "pending") return; // The tool snapshot excludes public delivery.
-    const group = delegated ? this.#work : details.status === "answered" ? this.#answers : undefined;
+    const group = engineering ? this.#work : details.status === "answered" ? this.#answers : undefined;
     if (!group) return;
     for (const key of Object.keys(group) as (keyof TaskTiming)[]) {
       const value = timing[key];

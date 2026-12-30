@@ -578,7 +578,8 @@ test("ten complete engineering turns retain the planner's chronological read, re
     assert.ok(reviewed.includes("Current workspace revision: 1"));
     assert.ok(reviewing.context.tools.some(t => t.name === "finish_review"));
     assert.ok(!reviewing.context.tools.some(t => ["write", "bash", "answer_directly", "submit_plan"].includes(t.name)));
-    assert.ok(!planning.context.tools.some(t => ["write", "bash", "finish_review"].includes(t.name)));
+    assert.ok(["write", "bash", "delegate"].every(name => planning.context.tools.some(t => t.name === name)));
+    assert.ok(!planning.context.tools.some(t => t.name === "finish_review"));
     assert.ok(worker.context.tools.some(t => t.name === "write"));
     assert.doesNotMatch(JSON.stringify(workDone.context.messages), /submit_plan|finish_review|REPORT_TAIL_/);
     assert.ok(!decision.context.messages.some(msg => msg.role === "toolResult" && msg.toolName === "write"));

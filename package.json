@@ -3,7 +3,7 @@
   "version": "0.1.1",
   "type": "module",
   "license": "MIT",
-  "description": "Plan and review with one Pi model, execute with another.",
+  "description": "Use Pi tools directly, delegate parallel work when useful and verify results before delivery.",
   "keywords": [
     "pi-package",
     "pi-coding-agent",

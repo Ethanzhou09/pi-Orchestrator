@@ -47,13 +47,31 @@ function consistentCommandChecks({ commandChecks, operations, criteria, checks, 
   });
 }
 
+function validDispatch(details: FinishedDetails) {
+  const {route, workers} = details;
+  if (route !== undefined && !["direct", "delegated", "reviewed", "independent"].includes(route)) return false;
+  if (route === "direct" && (workers || details.totals?.executor?.calls)) return false;
+  if (workers === undefined) return route !== "delegated";
+  if (!workers || ![workers.total, workers.active, workers.finished, workers.peak, workers.failed]
+      .every(n => nonnegative(n) && Number.isSafeInteger(n))) return false;
+  return workers.active === 0 && workers.total > 0 && workers.peak <= workers.finished &&
+    workers.finished <= workers.total && workers.failed <= workers.finished &&
+    (workers.finished === 0 || workers.peak > 0) &&
+    (details.status !== "answered" && details.status !== "accepted" || workers.finished === workers.total);
+}
+
+function validWorker(id: string | undefined, details: FinishedDetails) {
+  return id === undefined || (typeof id === "string" && /^W[1-9]\d*$/.test(id) &&
+    Number(id.slice(1)) <= (details.workers?.total ?? 0));
+}
+
 /** Guard persisted records before rendering or adding them to branch totals. Older versions omit some sections. */
 export function usableReceipt(details: FinishedDetails): boolean {
   if (!["answered", "planned", "accepted", "partial", "steered"].includes(details.status)) return false;
   if (details.delivery !== undefined && (!["pending", "streamed", "single", "fallback", "interrupted"].includes(details.delivery) ||
     !["answered", "accepted"].includes(details.status))) return false;
   if (details.metrics !== undefined && !validMetrics(details.metrics)) return false;
-  if (!validStage(details.stage) || (details.executionMode !== undefined && !executionModes.includes(details.executionMode))) return false;
+  if (!validDispatch(details) || !validStage(details.stage) || (details.executionMode !== undefined && !executionModes.includes(details.executionMode))) return false;
   if (details.approval !== undefined && (!nonnegative(details.approval?.waitMs) ||
     !["approved", "declined", "interrupted", "unavailable"].includes(details.approval.decision))) return false;
   if (details.totals != null && (!usableRole(details.totals.planner) || !usableRole(details.totals.executor))) return false;
@@ -67,14 +85,14 @@ export function usableReceipt(details: FinishedDetails): boolean {
   }
   const { operations, timeline, callMetrics, criteria, checks, failureReason } = details;
   if (failureReason !== undefined && typeof failureReason !== "string") return false;
-  return (operations == null || (Array.isArray(operations) && operations.every(op => typeof op?.tool === "string"
+  return (operations == null || (Array.isArray(operations) && operations.every(op => typeof op?.tool === "string" && validWorker(op.workerId, details)
     && (op.state === undefined || op.state === "interrupted") && (op.error === undefined || typeof op.error === "boolean")
     && (op.workspaceEffect === undefined || ["write", "changed", "unknown"].includes(op.workspaceEffect))
     && (op.id == null || typeof op.id === "string") && (op.exitCode == null || Number.isInteger(op.exitCode))
     && (op.target == null || typeof op.target === "string") && (op.detail == null || typeof op.detail === "string"))))
     && (timeline == null || (Array.isArray(timeline) && timeline.every(node => typeof node?.title === "string"
       && validStage(node.stage) && typeof node.model === "string" && strings(node.messages))))
-    && (callMetrics == null || (Array.isArray(callMetrics) && callMetrics.every(call => call && typeof call === "object")))
+    && (callMetrics == null || (Array.isArray(callMetrics) && callMetrics.every(call => call && typeof call === "object" && validWorker(call.workerId, details))))
     && (criteria == null || strings(criteria))
     && (checks == null || (Array.isArray(checks) && checks.every(check => typeof check?.criterion === "string"
       && strings(check.evidence))))

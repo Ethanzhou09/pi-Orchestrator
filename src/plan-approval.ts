@@ -24,6 +24,11 @@ export function planPreview(plan: Plan, m = t()) {
     m.workflow.criteriaHeader,
     ...criteria.map((item, i) => "C" + (i + 1) + " · " + item),
   ];
+  for (const {criterion, path, content} of plan.requiredFiles ?? []) {
+    const literal = displayLine(JSON.stringify(maskCredentials(content)));
+    lines.push(criterion + " · " + displayLine(JSON.stringify(maskCredentials(path))) + " = " + literal);
+  }
+  if (plan.independent) lines.push(m.run.independent);
   if (plan.requiredCommands?.length) {
     lines.push("", m.mode.commands);
     for (const { criterion, tool, command } of plan.requiredCommands) {

@@ -1,3 +1,4 @@
+import { adaptiveModels } from "./adaptive-models.ts";
 import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -47,6 +48,7 @@ export default function(pi: ExtensionAPI) {
       },
     });
   }
+  if (scenario?.startsWith("adaptive-")) return adaptiveModels(pi,scenario.slice(9),planner,worker);
   if (publicScenario) {
     const brief = "A function may call itself.";
     const detailed = "Recursion means a function calls itself.\nThe base case stops the recursion. 递归需要终止条件。";
@@ -78,14 +80,17 @@ export default function(pi: ExtensionAPI) {
       return;
     }
     if (scenario === "public-progress") {
+      const command = "printf 'Building\\n'; sleep 0.35; test -s sample.ts && printf 'PASS %s\\n' 42";
       planner.setResponses([
-        call("submit_plan", {kind: "work", steps: ["写入 sample.ts", "运行检查并核对结果"], criteria: ["验证脚本运行成功"]}),
-        accept("E2", "检查完成，脚本成功退出。"),
+        call("submit_plan", {kind: "work", steps: ["写入 sample.ts", "运行检查并核对结果"], criteria: ["文件已写入且验证脚本运行成功"],
+          requiredCommands: [{criterion: "C1", tool: "bash", command}]}),
+        call("finish_review", {verdict: "accept", checks: [{criterion: "C1", evidence: ["E1", "E2"]}],
+          message: "检查完成，脚本成功退出。"}),
         reply([fauxThinking("PRIVATE_THINKING".repeat(18)), fauxText("检查完成，脚本成功退出。")]),
       ]);
       worker.setResponses([
         call("write", {path: "sample.ts", content: "// PRIVATE_SOURCE\n".repeat(24)}),
-        call("bash", {command: "printf 'Building\\n'; sleep 0.35; printf 'PASS %s\\n' 42"}),
+        call("bash", {command}),
         reply([fauxThinking("PRIVATE_WORK".repeat(16)), fauxToolCall("submit_work", {summary: "已运行检查，见 E2。"})], {stopReason: "toolUse"}),
       ]);
       return;
@@ -700,7 +705,8 @@ export default function(pi: ExtensionAPI) {
       if (scenario === "windows" && (!JSON.stringify(context.messages).includes("OLDER_TURN") || options?.maxTokens !== 32000)) throw Error("planner window or output cap incorrect");
       const last = context.messages.at(-1);
       if ((scenario === "inspected" || scenario === "mixed") && (last?.role !== "toolResult" || !last.isError)) throw Error("premature completion was not rejected");
-      if (!getCurrentTools(context.messages).some(t => t.name === "submit_plan") || getCurrentTools(context.messages).some(t => t.name === "write")) throw Error("bad planner tool set");
+      const tools = new Set(getCurrentTools(context.messages).map(t => t.name));
+      if (!tools.has("submit_plan") || tools.has("write") !== tools.has("delegate")) throw Error("bad planner tool set");
       return reply([fauxText("PRIVATE_PLAN"), fauxToolCall("submit_plan", {kind: "work", steps: ["Update sample.txt", "Check its contents"], criteria: ["sample.txt contains OK"]})], {stopReason: "toolUse"});
     },
     ...scenario === "repair" ? [call("finish_review", {verdict: "revise", checks: [], message: "Fix sample.txt; it contains WRONG."})] : [],
