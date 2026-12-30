@@ -19,7 +19,7 @@ const call = {role: "assistant", provider: "orchestrator", content: [
   {type: "toolCall", id, name: tool.toolName, arguments: {runId: id}},
 ]};
 
-function fixture(source, signal = new AbortController().signal) {
+function fixture(source, {signal = new AbortController().signal, expected = approved} = {}) {
   const requests = [];
   const deliveries = [];
   const generate = async emit => {
@@ -27,14 +27,15 @@ function fixture(source, signal = new AbortController().signal) {
       runId: id, cwd: process.cwd(), model, thinking: "off", signal,
       registry: {streamSimple(_model, context) { requests.push(context); return source; }},
       snapshot: {system: "Retain this policy.", history: [{role: "user", content: "OLDER_TURN".repeat(500), timestamp: 1}]},
-      handoff: {reads: []}, status: "accepted", fallback: approved,
+      handoff: {reads: []}, status: "accepted", fallback: expected,
     }, emit);
     deliveries.push(result.record);
     return result;
   };
-  const replies = new Map([[id, {status: "accepted", fallback: approved, generate}]]);
+  const replies = new Map([[id, {status: "accepted", fallback: expected, generate}]]);
   const adapter = localProvider(new Map(), model, replies);
-  const events = adapter.streamSimple({...model, provider: "orchestrator"}, {messages: [call, tool]}, {signal});
+  const receipt = {...tool, content: [fauxText(expected)]};
+  const events = adapter.streamSimple({...model, provider: "orchestrator"}, {messages: [call, receipt]}, {signal});
   return {events, requests, deliveries};
 }
 
@@ -113,11 +114,36 @@ test("approved deltas arrive before the next source token and keep their native 
   assert.equal(deliveries[0].metric.textDeltas, 3);
 });
 
+test("only approved prefixes cross Pi at every UTF-16 edit position and four native chunk sizes", async () => {
+  const expected = "✅ 变更概览\r\n🚀 tests=2, exit=0\n保留 e\u0301 及原始制表符\t和末行。";
+  for (let at = 0; at <= expected.length; at++) {
+    const before = expected.slice(0, at), after = expected.slice(at + 1);
+    for (const text of [expected, before + "#" + after, before + after, before + "BAD" + expected.slice(at)]) {
+      for (const size of [1, 2, 7, 37]) {
+        const source = createAssistantMessageEventStream();
+        for (let i = 0; i < text.length; i += size) delta(source, text.slice(0, i), text.slice(i, i + size));
+        done(source, text);
+        const {events, deliveries} = fixture(source, {expected});
+        let seen = "";
+        for await (const event of events) {
+          if (event.type !== "text_delta") continue;
+          seen += event.delta;
+          assert.ok(expected.startsWith(seen), JSON.stringify({at, size, seen}));
+        }
+        assert.equal(seen, expected);
+        assert.deepEqual((await events.result()).content, [fauxText(expected)]);
+        assert.equal(deliveries[0].status, text === expected ? "streamed" : "fallback");
+        assert.ok(readDelivery({type: "custom", customType: deliveryEntry, data: deliveries[0]}));
+      }
+    }
+  }
+});
+
 test("after a matching prefix even a rejected suffix cannot mask a malformed stream or an abort", async () => {
   for (const cancel of [false, true]) {
     const source = createAssistantMessageEventStream();
     const controller = new AbortController();
-    const {events} = fixture(source, controller.signal);
+    const {events} = fixture(source, {signal: controller.signal});
     delta(source, "", "✅ ");
     let received = "";
     for await (const event of events) {
