@@ -6,6 +6,8 @@ import type { FinishedDetails } from "./workflow-state.ts";
 
 export const RUN_TOOL = "orchestrate_run";
 export type TaskSnapshot = {
+  /** Monotonic time at the first local provider call, never part of the model input. */
+  receivedAt?: number;
   system: string;
   history: Message[];
   /** Positions of orchestrated results still visible in Pi's active projection after compaction. */

@@ -7,6 +7,7 @@ import { currentPlanReadIds } from "./planner-thread.ts";
 import { modelName } from "./profile.ts";
 import type { ReplyHandoff } from "./run.ts";
 import type { TaskSnapshot } from "./task-input.ts";
+import type { TaskTiming } from "./task-metrics.ts";
 import { emptyUsage, type Totals } from "./usage.ts";
 import { type CallMetric, type FinishedDetails } from "./workflow-state.ts";
 
@@ -14,6 +15,7 @@ export type DeliveryRecord = {
   runId: string;
   /** The review text itself is authoritative, including during session replay. */
   approvedText?: true;
+  timing?: TaskTiming;
   status: Exclude<FinishedDetails["delivery"], "pending" | undefined>;
   planner: Totals["planner"];
   metric?: CallMetric;
@@ -71,16 +73,20 @@ export async function streamPublicReply(request: Request, emit: (delta: string) 
   let lastUpdate = -Infinity;
   // Only the indicator is throttled. Public text is forwarded immediately.
   const progress = (phase: ReplyProgress["phase"], chars?: number) => {
-    if (!request.onProgress || signal.aborted) return;
+    if (signal.aborted) return;
     const now = performance.now();
     if (lastPhase === phase && now - lastUpdate < 200) return;
+    if (phase !== lastPhase && (phase === "thinking" || phase === "checking")) handoff.clock?.activity();
     lastPhase = phase;
     lastUpdate = now;
-    request.onProgress({ phase, ...(chars ? { chars } : {}) });
+    request.onProgress?.({ phase, ...(chars ? { chars } : {}) });
   };
   const finish = (outcome: DeliveryRecord["status"], text = "") => {
+    // Without native deltas the verified body is available to Pi only at handoff.
+    if (!published && outcome !== "interrupted") handoff.clock?.reply();
     const record: DeliveryRecord = {
       runId, status: outcome, ...(approvedText ? { approvedText: true } : {}),
+      ...(handoff.clock ? { timing: handoff.clock.snapshot() } : {}),
       planner, metric, durationMs: Math.round(performance.now() - started),
     };
     const error = outcome !== "interrupted" ? undefined : changed ? t().provider.changed :
@@ -137,6 +143,7 @@ export async function streamPublicReply(request: Request, emit: (delta: string) 
         textDeltas++;
         published += event.delta.length;
         emit(event.delta);
+        handoff.clock?.reply();
         progress("writing", published);
       },
     });
@@ -148,7 +155,10 @@ export async function streamPublicReply(request: Request, emit: (delta: string) 
     if (approvedText && body !== fallback) {
       // A clean but non-verbatim response can only complete with the exact missing suffix.
       // With no published prefix, the outer provider emits the approved body once.
-      if (published && published < fallback.length) emit(fallback.slice(published));
+      if (published && published < fallback.length) {
+        emit(fallback.slice(published));
+        handoff.clock?.reply();
+      }
       return finish("fallback", fallback);
     }
     return finish(textDeltas > 1 ? "streamed" : "single", body);

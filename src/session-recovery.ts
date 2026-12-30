@@ -1,6 +1,7 @@
 import type { Message } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { DeliveryRecord } from "./delivery.ts";
+import { validTiming } from "./task-metrics.ts";
 import { diagnosticText } from "./diagnostics.ts";
 import { isReadOnlyTool } from "./host-tools.ts";
 import { t } from "./i18n.ts";
@@ -48,6 +49,7 @@ export function readDelivery(entry: SessionEntry) {
   if (!item || typeof item.runId !== "string" || !item.runId || !usableRole(item.planner) ||
       ![0, 1].includes(item.planner.calls) || !Number.isFinite(item.durationMs) || item.durationMs < 0 ||
       !["streamed", "single", "fallback", "interrupted"].includes(item.status)) return;
+  if (item.timing !== undefined && !validTiming(item.timing)) return;
   const metric = item.metric;
   if (item.approvedText !== undefined && (item.approvedText !== true || (metric && metric.stage !== "review"))) return;
   const deltas = metric?.textDeltas;
@@ -77,6 +79,7 @@ export function includeDelivery(details: FinishedDetails, item: DeliveryRecord):
   const metric = item.metric;
   return {
     ...details, totals, delivery: item.status, deliveryMs: item.durationMs, durationMs: (details.durationMs ?? 0) + item.durationMs,
+    ...(item.timing && details.metrics ? { metrics: { ...details.metrics, timing: item.timing } } : {}),
     ...(details.sessionTokens === undefined ? {} : { sessionTokens: details.sessionTokens + item.planner.usage.totalTokens }),
     ...(metric ? { callMetrics: [...(details.callMetrics ?? []), metric] } : {}),
   };

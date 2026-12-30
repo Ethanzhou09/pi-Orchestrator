@@ -3,6 +3,7 @@ import { criterionIdMatches } from "./criteria.ts";
 import { commandStates } from "./evidence-checks.ts";
 import type { Role } from "./profile.ts";
 import { executionModes } from "./settings.ts";
+import { validMetrics } from "./task-metrics.ts";
 import type { Totals } from "./usage.ts";
 import type { FinishedDetails, Stage } from "./workflow-state.ts";
 
@@ -53,6 +54,7 @@ export function usableReceipt(details: FinishedDetails): boolean {
   if (!["answered", "planned", "accepted", "partial", "steered"].includes(details.status)) return false;
   if (details.delivery !== undefined && (!["pending", "streamed", "single", "fallback", "interrupted"].includes(details.delivery) ||
     !["answered", "accepted"].includes(details.status))) return false;
+  if (details.metrics !== undefined && !validMetrics(details.metrics)) return false;
   if (!validStage(details.stage) || (details.executionMode !== undefined && !executionModes.includes(details.executionMode))) return false;
   if (details.approval !== undefined && (!nonnegative(details.approval?.waitMs) ||
     !["approved", "declined", "interrupted", "unavailable"].includes(details.approval.decision))) return false;

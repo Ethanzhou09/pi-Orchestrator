@@ -9,6 +9,7 @@ import { t } from "./i18n.ts";
 import type { Approval } from "./plan-approval.ts";
 import type { Role } from "./profile.ts";
 import type { ExecutionMode } from "./settings.ts";
+import type { TaskMetrics } from "./task-metrics.ts";
 import type { Totals } from "./usage.ts";
 
 export type { Stage } from "./contracts.ts";
@@ -102,6 +103,7 @@ export type CallMetric = {
   firstEventMs?: number;
   durationMs: number;
   stopReason: string;
+  overflow?: true;
   diagnostics?: CallDiagnostic[];
 };
 
@@ -165,6 +167,7 @@ export type FinishedDetails = ContextStatus & {
   /** At least one model input was shortened to fit. Independent of headless preview limits. */
   contextReduced?: true;
   callMetrics?: CallMetric[];
+  metrics?: TaskMetrics;
 };
 
 export type WorkflowDetails = Activity | FinishedDetails;

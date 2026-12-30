@@ -22,6 +22,7 @@ export type PublicReply = {
 
 export function localProvider(pending: Map<string, TaskSnapshot>, limits: ModelLimits, replies = new Map<string, PublicReply>()) {
   const stream: ProviderStreams["streamSimple"] = (model, context, options) => {
+    const receivedAt = performance.now();
     const out = createAssistantMessageEventStream();
     const msg: AssistantMessage = {
       role: "assistant", api: model.api, provider: model.provider, model: model.id,
@@ -74,7 +75,7 @@ export function localProvider(pending: Map<string, TaskSnapshot>, limits: ModelL
             throw new Error(t().provider.notEnabled);
           }
           const id = randomUUID();
-          pending.set(id, captureTaskSnapshot(context.messages));
+          pending.set(id, { ...captureTaskSnapshot(context.messages), receivedAt });
           const call = {type: "toolCall" as const, id, name: RUN_TOOL, arguments: {runId: id}};
           msg.content.push({...call, arguments: {}});
           out.push({type: "toolcall_start", contentIndex: 0, partial: structuredClone(msg)});

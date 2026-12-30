@@ -137,6 +137,7 @@ export async function requestStageModel(params: StageRequest) {
           totalTokens: result ? calculateContextTokens(result.usage) : 0,
           cacheRead: result?.usage.cacheRead ?? 0, cacheWrite: result?.usage.cacheWrite ?? 0,
           stopReason: result?.stopReason ?? (signal.aborted ? "aborted" : "error"),
+          ...(result && isContextOverflow(result, params.window) ? { overflow: true } : {}),
           ...(diagnostics ? { diagnostics } : {}),
         });
       }

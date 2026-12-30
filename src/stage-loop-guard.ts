@@ -1,6 +1,9 @@
-import type { RecordedResult } from "./evidence.ts";
-import { diagnosticText } from "./diagnostics.ts";
+import { isContextOverflow, isRecoverableLength, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
+import type { Stage } from "./contracts.ts";
+import type { EvidenceLedger, RecordedResult } from "./evidence.ts";
+import { diagnosticText, modelFailure } from "./diagnostics.ts";
 import type { t } from "./i18n.ts";
+import { modelName } from "./profile.ts";
 
 const WARN_FAILURE_STREAK = 2;
 const CLOSE_FAILURE_STREAK = 3;
@@ -10,6 +13,8 @@ type LoopLabels = Pick<ReturnType<typeof t>["run"], "commandPageRepeat" | "repea
 
 /** Counts consecutive batches without progress. Each stage starts with a fresh guard. */
 export class StageLoopGuard {
+  #consecutiveCorrections = 0;
+  #totalCorrections = 0;
   #idleBatches = 0;
   #previousReadKeys = new Set<string>();
   readonly #recentFailures: Set<string>[] = [];
@@ -21,6 +26,19 @@ export class StageLoopGuard {
 
   get mustConclude(): boolean {
     return this.#idleBatches >= 2 || Boolean(this.#failureBlocker);
+  }
+
+  checkCorrection(issue: { name: string; message: string } | undefined, labels: Pick<ReturnType<typeof t>["run"], "validationFailed">) {
+    if (!issue) {
+      this.#consecutiveCorrections = 0;
+      return;
+    }
+    if (this.#failureBlocker) throw new Error(this.#failureBlocker);
+    this.#consecutiveCorrections++;
+    this.#totalCorrections++;
+    if (this.#consecutiveCorrections > 2 || this.#totalCorrections > 6) {
+      throw new Error(labels.validationFailed(diagnosticText(issue.name, 80), diagnosticText(issue.message.split("\n", 1)[0], 240)));
+    }
   }
 
   observe(batchSize: number, results: readonly RecordedResult[], repeatedLookups: number, labels: LoopLabels): string[] {
@@ -74,5 +92,24 @@ export class StageLoopGuard {
     this.#recentFailures.push(batch);
     if (this.#recentFailures.length > PREVIOUS_FAILURE_BATCHES) this.#recentFailures.shift();
     return worst;
+  }
+}
+
+/** An incomplete batch is discarded in full. A recovery guard survives subsequent successful responses. */
+export class StageRecovery {
+  readonly #attempts = { overflow: 0, length: 0 };
+  guardReplay?: ReturnType<EvidenceLedger["recoveryGuard"]>;
+
+  check(response: AssistantMessage, model: Model<Api>, stage: Stage, maxTokens: number, ledger: EvidenceLedger) {
+    const overflow = isContextOverflow(response, model.contextWindow);
+    if (!overflow && response.stopReason !== "length") return;
+    const issue = overflow ? "overflow" as const : "length" as const;
+    if (++this.#attempts[issue] > (overflow ? 2 : 1)) throw modelFailure(modelName(model), stage, issue);
+    this.guardReplay = ledger.recoveryGuard();
+    const repack = overflow || (isRecoverableLength(response, model.maxTokens) && maxTokens < model.maxTokens);
+    const reason = overflow ? "The provider reported context overflow." :
+      "The last output reached its limit. Split large operations into focused edits. Keep reasoning and the report concise.";
+    const hint = reason + " No calls from that response ran. Continue from the recorded results. Verify uncertain outcomes. Never replay completed writes or commands.";
+    return { issue, repack, hint, truncated: response.stopReason === "length" };
   }
 }

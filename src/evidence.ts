@@ -1,18 +1,17 @@
 import { createHash } from "node:crypto";
 import type { ImageContent, TextContent, ToolCall } from "@earendil-works/pi-ai";
-import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { Plan, Review } from "./contracts.ts";
 import type { CommandRequirement } from "./criteria.ts";
-import { waitForReadOnly } from "./deadline.ts";
-import { displayText } from "./diagnostics.ts";
 import {
   checkReview, commandChecks, commandDigest, formatEvidenceObservation, formatRequiredCommandEvidence, prioritizeReviewEvidence,
   validateDirectAnswerEvidence, type Evidence,
 } from "./evidence-checks.ts";
 import { clip, clipOneLine } from "./format.ts";
 import { WRITE_TOOLS, describeToolCall, extractWriteTargetPath, isShellTool, targetArgument } from "./host-tools.ts";
-import { toolUpdates } from "./live-stream.ts";
-import type { Activity, BatchProgress, LiveActivity, Operation, Stage } from "./workflow-state.ts";
+import {
+  dispatchReadBatch, dispatchTool, hostError, shellExitCode, successfulCommand, type DispatchOptions, type HostResult,
+} from "./tool-dispatch.ts";
+import type { Activity, Operation, Stage } from "./workflow-state.ts";
 import { targetFileFingerprint, workspaceFingerprint, type WorkspaceFileCache } from "./workspace.ts";
 
 export { extractCriterionKeywords, findCriterionCheck } from "./criteria.ts";
@@ -110,22 +109,13 @@ function actionKey(call: ToolCall) {
   return isShellTool(call.name) ? callKey(call.name, { command: call.arguments.command }) : callKey(call.name, call.arguments);
 }
 
-type ToolHost = Pick<ExtensionToolContext, "cwd" | "executeTool">;
-
-type ToolExecutionOptions = {
-  ctx: ToolHost;
+type ToolExecutionOptions = DispatchOptions & {
   nodeIndex: number;
   acceptsImages: boolean;
   readTracker: ReadLoopTracker;
-  signal: AbortSignal;
-  onStart: (label: string, detail?: string, batch?: BatchProgress) => void;
-  onProgress?: (change: LiveActivity) => void;
   visibleEvidenceIds?: ReadonlySet<string>;
   dedupMinChars?: number;
 };
-
-type ToolOutcome = Awaited<ReturnType<ExtensionToolContext["executeTool"]>>;
-type HostResult = ({ outcome: ToolOutcome; error?: never } | { outcome?: never; error: Error }) & { preview?: string };
 
 export type RecordedResult = {
   content: (TextContent | ImageContent)[];
@@ -142,39 +132,6 @@ export type RecordedResult = {
   failureKey?: string;
   error?: Error;
 };
-
-function hostError(result: HostResult): boolean {
-  return Boolean(result.error || result.outcome?.isError || result.outcome?.result.isError);
-}
-
-function shellExitCode(call: ToolCall, outcome?: ToolOutcome): number | undefined {
-  const metadata = outcome?.result.structuredContent;
-  if (isShellTool(call.name) && outcome?.toolCall?.name === call.name &&
-    metadata && typeof metadata === "object" && "exit_code" in metadata &&
-    typeof metadata.exit_code === "number" && Number.isInteger(metadata.exit_code)) {
-    return metadata.exit_code;
-  }
-}
-
-async function dispatch(
-  ctx: ToolHost, call: ToolCall, signal: AbortSignal, publish?: ToolExecutionOptions["onProgress"],
-): Promise<HostResult> {
-  const updates = publish && toolUpdates(call.name, signal, publish);
-  let result: HostResult;
-  try {
-    result = { outcome: await ctx.executeTool(call.name, call.arguments, { signal, onUpdate: updates?.onUpdate }) };
-  } catch (err) {
-    result = { error: err instanceof Error ? err : new Error(String(err)) };
-  }
-  result.preview = updates?.finish();
-  return result;
-}
-
-function successfulCommand(call: ToolCall, command: unknown, outcome?: ToolOutcome): boolean {
-  // Pi provides exit_code as structured host metadata, separate from stdout/stderr.
-  return typeof command === "string" && outcome?.durationMs !== undefined &&
-    shellExitCode(call, outcome) === 0 && outcome.toolCall.arguments.command === command;
-}
 
 /** Owns the evidence, revision, and operation ledger so mutations and revision bumps stay atomic. */
 export class EvidenceLedger {
@@ -407,11 +364,7 @@ export class EvidenceLedger {
     // Reserve an ID only at dispatch. A still-running write may have changed disk before it returns.
     const operation = mayMutate ? this.#beginOperation(toolCall.name, nodeIndex, desc) : undefined;
     if (operation !== undefined) this.#dispatchedActions.set(actionKey(toolCall), this.#operations[operation].id);
-    const toolStart = performance.now();
-    const host = mayMutate
-      ? await dispatch(ctx, toolCall, signal, params.onProgress)
-      : await waitForReadOnly(signal, () => dispatch(ctx, toolCall, signal, params.onProgress));
-    const durationMs = Math.round(performance.now() - toolStart);
+    const { host, durationMs } = await dispatchTool(params, toolCall, mayMutate);
     let advanceRevision = false;
     let workspaceChanged = false;
     try {
@@ -456,57 +409,9 @@ export class EvidenceLedger {
   async executeReadBatch(params: ToolExecutionOptions & {
     toolCalls: readonly ToolCall[];
   }): Promise<Array<RecordedResult & { toolCall: ToolCall }>> {
-    const {
-      ctx, toolCalls, nodeIndex, acceptsImages, readTracker, signal, onStart,
-      visibleEvidenceIds, dedupMinChars = DEDUP_READ_MIN_CHARS,
-    } = params;
-    if (!toolCalls.length) return [];
-
-    const total = toolCalls.length;
-    const pending = new Set(toolCalls.keys());
-    const describe = (index: number) => {
-      const call = toolCalls[index];
-      const { target, detail } = describeToolCall(call.name, call.arguments);
-      return { label: clipOneLine(displayText([call.name, target].filter(Boolean).join(" ")), 256), detail };
-    };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let lastUpdate = 0;
-    const showPending = () => {
-      clearTimeout(timer);
-      timer = undefined;
-      if (signal.aborted || !pending.size) return;
-      lastUpdate = Date.now();
-      const rows = [];
-      for (const index of pending) {
-        rows.push(describe(index));
-        if (rows.length === 3) break;
-      }
-      const batch = total > 1 ? { completed: total - pending.size, total, pending: rows.map(row => row.label) } : undefined;
-      onStart(rows[0].label, rows[0].detail, batch);
-    };
-    showPending();
-    const read = async (toolCall: ToolCall, index: number) => {
-      signal.throwIfAborted();
-      const start = performance.now();
-      const host = await dispatch(ctx, toolCall, signal, params.onProgress && (change => {
-        const { label, detail } = describe(index);
-        params.onProgress?.({ operation: label, operationDetail: detail, ...change });
-      }));
-      const durationMs = Math.round(performance.now() - start);
-      pending.delete(index);
-      // Report a fast burst followed by one slow read even if no other callbacks
-      // arrive. Only the display changes; commit evidence below in call order.
-      if (!signal.aborted && pending.size) {
-        const delay = 150 - (Date.now() - lastUpdate);
-        if (delay <= 0) showPending();
-        else timer ??= setTimeout(showPending, delay).unref();
-      }
-      return { host, durationMs };
-    };
-    const rawResults = await waitForReadOnly(signal, () => Promise.all(toolCalls.map(read)))
-      .finally(() => clearTimeout(timer));
-    signal.throwIfAborted();
-
+    const { toolCalls, nodeIndex, acceptsImages, readTracker, visibleEvidenceIds, dedupMinChars = DEDUP_READ_MIN_CHARS } = params;
+    const rawResults = await dispatchReadBatch(params);
+    params.signal.throwIfAborted();
     return rawResults.map((raw, idx) => {
       const toolCall = toolCalls[idx];
       const operation = this.#beginOperation(toolCall.name, nodeIndex, describeToolCall(toolCall.name, toolCall.arguments));
