@@ -24,7 +24,7 @@ export type DeliveryRecord = {
 
 export type ReplyProgress = { phase: "checking" | "waiting" | "thinking" | "writing"; chars?: number };
 
-type Request = Pick<StageRequest, "registry" | "hostOptions"> & {
+export type ReplyRequest = Pick<StageRequest, "registry" | "hostOptions"> & {
   runId: string;
   cwd: string;
   model: Model<Api>;
@@ -37,7 +37,7 @@ type Request = Pick<StageRequest, "registry" | "hostOptions"> & {
   onProgress?: (progress: ReplyProgress) => void;
 };
 
-function instructions(status: Request["status"]) {
+function instructions(status: ReplyRequest["status"]) {
   if (status === "accepted") {
     return "\n\n[Pi Orchestrator: public reply]\n" +
       "The final JSON block contains the complete approved answer. Output the decoded approvedAnswer string verbatim. " +
@@ -55,7 +55,7 @@ function instructions(status: Request["status"]) {
 /** A separate provider turn, with no host tools, role transcript or private drafts.
  * Forward native text deltas. A clean divergent review can only finish with the
  * remaining approved text. Never retry after publishing a prefix. */
-export async function streamPublicReply(request: Request, emit: (delta: string) => void) {
+export async function streamPublicReply(request: ReplyRequest, emit: (delta: string) => void) {
   const { model, snapshot, signal, status, handoff, hostOptions, fallback, runId } = request;
   const planner = { model: modelName(model), calls: 0, usage: emptyUsage() };
   const started = performance.now();
