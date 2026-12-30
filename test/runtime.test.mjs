@@ -164,6 +164,23 @@ function fixture(t, stream, execute, more = {}) {
   return { ctx, models, controller, updates, requests, dispatched, run };
 }
 
+test("a read batch settles in one snapshot before the next model starts waiting on I/O", async t => {
+  const steps = [[read(), call("read", {path: "other.txt"})], answer("Both files.", ["E1", "E2"])];
+  let settled;
+  const f = fixture(t, () => {
+    if (steps.length === 1) settled = f.updates.filter(u => u.operations.length === 2);
+    return steps.shift();
+  });
+  const {details} = await f.run();
+  assert.equal(details.status, "answered");
+  assert.equal(settled.length, 1);
+  assert.equal(settled[0].modelState.phase, "waiting");
+  assert.equal(settled[0].operation, undefined);
+  assert.deepEqual(settled[0].operations.map(op => op.id), ["E1", "E2"]);
+  assert.deepEqual(settled[0].operations, details.operations);
+  assert.ok(f.updates.some(u => u.batchProgress?.total === 2));
+});
+
 test("length during a large write discards the entire response, preserves evidence and never replays actions", async t => {
   const write = call("write", { path: "note.txt", content: "once" });
   const shell = call("bash", { command: "make test" });

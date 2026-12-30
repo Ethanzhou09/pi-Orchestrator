@@ -19,8 +19,10 @@ const profile = { planner: model("planner"), executor: model("executor"), maxRep
 const snapshot = { system: "Fixture", history: [{ role: "user", content: "Inspect the files.", timestamp: 0 }] };
 const call = (name, args, i) => ({ type: "toolCall", name, arguments: args, id: "tool-" + i });
 
-async function measure(reads, longReport, plannerWindow, threaded = false) {
+async function measure(reads, longReport, plannerWindow, threaded = false, batchSize) {
   let count = 0, updates = 0, bytes = 0, peak = 0;
+  let inFlight = 0, concurrent = 0;
+  const size = batchSize ?? 1;
   const config = longReport ? {
     ...profile, maxRepairRounds: 3,
     planner: { ...profile.planner, contextWindow: 32000, maxTokens: 4096 },
@@ -52,14 +54,22 @@ async function measure(reads, longReport, plannerWindow, threaded = false) {
       find: (_provider, id) => config[id],
       streamSimple: (current, context) => ({
         result: async () => {
-          if (plannerWindow) assert.equal(context.messages.length, 2 + count * 2);
-          const block = nextCall(current);
+          if (plannerWindow) assert.equal(context.messages.length, 2 + count + Math.ceil(count / size));
+          const content = batchSize && count < reads
+            ? Array.from({ length: Math.min(size, reads - count) }, () => nextCall(current)) : [nextCall(current)];
           return { role: "assistant", api: current.api, provider: current.provider, model: current.id,
-            content: [block], stopReason: "toolUse", timestamp: 0, usage: emptyUsage() };
+            content, stopReason: "toolUse", timestamp: 0, usage: emptyUsage() };
         },
       }),
     },
-    executeTool: async (_name, { path }) => ({ isError: false, result: { content: [{ type: "text", text: "File " + path }] } }),
+    executeTool: async (_name, { path }) => {
+      if (batchSize) {
+        concurrent = Math.max(concurrent, ++inFlight);
+        await Promise.resolve();
+        inFlight--;
+      }
+      return { isError: false, result: { content: [{ type: "text", text: "File " + path }] } };
+    },
   };
   const start = performance.now();
   const result = await runTask(ctx, config, snapshot, new AbortController().signal, () => {}, activity => {
@@ -71,11 +81,61 @@ async function measure(reads, longReport, plannerWindow, threaded = false) {
   const ms = performance.now() - start;
   assert.equal(result.details.status, longReport ? "accepted" : "answered", result.content[0].text);
   assert.equal(result.details.operations.length, reads);
-  assert.equal(result.details.totals.planner.calls, longReport ? 5 : reads + 1);
+  const plannerCalls = result.details.totals.planner.calls;
+  assert.equal(plannerCalls, longReport ? 5 : Math.ceil(reads / size) + 1);
   assert.equal(result.details.totals.executor.calls, longReport ? reads + 4 : 0);
   if (longReport) assert.equal(result.details.timeline.at(-1).messages[0], longReport);
+  if (reads === 1000 && plannerWindow === 192000) {
+    assert.ok(bytes < 10000000, "duplicate progress snapshots: " + bytes + " bytes");
+  }
+  if (batchSize) {
+    assert.equal(concurrent, Math.min(size, reads));
+    assert.deepEqual(result.details.metrics.plannerReads, {calls: reads, groups: Math.ceil(reads / size), peak: concurrent});
+    result.details.operations.forEach(({id, target}, i) => {
+      assert.equal(id, "E" + (i + 1));
+      assert.equal(target, "src/feature-" + (i + 1) + "/index.ts");
+    });
+    const estimatedInput = result.details.callMetrics.reduce((sum, call) => sum + call.estimatedInput, 0);
+    assert.ok(estimatedInput > 0);
+    return { reads, batchSize, concurrent, plannerCalls, estimatedInput, updates, bytes };
+  }
   return { reads, plannerWindow, updates, bytes, peak, ms: Math.round(ms * 10) / 10 };
 }
+
+// Change only how the scripted model groups the same calls, never the host concurrency policy.
+let previousInput = Infinity;
+for (const batch of [1, 5, 10, 20]) {
+  const result = await measure(100, undefined, 192000, true, batch);
+  assert.ok(result.estimatedInput < previousInput);
+  previousInput = result.estimatedInput;
+  console.log(JSON.stringify(result));
+}
+
+// The post-review prompt should cost the same after ten long turns as on a new branch.
+async function approvedDelivery(turns) {
+  const planner = {...model("planner"), contextWindow: 192000, maxTokens: 8192};
+  const history = [];
+  const message = text => ({ role: "assistant", api: planner.api, provider: planner.provider, model: planner.id,
+    content: [{type: "text", text}], usage: emptyUsage(), stopReason: "stop", timestamp: 0 });
+  for (let i = 0; i < turns; i++) {
+    history.push({ role: "user", content: "Prior turn " + i, timestamp: 0 }, message("Old review. ".repeat(1000)));
+  }
+  const fallback = "Both checks passed. No files changed.";
+  const registry = { streamSimple: () => ({ result: async () => message(fallback) }) };
+  const {record, text} = await streamPublicReply({
+    registry, runId: "bench", cwd: process.cwd(), model: planner, thinking: "off",
+    snapshot: { ...snapshot, history: [...history, ...snapshot.history] },
+    handoff: {reads: []}, fallback, status: "accepted", signal: new AbortController().signal,
+  }, () => {});
+  assert.equal(record.planner.calls, 1);
+  assert.equal(record.status, "single");
+  assert.equal(text, fallback);
+  return record.metric.estimatedInput;
+}
+const fresh = await approvedDelivery(0), continued = await approvedDelivery(10);
+assert.ok(fresh > 0);
+assert.equal(continued, fresh);
+console.log(JSON.stringify({ approvedDelivery: { fresh, continued } }));
 
 await measure(100);
 for (const reads of [250, 500, 1000]) {

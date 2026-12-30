@@ -153,7 +153,10 @@ export class StageTools {
       }
     }
     for (const [key, page] of delivered) this.#pages.set(key, page);
-    if (batch.some(call => allowed.has(call.name))) publish();
+    // A read-only batch goes straight to the next request, whose waiting snapshot
+    // already carries the settled ledger before any provider I/O. Publish write
+    // and sequential boundaries immediately, including when packing fails.
+    if (batch.some(call => allowed.has(call.name) && !parallel.has(call.name))) publish();
     return { exchange };
   }
 }
