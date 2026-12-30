@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { fuzzyFilter } from "@earendil-works/pi-tui";
 import { formatDuration, formatTokens } from "./format.ts";
 import { getLocaleSetting, normalizeLanguage, parseLocaleInput, resolveLanguage, setLocaleSetting, t, type LocaleSetting } from "./i18n.ts";
+import { timingLine } from "./metric-report.ts";
 import { pickRoleModels } from "./picker.ts";
 import {
   candidates, choice, loadProfile, loadStoredSettings, modelName, readStoredLocale, swapRoleChoices,
@@ -236,6 +237,8 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
       const interrupted = details.operations?.filter(op => op.state === "interrupted");
       if (interrupted?.length) lines.push(m.run.verifyInterrupted, ...interrupted.map(op => "  " + actionLabel(op)));
       for (const line of performanceLines(details, m)) lines.push("  " + line);
+      const timing = timingLine(details, m);
+      if (timing) lines.push("  " + timing);
     }
     if (details.historyChange && Object.hasOwn(m.workflow.rebuild, details.historyChange)) {
       lines.push("  " + m.workflow.rebuilt + " · " + m.workflow.rebuild[details.historyChange]);

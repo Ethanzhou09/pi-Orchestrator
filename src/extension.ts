@@ -12,7 +12,7 @@ import {
 import { localProvider, type ModelLimits, type PublicReply } from "./provider.ts";
 import { runTask, type ReplyHandoff } from "./run.ts";
 import { applyRecovery, cancellationEntry, cancellationRecord, deliveryEntry, replayResult, restoredPlannerHistory, startEntry } from "./session-recovery.ts";
-import { summarizeBranch } from "./session-stats.ts";
+import { branchTokens } from "./session-stats.ts";
 import { RUN_TOOL, type TaskSnapshot } from "./task-input.ts";
 import { resolveHostStreamOptionsForContext, RoleSessionPool } from "./transport.ts";
 import { modelPairLabels, workingMessage, workflowCallView, workflowView, type WorkflowDetails } from "./workflow.ts";
@@ -310,7 +310,7 @@ export default function orchestrator(pi: ExtensionAPI) {
             resolveSessionId: (role, model) => roleSessions.sessionIdFor(role, model, hostSessionId),
             plannerThread,
             hostSessionId,
-            previousTokens: summarizeBranch(branch).usage.totalTokens,
+            previousTokens: branchTokens(branch),
             restoreHistory: () => restoredPlannerHistory(snapshot, branch),
             onCancelled(stage, operations) {
               try {

@@ -81,6 +81,7 @@ export function validMetrics(metrics: TaskMetrics): boolean {
   return (plannerContinued === undefined || typeof plannerContinued === "boolean") &&
     count(reads?.calls) && count(reads.groups) && count(reads.peak) &&
     reads.groups <= reads.calls && reads.peak <= reads.calls && reads.calls <= reads.groups * reads.peak &&
+    (reads.groups === 0 || reads.peak - 1 <= reads.calls - reads.groups) &&
     count(worker?.requests) && count(worker.truncated) && count(worker.recovered) &&
     count(worker.overflows) && count(worker.overflowRecovered) &&
     worker.recovered <= worker.truncated && worker.truncated <= worker.requests &&

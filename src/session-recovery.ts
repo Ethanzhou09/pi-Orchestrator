@@ -77,9 +77,15 @@ export function includeDelivery(details: FinishedDetails, item: DeliveryRecord):
   sumUsage(totals.planner.usage, item.planner.usage);
   if (item.planner.unknownCost) totals.planner.unknownCost = true;
   const metric = item.metric;
+  const before = details.metrics?.timing;
+  const after = item.timing;
+  // A matching delivery extends the same clock. Never regress it on session replay.
+  const continued = before && after && after.elapsedMs >= before.elapsedMs &&
+    after.longestSilenceMs >= before.longestSilenceMs &&
+    (before.firstProgressMs === undefined || before.firstProgressMs === after.firstProgressMs);
   return {
     ...details, totals, delivery: item.status, deliveryMs: item.durationMs, durationMs: (details.durationMs ?? 0) + item.durationMs,
-    ...(item.timing && details.metrics ? { metrics: { ...details.metrics, timing: item.timing } } : {}),
+    ...(continued && details.metrics ? { metrics: { ...details.metrics, timing: after } } : {}),
     ...(details.sessionTokens === undefined ? {} : { sessionTokens: details.sessionTokens + item.planner.usage.totalTokens }),
     ...(metric ? { callMetrics: [...(details.callMetrics ?? []), metric] } : {}),
   };

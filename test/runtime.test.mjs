@@ -231,6 +231,10 @@ for (const [name, info] of [
     assert.equal(res.details.status, "accepted", res.content[0].text);
     assert.deepEqual(f.dispatched.map(d => d.name), ["read"]);
     assert.equal(res.details.totals.executor.calls, 3);
+    const {executor} = res.details.metrics;
+    const cut = Number(info.stopReason === "length");
+    const overflow = Number(name.includes("overflow") || name.includes("full"));
+    assert.deepEqual(executor, {requests: 3, truncated: cut, recovered: cut, overflows: overflow, overflowRecovered: overflow});
     const recovery = f.updates.find(u => u.recovery);
     assert.equal(recovery.recovery, name.includes("overflow") || name.includes("full") ? "overflow" : "length");
     assert.ok(f.updates.filter(u => u.stage === "execute" && u.currentBudget).every(u => u.currentBudget.contextWindow === 32000));
@@ -246,6 +250,8 @@ test("an exhausted length retry terminates and persists no truncated answer", as
   assert.equal(res.details.status, "partial");
   assert.equal(res.details.totals.executor.calls, 2);
   assert.equal(res.details.totals.executor.usage.output, 20000);
+  assert.equal(res.details.metrics.executor.truncated, 2);
+  assert.equal(res.details.metrics.executor.recovered, 0);
   assert.deepEqual(f.dispatched, []);
   assert.doesNotMatch(JSON.stringify([res, f.updates]), /PRIVATE_TRUNCATED/);
 });
@@ -535,6 +541,8 @@ test("ten complete engineering turns retain the planner's chronological read, re
     assert.equal(res.details.status, "accepted", res.content[0].text);
     assert.equal(res.details.contextReduced, undefined);
     assert.equal(res.details.historyChange, undefined);
+    assert.equal(res.details.metrics.plannerContinued, turn > 1);
+    assert.deepEqual(res.details.metrics.plannerReads, {calls: 2, groups: 2, peak: 1});
     assert.equal(res.details.operations.length, 3);
     const [planning, delegated, worker, workDone, reviewing, decision] = f.requests.slice(first);
     assert.deepEqual(planning.context.messages.slice(0, previousPrefix.length), previousPrefix);

@@ -1685,6 +1685,8 @@ test("JSON streams an actual post-receipt reply by default and bills it once", t
   assert.equal(bill[0].status, "streamed");
   assert.equal(bill[0].metric.textDeltas, events.filter(isPublicDelta).length);
   assert.ok(Number.isFinite(bill[0].metric.firstTextMs));
+  assert.ok(bill[0].timing.firstReplyMs >= bill[0].metric.firstTextMs);
+  assert.ok(bill[0].timing.firstProgressMs <= bill[0].timing.firstReplyMs);
   assert.equal(bill[0].planner.calls, 1);
   assert.ok(bill[0].planner.usage.totalTokens > 0);
   const message = entries.findLast(e => e.message?.role === "assistant").message;
@@ -1720,6 +1722,7 @@ test("RPC streams only validated replies across direct, read-only, repair and bl
   assert.equal(direct.totals.executor.calls, 0);
   await command("prompt", {message: "/orchestrator stats"});
   assert.match(notice(events), /Planner.*2 calls/);
+  assert.match(notice(events), /Direct replies · P50\/P95[\s\S]*Request to first text .*\(n=1\)/);
   await command("prompt", {message: "/orchestrator status"});
   assert.match(notice(events), /Reply streamed.*First text.*[0-9]+ text deltas/);
   await command("prompt", {message: "/orchestrator audit"});

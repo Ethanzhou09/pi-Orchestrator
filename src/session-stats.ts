@@ -1,8 +1,9 @@
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { calculateContextTokens, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { diagnosticText } from "./diagnostics.ts";
 import { commandStates, type CommandCheck } from "./evidence-checks.ts";
 import { formatCost, formatDuration, formatTokens } from "./format.ts";
 import { t } from "./i18n.ts";
+import { MetricReport, metricLines } from "./metric-report.ts";
 import { includeDelivery, latestTask, readDelivery, receipt } from "./session-recovery.ts";
 import { emptyUsage, hasUnknownCost, sumUsage, summarizeInputCacheHit, usageCostText, type UsageTotal } from "./usage.ts";
 import { summarizePerformance, type FinishedDetails } from "./workflow-state.ts";
@@ -98,10 +99,19 @@ function* branchReceipts(entries: readonly SessionEntry[]) {
   if (pending) yield pending.details;
 }
 
+/** Task startup needs only the prior billed token count, never percentiles or a rendered report. */
+export function branchTokens(entries: readonly SessionEntry[]) {
+  let total = 0;
+  for (const { totals } of branchReceipts(entries)) {
+    for (const role of roles) total += calculateContextTokens(totals[role].usage);
+  }
+  return total;
+}
+
 /** Compare only delegated work. Never attribute old tasks to the currently selected models. */
 export function pairStatsText(entries: readonly SessionEntry[], m = t()): string {
   const pairs = new Map<string, {
-    planner: string; executor: string; execution: ReturnType<typeof executionStats>; total: UsageTotal;
+    planner: string; executor: string; execution: ReturnType<typeof executionStats>; total: UsageTotal; metrics: MetricReport;
   }>();
   for (const details of branchReceipts(entries)) {
     if (!delegatedResult(details)) continue;
@@ -110,18 +120,23 @@ export function pairStatsText(entries: readonly SessionEntry[], m = t()): string
     const key = JSON.stringify([planner, executor]);
     let pair = pairs.get(key);
     if (!pair) {
-      pair = { planner, executor, execution: executionStats(), total: roleStats() };
+      pair = { planner, executor, execution: executionStats(), total: roleStats(), metrics: new MetricReport() };
       pairs.set(key, pair);
     }
     countExecution(pair.execution, details);
+    pair.metrics.add(details, true);
     for (const role of roles) addUsage(pair.total, details.totals[role]);
   }
   if (!pairs.size) return m.ext.emptyPairs;
   const lines = [m.ext.pairsHeader(pairs.size)];
-  for (const { planner, executor, execution, total } of pairs.values()) {
+  for (const { planner, executor, execution, total, metrics } of pairs.values()) {
     lines.push(diagnosticText(planner, 120) + " → " + diagnosticText(executor, 120));
     for (const line of executionLines(execution, m)) lines.push("  " + line);
     const accepted = execution.tasks - execution.notAccepted;
+    for (const line of metricLines(metrics.summary(), m)) lines.push("  " + line);
+    if (accepted && total.usage.totalTokens) {
+      lines.push("  " + m.metrics.perAccepted(formatTokens(Math.round(total.usage.totalTokens / accepted))));
+    }
     // Charge failed attempts to the same group. Never extrapolate from partial prices.
     const perAccepted = accepted && total.calls && !hasUnknownCost(total) &&
       m.ext.perAccepted(formatCost(total.usage.cost.total / accepted) || "$0");
@@ -132,6 +147,7 @@ export function pairStatsText(entries: readonly SessionEntry[], m = t()): string
 }
 
 export function summarizeBranch(entries: readonly SessionEntry[]) {
+  const metrics = new MetricReport();
   const stats = {
     tasks: 0, answered: 0, planned: 0, accepted: 0, partial: 0, steered: 0,
     repairs: 0, retries: 0, tools: 0, failures: 0, durationMs: 0,
@@ -142,23 +158,25 @@ export function summarizeBranch(entries: readonly SessionEntry[]) {
   for (const details of branchReceipts(entries)) {
     stats.tasks++;
     stats[details.status]++;
-    if (delegatedResult(details)) countExecution(stats.execution, details);
+    const delegated = delegatedResult(details);
+    if (delegated) countExecution(stats.execution, details);
+    metrics.add(details, delegated);
     if (details.approval) {
       stats.approval[details.approval.decision]++;
       stats.approval.waitMs += details.approval.waitMs;
     }
     stats.repairs += details.repairRounds ?? 0;
     stats.tools += details.operations?.length ?? 0;
-    const metrics = summarizePerformance(details);
-    stats.failures += metrics.failures;
+    const performance = summarizePerformance(details);
+    stats.failures += performance.failures;
     stats.durationMs += details.durationMs ?? 0;
-    stats.retries += metrics.retries;
+    stats.retries += performance.retries;
     for (const role of roles) {
       addUsage(stats[role], details.totals[role]);
       sumUsage(stats.usage, details.totals[role].usage);
     }
   }
-  return stats;
+  return { ...stats, metrics: metrics.summary() };
 }
 
 export function branchStatsText(entries: readonly SessionEntry[], m = t()): string {
@@ -184,6 +202,7 @@ export function branchStatsText(entries: readonly SessionEntry[], m = t()): stri
     [m.ext.statsOutcomes(stats.answered, stats.accepted, stats.partial, stats.steered),
       stats.planned && m.mode.plannedCount(stats.planned)].filter(Boolean).join(" · "),
     ...executionLines(stats.execution, m),
+    ...metricLines(stats.metrics, m),
     decisions && m.mode.stats(approved, declined, unavailable, interrupted, formatDuration(waitMs)),
     tools.join(" · "),
     roleLine(m.ext.rolePlanner, stats.planner),

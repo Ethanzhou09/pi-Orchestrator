@@ -4,6 +4,7 @@ import { commandLabel, diagnosticText } from "./diagnostics.ts";
 import { formatDuration } from "./format.ts";
 import { WRITE_TOOLS } from "./host-tools.ts";
 import { t } from "./i18n.ts";
+import { timingLine } from "./metric-report.ts";
 import { actionLabel, latestTask, recoveryLines } from "./session-recovery.ts";
 import type { FinishedDetails, Operation } from "./workflow-state.ts";
 
@@ -61,6 +62,8 @@ export function taskAuditText(entries: readonly SessionEntry[], position = 1, m 
     details.durationMs != null && formatDuration(details.durationMs),
     details.repairRounds && m.ext.statsRepairs(details.repairRounds)].filter(Boolean).join(" · ")];
   if (details.delivery) lines.push(deliveryLine(details, m));
+  const timing = timingLine(details, m);
+  if (timing) lines.push(timing);
   const { executionMode, approval, totals } = details;
   const roleLabel = (label: string, role: { model: string; calls: number }) =>
     label + " " + diagnosticText(role.model, 100) + (role.calls ? "" : " (" + m.workflow.unused + ")");

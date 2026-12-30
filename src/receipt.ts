@@ -1,13 +1,11 @@
-import type { Usage } from "@earendil-works/pi-ai";
 import { criterionIdMatches } from "./criteria.ts";
 import { commandStates } from "./evidence-checks.ts";
 import type { Role } from "./profile.ts";
 import { executionModes } from "./settings.ts";
 import { validMetrics } from "./task-metrics.ts";
-import type { Totals } from "./usage.ts";
+import type { ReportedUsage, Totals } from "./usage.ts";
 import type { FinishedDetails, Stage } from "./workflow-state.ts";
 
-type ReportedUsage = Usage & { imageOutput?: number };
 const nonnegative = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n >= 0;
 const strings = (items: unknown) => Array.isArray(items) && items.every(item => typeof item === "string");
 const validStage = (stage?: Stage) => stage === undefined || stage === "plan" || stage === "execute" || stage === "review";

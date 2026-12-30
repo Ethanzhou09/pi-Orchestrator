@@ -13,7 +13,7 @@ export function emptyUsage(): Usage {
 }
 
 // Pi 1.7 adds imageOutput as a subset of output. Retain it when present on newer hosts.
-type ReportedUsage = Usage & { imageOutput?: number };
+export type ReportedUsage = Usage & { imageOutput?: number };
 
 export function sumUsage(total: ReportedUsage, item: ReportedUsage): void {
   const billed = calculateContextTokens(item);

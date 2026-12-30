@@ -371,6 +371,17 @@ const zh = {
       (window < modelWindow ? `溢出重试时，窗口从 ${modelWindow} 缩小到 ${window} token。` : `窗口为 ${window} token。`) +
       `已为回复预留 ${reserve} token。请缩短请求、减少附件，或用 /orchestrator 选择窗口更大的模型。`,
   },
+  metrics: {
+    answers: "直接答复", work: "委派任务",
+    firstProgressMs: "首次反馈", firstReplyMs: "请求到首段", longestSilenceMs: "最长静默", elapsedMs: "净耗时",
+    history: (first: number, reused: number) => `规划上下文 · 首轮 ${first} · 沿用 ${reused}`,
+    reads: (calls: number, groups: number, peak: number) => `规划者可并行读取 ${calls} 次 · ${groups} 批 · 最大批次 ${peak}`,
+    truncated: (n: number, total: number, rate: number, ok: number) => `执行者截断 ${n}/${total}（${rate}%）· 恢复 ${ok}`,
+    overflows: (n: number, ok: number) => `上下文溢出 ${n} · 恢复 ${ok}`,
+    perAccepted: (tokens: string) => `每项通过任务分摊 ${tokens} tok`,
+    unknownEffects: (n: number) => `工作区影响未知 ${n} 次`,
+    fallbacks: (n: number) => `回退到核验答复 ${n} 次`,
+  },
   provider: {
     missingResult: "找不到当前任务对应的工具结果。",
     invalidResult: "无法核对任务记录。请先检查已有改动，再决定是否重试。",
@@ -700,6 +711,17 @@ const en: typeof zh = {
       `${model} needs about ${used} input tokens, above the current input limit of ${inputLimit}. ` +
       (window < modelWindow ? `The overflow retry reduced the window from ${modelWindow} to ${window} tokens. ` : `The window is ${window} tokens. `) +
       `${reserve} tokens are reserved for the reply. Shorten the request, remove attachments or use /orchestrator to choose a larger window.`,
+  },
+  metrics: {
+    answers: "Direct replies", work: "Delegated work",
+    firstProgressMs: "First activity", firstReplyMs: "Request to first text", longestSilenceMs: "Longest silence", elapsedMs: "Active time",
+    history: (first: number, reused: number) => `Planner history · Initial ${first} · Continued ${reused}`,
+    reads: (calls: number, groups: number, peak: number) => `Planner parallel-eligible reads ${calls} · Batches ${groups} · Largest ${peak}`,
+    truncated: (n: number, total: number, rate: number, ok: number) => `Executor truncations ${n}/${total} (${rate}%) · Recovered ${ok}`,
+    overflows: (n: number, ok: number) => `Context overflows ${n} · Recovered ${ok}`,
+    perAccepted: (tokens: string) => `Tokens per accepted task ${tokens}`,
+    unknownEffects: (n: number) => `Unknown workspace effects ${n}`,
+    fallbacks: (n: number) => `Verified reply fallbacks ${n}`,
   },
   provider: {
     missingResult: "Could not match the tool result to the active orchestration task.",
