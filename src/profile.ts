@@ -54,7 +54,10 @@ export function swapRoleChoices(ctx: ExtensionContext, roles: Roles, lang?: Lang
 async function readStoredProfile(path: string) {
   const raw = await readFile(path, "utf8");
   const data = JSON.parse(raw.startsWith("\uFEFF") ? raw.slice(1) : raw);
-  if (data?.version === 1) delete data.maxModelCalls;
+  if (data?.version === 1) {
+    delete data.maxModelCalls;
+    delete data.maxWorkers;
+  }
   return data;
 }
 
@@ -134,7 +137,6 @@ async function updateStoredProfile(patch: Record<string, unknown>, lang?: Langua
     const stored = {
       ...next,
       ...(settings.executionMode === undefined && patch.executionMode === undefined ? { executionMode: undefined } : {}),
-      ...(settings.maxWorkers === undefined && patch.maxWorkers === undefined ? { maxWorkers: undefined } : {}),
       ...(settings.streamFinal === undefined && patch.streamFinal === undefined ? { streamFinal: undefined } : {}),
     };
     await writeFile(tmp, JSON.stringify(stored, null, 2) + "\n", { mode: 0o600 });
@@ -145,7 +147,6 @@ async function updateStoredProfile(patch: Record<string, unknown>, lang?: Langua
   return {
     version: 1,
     maxRepairRounds: next.maxRepairRounds,
-    maxWorkers: next.maxWorkers,
     deadlineSeconds: next.deadlineSeconds,
     locale: next.locale,
     executionMode: next.executionMode,

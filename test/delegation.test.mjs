@@ -28,14 +28,16 @@ const goal = ctx => ctx.messages.find(m => m.role === "user").content;
 const patch = path => delegate(path, "patch", [path]);
 const done = ctx => answer(replies(ctx).flatMap(r => r.evidence));
 
-test("five independent reads overlap with a two-worker budget, ordered replies and isolated sessions", async t => {
+test("every independent read overlaps while replies stay ordered and sessions stay isolated", async t => {
   const tasks = ["a", "b", "c", "d", "e"];
   const sessions = new Map();
+  const started = Promise.withResolvers();
+  const timeout = setTimeout(started.resolve, 3000);
+  t.after(() => clearTimeout(timeout));
   let active = 0,
     peak = 0;
   const f = adaptive(t, {
     prompt: "PRIVATE_PARENT",
-    config: { maxWorkers: 2 },
     planner: [
       tasks.map(p => delegate(p)),
       ctx => {
@@ -69,7 +71,9 @@ test("five independent reads overlap with a two-worker budget, ordered replies a
     async execute(name, args) {
       assert.equal(name, "read");
       peak = Math.max(peak, ++active);
-      await delay(args.path === "a" ? 45 : 3);
+      if (active === tasks.length) started.resolve();
+      await started.promise;
+      if (args.path === "a") await delay(5);
       active--;
       return outcome(name, args, "source " + args.path);
     },
@@ -77,11 +81,11 @@ test("five independent reads overlap with a two-worker budget, ordered replies a
   const r = await f.run(undefined, { resolveSessionId: role => ({ sessionId: "shared-" + role, ephemeral: false }) });
   assert.equal(r.details.status, "answered", r.content[0].text);
   assert.equal(r.details.route, "delegated");
-  assert.equal(peak, 2);
+  assert.equal(peak, tasks.length);
   assert.equal(new Set(sessions.values()).size, 5);
   assert.ok(![...sessions.values()].includes("shared-executor"));
-  assert.deepEqual(r.details.workers, { total: 5, active: 0, peak: 2, finished: 5, failed: 0 });
-  assert.ok(f.updates.some(u => u.workers?.active === 2));
+  assert.deepEqual(r.details.workers, { total: 5, active: 0, peak: 5, finished: 5, failed: 0 });
+  assert.ok(f.updates.some(u => u.workers?.active === tasks.length));
   assert.equal(r.details.operations.length, 5);
   assert.deepEqual(
     r.details.operations.map(op => op.id),
@@ -308,24 +312,23 @@ test("a rejected Pi publication stops the rest of the batch without replay or ro
   );
 });
 
-test("steer releases all active readers, never starts queued jobs, and does not publish late results", async t => {
+test("steering releases the whole running batch without publishing late results", async t => {
   let finish;
   const late = new Promise(resolve => {
     finish = resolve;
   });
   const f = adaptive(t, {
-    config: { maxWorkers: 2 },
     planner: [[delegate("a"), delegate("b"), delegate("c")]],
     worker: ctx => read(goal(ctx)),
     execute: async () => {
-      if (f.actions.length === 2) f.controller.abort(new SteerAbortError());
+      if (f.actions.length === 3) f.controller.abort(new SteerAbortError());
       return late;
     },
   });
   const r = await f.run();
   assert.equal(r.details.status, "steered");
-  assert.equal(f.actions.length, 2);
-  assert.equal(r.details.workers.active, 0);
+  assert.equal(f.actions.length, 3);
+  assert.deepEqual(r.details.workers, { total: 3, active: 0, peak: 3, finished: 3, failed: 0 });
   assert.deepEqual(r.details.operations, []);
   const n = f.updates.length;
   finish(outcome("read", { path: "a" }, "late"));
@@ -335,6 +338,44 @@ test("steer releases all active readers, never starts queued jobs, and does not 
 
 const background = task => call("delegate", { task, mode: "read", background: true });
 const collect = () => call("collect_workers", {});
+
+for (const asyncReads of [false, true]) {
+  test("planner can start 40 " + (asyncReads ? "background" : "foreground") + " workers in one batch", async t => {
+    const tasks = Array.from({ length: 40 }, (_, index) => "task-" + index);
+    const active = new Set();
+    let peak = 0;
+    const f = adaptive(t, {
+      planner: [
+        tasks.map(task => asyncReads ? background(task) : delegate(task)),
+        ...(asyncReads ? [collect()] : []),
+        ctx => {
+          const results = asyncReads ? replies(ctx).at(-1) : replies(ctx);
+          assert.deepEqual(results.map(r => r.summary), tasks);
+          return answer(results.flatMap(r => r.evidence));
+        },
+      ],
+      worker: async (ctx, opts) => {
+        if (outputs(ctx).length) return report(goal(ctx));
+        // Measure overlapping provider requests, independently of reported worker counts.
+        active.add(opts.sessionId);
+        peak = Math.max(peak, active.size);
+        await new Promise(resolve => setImmediate(resolve));
+        active.delete(opts.sessionId);
+        return read(goal(ctx));
+      },
+      execute: (name, args) => outcome(name, args, "Read " + args.path),
+    });
+    const r = await f.run();
+    assert.equal(r.details.status, "answered", r.content[0].text);
+    assert.equal(peak, tasks.length);
+    assert.equal(active.size, 0);
+    assert.deepEqual(r.details.workers, { total: 40, active: 0, peak: 40, finished: 40, failed: 0 });
+    assert.equal(r.details.totals.executor.calls, 80);
+    assert.equal(r.details.operations.length, tasks.length);
+    assert.equal(usableReceipt(r.details), true);
+    assert.doesNotMatch(f.requests[0].context.systemPrompt, /at most \d+ workers/i);
+  });
+}
 
 test("background readers overlap the main model, and writes wait for an explicit join", async t => {
   let release;

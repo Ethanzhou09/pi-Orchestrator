@@ -74,6 +74,39 @@ async function currentFiles({ cwd, signal, ledger }: Context, plan: Plan, review
   return { verified, writes, citedEntries, pathOf };
 }
 
+/** Prior custom tool output can provide context for a reply. Exclude it from
+ * the actual proof across an uncertain scan. Never drop bad IDs or stale checks. */
+export function directChecks(ledger: EvidenceLedger, refs: string[]): Review["checks"] {
+  if (!ledger.revision || ledger.hasWriteOrObservedChange) return [{ criterion: "C1", evidence: refs }];
+  const prior = new Set(
+    ledger.entries
+      .filter(e => e.action && !isShellTool(e.tool) && !e.error && !e.interrupted && e.revision !== ledger.revision)
+      .map(e => e.id)
+  );
+  return [{ criterion: "C1", evidence: refs.filter(id => !prior.has(id)) }];
+}
+
+function verifyDirectActions(ledger: EvidenceLedger, cited: Evidence[], verifiedActions: Set<string>) {
+  const last = ledger.entries.findLast(e => e.action);
+  if (!last || last.error || last.interrupted)
+    throw new Error("The latest action did not succeed. Resolve it or report blocked.");
+  if (cited.some(e => isShellTool(e.tool) && !e.commandDigest)) {
+    throw new Error("Command lacks a host-confirmed zero exit code. Check it or report blocked.");
+  }
+  if (isShellTool(last.tool) && (!last.commandDigest || !cited.includes(last))) {
+    throw new Error("Cite the latest successful command " + last.id + " or report blocked.");
+  }
+  if (ledger.hasWriteOrObservedChange) return;
+
+  // A failed scan invalidates earlier evidence. A successful tool result
+  // on the new revision can still establish the operation's own outcome.
+  const current = cited.filter(e => e.action && e.revision === ledger.revision);
+  if (!current.length) {
+    throw new Error("Cite the current tool result " + last.id + ". No extra test of your reply is needed.");
+  }
+  for (const e of current) verifiedActions.add(e.id);
+}
+
 /** A successful unrelated lookup cannot substantiate a file change. A named test can. */
 export async function verifyWork(ctx: Context, plan: Plan, review: Review, direct: boolean) {
   if (review.verdict !== "accept") {
@@ -83,6 +116,7 @@ export async function verifyWork(ctx: Context, plan: Plan, review: Review, direc
   const { ledger, signal } = ctx;
   const { verified, writes, citedEntries, pathOf } = await currentFiles(ctx, plan, review);
   const verifiedActions = new Set([...writes.values()].map(e => e.id).filter(id => verified.has(id)));
+  if (direct) verifyDirectActions(ledger, citedEntries, verifiedActions);
   const bindings = plan.requiredCommands ?? [];
   const checks = ledger.commandChecks(bindings);
   const passed = new Set(checks.flatMap(check => (check.state === "passed" && check.evidenceId ? [check.evidenceId] : [])));
@@ -115,23 +149,14 @@ export async function verifyWork(ctx: Context, plan: Plan, review: Review, direc
     throw new Error("Cite a checked write, a read of the changed file, or a successful test on the final revision.");
   }
   if (direct) {
-    const last = ledger.entries.findLast(e => e.action);
-    if (!last || last.error || last.interrupted)
-      throw new Error("The latest action did not succeed. Resolve it or report blocked.");
     if (
       !checkedByCommand &&
       [...writes].some(([path, entry]) => !readTargets.has(path) && !verifiedActions.has(entry.id))
     ) {
       throw new Error("Some files have changed or lack a verified write. Check the final targets.");
     }
-    if (citedEntries.some(e => isShellTool(e.tool) && !e.commandDigest)) {
-      throw new Error("Command lacks a host-confirmed zero exit code. Check it or report blocked.");
-    }
     if (!citedEntries.some(e => e.action) && ![...writes.keys()].some(path => readTargets.has(path))) {
       throw new Error("Cite successful action evidence, not only unrelated reads.");
-    }
-    if (isShellTool(last.tool) && (!last.commandDigest || !citedEntries.includes(last))) {
-      throw new Error("Cite the latest successful command " + last.id + " or report blocked.");
     }
   }
   signal.throwIfAborted();

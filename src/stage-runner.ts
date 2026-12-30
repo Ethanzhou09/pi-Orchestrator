@@ -11,7 +11,7 @@ import type { EvidenceLedger } from "./evidence.ts";
 import { requestStageModel, summarizePlannerHistory, type StageRequest } from "./model-call.ts";
 import { currentPlanReadIds, type PlanReadRecord, type PreparedPlanTurn } from "./planner-thread.ts";
 import { directPlan } from "./requirements.ts";
-import { operationReceipt, verifyWork } from "./work-proof.ts";
+import { directChecks, operationReceipt, verifyWork } from "./work-proof.ts";
 import { modelName, type Profile, type Role } from "./profile.ts";
 import { buildStageConfig, validatePlanDecision, type PlanStageConfig, type StageConfig, type WorkerMode } from "./stage-config.ts";
 import { StageLoopGuard, StageRecovery } from "./stage-loop-guard.ts";
@@ -115,7 +115,7 @@ async function completeStage(scope: StageScope, call: ToolCall, params: {
     scope.runtime.events.criteria = plan.criteria;
     scope.runtime.events.bindings = stage.config.requirements.commands;
     const answer = decision.answer.trim() || operationReceipt(ledger, refs);
-    const checks = [{criterion: "C1", evidence: refs}];
+    const checks = directChecks(ledger, refs);
     await checkCompletion(scope, plan, {verdict: "accept", checks, message: answer}, true);
     return {...decision, answer, work: {plan, checks}, ...metadata};
   }

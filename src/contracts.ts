@@ -12,7 +12,7 @@ export const answerTool = {
     preview: Type.Optional(Type.Boolean({description: "Allow live display of the public answer only."})),
     answer: Type.String(),
     blocked: Type.Optional(Type.Boolean({description: "Report unfinished work without claiming success."})),
-    commands: Type.Optional(Type.Array(text, {maxItems: 24, description: "Exact shell arguments for required checks on direct work."})),
+    commands: Type.Optional(Type.Array(text, {maxItems: 24, description: "Exact shell arguments for checks required by the task. Omit for conversation and lookups."})),
   }),
 };
 export const planTool = {
@@ -50,7 +50,7 @@ export const reviewTool = {
   }),
 };
 
-/** One call per task. Pi tool parallelism is independent of the model concurrency budget. */
+/** Each delegate call creates one isolated worker for the planner's assignment. */
 export const delegateTool = {
   name: "delegate",
   description: "Optional isolated executor. Send independent calls together. read investigates, patch stages disjoint files for checked merge, work uses live tools alone. Give the goal and relevant context.",

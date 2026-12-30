@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFileSync, readFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { usableReceipt } from "../src/receipt.ts";
 import { requestRequirements } from "../src/requirements.ts";
@@ -22,6 +22,96 @@ import {
   user,
   write,
 } from "./adaptive-fixture.mjs";
+
+function unscannable(t, options) {
+  const fixture = adaptive(t, { names: ["read", "write", "bash", "powershell", "lookup"], ...options });
+  mkdirSync(fixture.abs("nested/".repeat(12)), { recursive: true });
+  return fixture;
+}
+
+const lookup = () => call("lookup", { query: "hello" });
+
+test("an unknown scan does not turn a lookup into a change to test or allow invented citations", async t => {
+  const f = unscannable(t, {
+    prompt: "Hello",
+    planner: [lookup(), answer(["E99"]), answer(["E1"], "Hello there.")],
+    config: { streamFinal: false },
+  });
+  const r = await f.run();
+  assert.equal(r.details.status, "accepted");
+  assert.equal(r.details.operations[0].workspaceEffect, "unknown");
+  assert.equal(r.content[0].text, "Hello there.");
+  assert.equal(f.actions.length, 1);
+  assert.match(outputs(f.requests.at(-1).context).at(-1), /Cite the current tool result E1/);
+});
+
+for (const tool of ["bash", "powershell"]) {
+  test(tool + " can supply a current host result when the workspace cannot be fingerprinted", async t => {
+    const command = tool === "bash" ? "printf OK" : "Write-Output OK";
+    const f = unscannable(t, {
+      planner: [lookup(), call(tool, { command }), answer(["E2"], "OK")],
+      execute: (name, args) => outcome(name, args, "OK", name === tool ? 0 : undefined),
+    });
+    const r = await f.run();
+    assert.equal(r.details.status, "accepted");
+    assert.equal(r.details.totals.planner.calls, 3);
+    assert.deepEqual(
+      r.details.operations.map(op => op.workspaceEffect),
+      ["unknown", "unknown"]
+    );
+    assert.equal(r.details.operations[1].exitCode, 0);
+  });
+}
+
+for (const [label, operation, run] of [
+  ["a failed lookup", lookup(), (name, args) => outcome(name, args, "not found", undefined, true)],
+  ["a failed shell", bash("printf OK"), (name, args) => outcome(name, args, "exit_code=0", 9)],
+  ["stdout without an exit code", bash("printf OK"), (name, args) => outcome(name, args, "exit_code=0")],
+  ["different command arguments", bash("printf OK"), name => outcome(name, { command: "other" }, "OK", 0)],
+]) {
+  test("unknown workspace impact cannot promote " + label + " to successful evidence", async t => {
+    const f = unscannable(t, {
+      planner: [operation, answer(["E1"], "FALSE_PASS"), blocked()],
+      execute: run,
+    });
+    const r = await f.run();
+    assert.equal(r.details.status, "partial");
+    assert.equal(r.details.operations[0].workspaceEffect, "unknown");
+    assert.doesNotMatch(JSON.stringify(r), /FALSE_PASS/);
+    assert.equal(f.actions.length, 1);
+  });
+}
+
+test("unknown scans still invalidate older files, checks and unsupported lookup results", async t => {
+  for (const [first, refs, prompt] of [
+    [read("a"), ["E1", "E2"], "Inspect file a."],
+    [bash("npm test"), ["E1", "E2"], "Run `npm test`."],
+    [lookup(), ["E1"], "Look up both entries."],
+  ]) {
+    const f = unscannable(t, { prompt, planner: [first, lookup(), answer(refs), blocked()] });
+    writeFileSync(f.abs("a"), "original");
+    const r = await f.run();
+    assert.equal(r.details.status, "partial");
+    assert.equal(r.details.operations[1].workspaceEffect, "unknown");
+    if (first.name === "bash") assert.equal(r.details.commandChecks[0].state, "stale");
+  }
+});
+
+test("custom tool results cannot certify an observed workspace change or replace a checked write", async t => {
+  const changed = adaptive(t, {
+    names: ["lookup"],
+    planner: [lookup(), answer(["E1"]), blocked()],
+    execute(name, args) {
+      writeFileSync(changed.abs("changed"), "modified");
+      return outcome(name, args, "OK");
+    },
+  });
+  const r = await changed.run();
+  assert.equal(r.details.status, "partial");
+  assert.equal(r.details.operations[0].workspaceEffect, "changed");
+  const f = unscannable(t, { planner: [write("a", "new"), lookup(), answer(["E2"]), blocked()] });
+  assert.equal((await f.run()).details.status, "partial");
+});
 
 test("auto runs an exact command with no plan, worker or model review and hands off once", async t => {
   const f = adaptive(t, { prompt: "Run printf OK.", planner: [bash("printf OK"), answer(["E1"])] });
@@ -210,8 +300,9 @@ for (const mode of ["ask", "plan", "reviewed"])
   test(mode + " refuses forged live and delegate calls at dispatch", async t => {
     const f = adaptive(t, {
       config: { executionMode: mode },
+      names: ["read", "write", "bash", "lookup"],
       planner: [
-        [bash("printf BAD"), write("note", "no")],
+        [bash("printf BAD"), write("note", "no"), lookup()],
         delegate("change", "work"),
         mode === "reviewed" ? blocked() : plan(),
       ],
@@ -219,17 +310,17 @@ for (const mode of ["ask", "plan", "reviewed"])
     const r = await f.run();
     assert.equal(r.details.status, mode === "reviewed" ? "partial" : "planned", r.content[0].text);
     if (mode === "ask") assert.equal(r.details.approval.decision, "unavailable");
-    assert.ok(!tools(f.requests[0].context).some(n => ["delegate", "write", "bash"].includes(n)));
+    assert.ok(!tools(f.requests[0].context).some(n => ["delegate", "write", "bash", "lookup"].includes(n)));
     assert.equal(f.actions.length, 0);
     assert.equal(r.details.operations.length, 0);
     assert.equal(r.details.totals.executor.calls, 0);
   });
 
-test("worker configuration is explicit and bounded, unchanged read parallelism has its own tests", () => {
-  assert.equal(defaults.maxWorkers, 4);
-  assert.deepEqual(parseConfigArgs(["workers", "8", "mode", "reviewed"]), { maxWorkers: 8, executionMode: "reviewed" });
-  for (const n of [null, 0, 1.5, 33, NaN]) assert.throws(() => validateSettings({ ...defaults, maxWorkers: n }));
-  for (const n of [1, 8, 32]) assert.doesNotThrow(() => validateSettings({ ...defaults, maxWorkers: n }));
+test("retired worker configuration cannot impose a concurrency limit or invalidate old profiles", () => {
+  assert.equal(Object.hasOwn(defaults, "maxWorkers"), false);
+  assert.throws(() => parseConfigArgs(["workers", "8", "mode", "reviewed"]), /workers/);
+  for (const n of [null, 0, 1, 1.5, 8, 32, 33, NaN])
+    assert.doesNotThrow(() => validateSettings({ ...defaults, maxWorkers: n }));
 });
 
 test("literal requirements stay conservative about questions, examples and quoted labels", () => {

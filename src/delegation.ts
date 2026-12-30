@@ -5,7 +5,6 @@ import { formatEvidenceHeader } from "./evidence-checks.ts";
 import { ReadLoopTracker } from "./evidence.ts";
 import { clip } from "./format.ts";
 import { t } from "./i18n.ts";
-import { defaults } from "./settings.ts";
 import { runStage, type StageRuntime } from "./stage-runner.ts";
 import type { Delegate, WorkerReply } from "./stage-tools.ts";
 import { fileDigest } from "./work-proof.ts";
@@ -81,30 +80,26 @@ async function executeWorker(runtime: StageRuntime, job: Job, guard: Guard) {
   return report;
 }
 
-/** This pool limits concurrent model sessions, never Pi's native read batches. Join
- * every started job before returning, including a stalled provider on cancellation. */
+/** The planner chooses the batch size. Start every independent assignment and
+ * join all started sessions before publishing drafts or propagating cancellation. */
 async function runWorkers(runtime: StageRuntime, jobs: Job[], guard: Guard) {
   const { events, signal } = runtime;
   const counts = events.workers!;
-  const width = Math.min(jobs.length, runtime.profile.maxWorkers ?? defaults.maxWorkers);
-  let next = 0;
-  async function drain() {
-    while (!signal.aborted && next < jobs.length) {
-      const job = jobs[next++];
-      counts.active++;
-      counts.peak = Math.max(counts.peak, counts.active);
-      try {
-        job.report = await executeWorker(runtime, job, guard);
-      } catch (error) {
-        job.error = describeError(error);
-      } finally {
-        counts.active--;
-        counts.finished++;
-        if (!signal.aborted) events.publish();
-      }
+  async function run(job: Job) {
+    signal.throwIfAborted();
+    counts.active++;
+    counts.peak = Math.max(counts.peak, counts.active);
+    try {
+      job.report = await executeWorker(runtime, job, guard);
+    } catch (error) {
+      job.error = describeError(error);
+    } finally {
+      counts.active--;
+      counts.finished++;
+      if (!signal.aborted) events.publish();
     }
   }
-  const settled = await Promise.allSettled(Array.from({ length: width }, drain));
+  const settled = await Promise.allSettled(jobs.map(run));
   signal.throwIfAborted();
   for (const item of settled) if (item.status === "rejected") throw item.reason;
 }

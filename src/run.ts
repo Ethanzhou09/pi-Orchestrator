@@ -233,7 +233,7 @@ export async function runTask(
         events.criteria = [m.run.directCriterion];
       }
     }
-    const handoff = "Fulfill the latest user request. Respect its constraints and verify the outcome." +
+    const handoff = "Fulfill the latest user request. Respect its constraints. Check actual changes in proportion to risk." +
       (snapshot.recoveryNote ? "\n" + snapshot.recoveryNote : "");
     decision = await runStage(runtime, { kind: "plan", handoff, config, preparedTurn });
     if ("answer" in decision) {

@@ -102,7 +102,6 @@ export function getOrchestratorCompletions(argumentPrefix: string, cachedCandida
       const opts = [
         { value: base + "lang ", label: "lang <auto|zh|en>", description: m.ext.autocomplete.lang },
         { value: base + "mode ", label: "mode <auto|ask|plan|reviewed>", description: m.mode.label },
-        { value: base + "workers ", label: "workers <1-32>", description: m.ext.workers },
         { value: base + "stream ", label: "stream <on|off>", description: m.ext.streamLabel },
         { value: base + "repair ", label: "repair <0-5>", description: m.ext.autocomplete.repair },
         { value: base + "timeout ", label: "timeout <0|1-3600>", description: m.ext.autocomplete.timeout },
@@ -204,7 +203,6 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
       m.ext.statusExecutor(roleInfo(current.executor)),
       m.mode.label + " · " + current.executionMode + " · " + m.mode.names[current.executionMode],
       streamLabel(current.streamFinal, m),
-      m.ext.workers + " · " + current.maxWorkers,
       m.ext.statusShared(formatTokens(limits.contextWindow), current.maxRepairRounds, current.deadlineSeconds, current.locale, resolveLanguage(current.locale)),
     );
   } else {
@@ -254,15 +252,9 @@ async function promptInteractiveConfig(ctx: ExtensionContext): Promise<SettingsP
   const timeoutOpt = m.ext.configTimeoutOption(current.deadlineSeconds);
   const modeOpt = m.mode.label + " · " + (executionModes.includes(current.executionMode) ? current.executionMode : "?");
   const streamOpt = streamLabel(current.streamFinal, m);
-  const workersOpt = m.ext.workers + " · " + current.maxWorkers;
-  const picked = await ctx.ui.select(m.ext.configPromptTitle, [langOpt, repairOpt, timeoutOpt, modeOpt, streamOpt, workersOpt]);
+  const picked = await ctx.ui.select(m.ext.configPromptTitle, [langOpt, repairOpt, timeoutOpt, modeOpt, streamOpt]);
   if (!picked) return undefined;
 
-  if (picked === workersOpt) {
-    const raw = await ctx.ui.input(m.ext.workers + " (1–32)", String(current.maxWorkers));
-    if (!raw?.trim()) return;
-    return parseConfigArgs(["workers", raw.trim()]);
-  }
   if (picked === streamOpt) {
     const choices = [m.ext.streamOn, m.ext.streamOff];
     if (!current.streamFinal) choices.reverse();
@@ -310,7 +302,6 @@ async function handleConfig(tokens: string[], ctx: ExtensionContext, deps: Orche
     if (deps.getStreamOverride() !== undefined) parts.push(m.ext.streamOverride);
   }
   if (patch.locale !== undefined) parts.push(m.ext.langLabel(patch.locale));
-  if (patch.maxWorkers !== undefined) parts.push(m.ext.workers + " · " + patch.maxWorkers);
   if (patch.maxRepairRounds !== undefined) parts.push(m.ext.repairLabel(patch.maxRepairRounds));
   if (patch.deadlineSeconds !== undefined) parts.push(m.ext.timeoutLabel(patch.deadlineSeconds));
   if (patch.executionMode) parts.push(patch.executionMode + " · " + m.mode.names[patch.executionMode]);

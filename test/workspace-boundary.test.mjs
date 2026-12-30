@@ -59,6 +59,8 @@ test("an unscannable tree never validates earlier checks by equating two unknown
   const ledger = await runCommands(cwd);
   assert.equal(ledger.revision, 2);
   assert.deepEqual(ledger.operations.map(op => op.workspaceEffect), ["unknown", "unknown"]);
+  assert.equal(ledger.hasWriteOrObservedChange, false);
+  assert.equal(ledger.modifiedSummary(), "(none)");
   assert.throws(() => ledger.validateReview(review, plan));
 });
 

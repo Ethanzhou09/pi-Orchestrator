@@ -90,7 +90,7 @@ Use `/orchestrator stats` to see approval decisions and total waiting time on th
 
 ### Assigning work
 
-`/orchestrator config workers 4` sets the number of on-demand workers that can run simultaneously. The default is 4, with a range of 1–32. Extra assignments queue. Pi's own read parallelism is unchanged. Each worker has its own context and temporary session and cannot start more workers.
+The Planner chooses how many workers to use, including zero. All independent assignments in a validated batch start together. The extension sets no worker limit. Each worker has a separate context and temporary session and cannot start other workers. Pi's native read scheduling is unchanged. Provider rate limits still apply, and more workers may increase usage.
 
 | Planner tool | Use and boundaries |
 | --- | --- |
@@ -104,6 +104,7 @@ Use `/orchestrator stats` to see approval decisions and total waiting time on th
 ### Questions and acceptance
 
 - The Planner uses `answer_directly` for both questions and engineering results. On-demand workers contribute to the same evidence ledger. Formal reviews use `finish_review`. Simple operations can use a host-generated receipt with evidence IDs.
+- **Conversation and lookups**　Greetings can be answered directly. If a workspace scan is incomplete, the audit shows `Workspace impact unknown`. With no file write or detected change, a successful current lookup or host-confirmed command can support a direct answer without a second test. Older file observations and command checks still expire. Trusted lookup extensions can declare `readOnlyHint: true` to skip workspace scans and use Pi’s read scheduling.
 - **Follow-up questions about code.** After the Planner reads `paginate.ts`, ask “What happens if the list is empty?” in the same session. The Planner checks the file version and can reuse the earlier read if the file is unchanged and the full result is still in context. A changed file needs a fresh read. Questions about current directory contents or search matches need a fresh listing or search. [File version benchmark](docs/orchestrator/verification.md#规划者的文件版本检查)
 - **File evidence**　Pi tool results have evidence IDs such as `E1` and workspace revisions. A write can be checked against its actual target, version and final bytes. An edit must have changed the file to serve as its own proof. Exact content requirements also check the final bytes. An unrelated read or a worker summary cannot establish a matching file.
 - **Required commands**　Cite the latest run of the exact command in the specified shell, with a host-confirmed zero exit status on the final revision. A later failed or unconfirmed rerun supersedes a pass. A successful build confirms execution. The generated files may need additional checks.
@@ -182,9 +183,8 @@ Press `Ctrl+O` for the full timeline, repairs, files written, tool durations, ch
 | `/orchestrator stats` | Compare first-pass accepts, results after repairs and unresolved checks. See time, retries, tools, costs and input cache hits |
 | `/orchestrator stats pairs` | Compare delegated results, time, usage and cost for each recorded Planner → Executor pair |
 | `/orchestrator swap` | Swap the saved Planner and Executor models. Temporary CLI overrides stay in effect for this process and stay out of the saved pairing |
-| `/orchestrator config` | Choose mode, worker concurrency, streaming, language, repair limit or deadline interactively |
+| `/orchestrator config` | Choose mode, streaming, language, repair limit or deadline interactively |
 | `/orchestrator config mode <auto\|ask\|plan\|reviewed>` | Save the execution mode for future tasks. Can be combined with other settings |
-| `/orchestrator config workers <n>` | Set concurrent on-demand workers from 1 to 32 |
 | `/orchestrator config stream <on\|off>` | Enable or disable the extra Planner request for final text. Check the effective setting with `/orchestrator status` |
 | `/orchestrator config repair <n> timeout <s> lang <l>` | Update repair rounds, timeout (`0` disables the limit), and/or UI language inline |
 
@@ -256,7 +256,6 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
 {
   "version": 1,
   "executionMode": "auto",
-  "maxWorkers": 4,
   "streamFinal": true,
   "planner": {
     "provider": "anthropic",
@@ -278,7 +277,6 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
 | --- | --- | --- | --- |
 | `planner` / `executor` | `{ provider, id, thinkingLevel }` | — | Physical model references and reasoning levels (reuses Pi credentials) |
 | `executionMode` | `"auto"` \| `"ask"` \| `"plan"` \| `"reviewed"` | `"auto"` | Adaptive, approve before execution, plan only, or delegate and review |
-| `maxWorkers` | Integer `1–32` | `4` | Maximum simultaneous on-demand workers. Old profiles load the default |
 | `streamFinal` | Boolean | `true` | Stream final answers with one extra Planner call in supported modes. Existing profiles default to on. |
 | `maxRepairRounds` | Integer `0–5` | `3` | Maximum rework rounds after `verdict: "revise"` |
 | `deadlineSeconds` | Integer `0` or `1–3600` | `0` | Total task timeout in seconds. `0` means no time limit, so long exploratory tasks keep running until they finish, are cancelled, or are steered |

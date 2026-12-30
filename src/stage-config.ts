@@ -10,7 +10,6 @@ import { defaultShell, isReadOnlyTool, isShellTool } from "./host-tools.ts";
 import { t } from "./i18n.ts";
 import { modelName, type Profile, type Role } from "./profile.ts";
 import { bindRequirements, requestRequirements } from "./requirements.ts";
-import { defaults } from "./settings.ts";
 import { steeringHandoff, steeringToolNames } from "./steering.ts";
 import { RUN_TOOL, type TaskSnapshot } from "./task-input.ts";
 import type { Stage } from "./workflow-state.ts";
@@ -28,13 +27,15 @@ function instruction(kind: Stage, profile: Profile, adaptive: boolean, worker?: 
     "Use finish_review alone. Request specific changes for gaps. On acceptance message is the exact public reply. " +
     "For a simple checked operation you may use an empty message for a host-generated receipt.";
   const access = adaptive
-    ? "Use available Pi tools directly. Delegate when independent context, parallel progress or cost justifies it. " +
-      "Send independent delegate calls in one batch, separate from other tools. At most " + (profile.maxWorkers ?? defaults.maxWorkers) +
-      " workers run simultaneously. Check merged results. Use submit_plan for risky work. Choose independent=true when requested, reviewOnly=true to review existing results."
+    ? "Use available Pi tools directly. Decide whether to delegate and how many workers are useful given the task, dependencies and cost. " +
+      "Send independent delegate calls together, separate from other tools. They run concurrently. Check merged results. " +
+      "Use submit_plan for risky work. Choose independent=true when requested, reviewOnly=true to review existing results."
     : "Read-only planning. Use submit_plan for actions, commands, tests or requested delegation. " +
       (profile.executionMode === "plan" ? "Only a plan will be returned." : "The host handles authorization and review.");
-  return access + " Answer questions from context or relevant current sources. Conclude with answer_directly alone. " +
-    "Cite supporting IDs, including checked writes or successful commands for actions. Run explicitly required checks and list their exact arguments. " +
+  return access + " Answer greetings and ordinary conversation directly. Use tools when needed for facts or actions. " +
+    "Never run commands just to test the text of your reply. Conclude with answer_directly alone. " +
+    "Cite supporting IDs for lookups, checked writes and successful commands. " +
+    "Run explicitly required checks and list only those checks in commands, with exact arguments. " +
     "Report blocked work honestly. Reply in the user's language. " +
     (profile.streamFinal ? "Supply concise public facts for Q&A and the complete exact public reply for work." :
       "For a public answer emit evidence first, preview=true, then answer.") +

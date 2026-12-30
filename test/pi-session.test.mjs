@@ -140,6 +140,7 @@ test("Pi model picker selects and persists both roles; switch back to a normal m
   for (const options of picks) assert.deepEqual(options, ["fixture-e/e","fixture-p/p"]);
   const saved = JSON.parse(readFileSync(join(configDir, "orchestrator.json"), "utf8"));
   assert.equal(Object.hasOwn(saved, "maxModelCalls"), false);
+  assert.equal(Object.hasOwn(saved, "maxWorkers"), false);
   assert.equal(saved.maxRepairRounds, 3);
   assert.equal(saved.planner.provider + "/" + saved.planner.id, "fixture-p/p");
   assert.equal(saved.executor.provider + "/" + saved.executor.id, "fixture-e/e");
@@ -150,12 +151,13 @@ test("Pi model picker selects and persists both roles; switch back to a normal m
   const restarted = spawnSync("pi", [...args, "--model", "orchestrator", "-p", "Update sample.txt to OK."], {cwd, env, encoding:"utf8", timeout:12000});
   assert.equal(restarted.status, 0, restarted.stderr);
   assert.equal(restarted.stdout.trim(), "Reviewed fixture.");
-  const legacyProfile = {...saved, maxModelCalls: 16, deadlineSeconds: 240};
+  const legacyProfile = {...saved, maxModelCalls: 16, maxWorkers: 1, deadlineSeconds: 240};
   writeFileSync(join(configDir, "orchestrator.json"), JSON.stringify(legacyProfile));
   await command("prompt", {message:"/orchestrator fixture-p/p fixture-p/p"});
   assert.equal((await command("get_state")).model.contextWindow, 96000);
   const updated = JSON.parse(readFileSync(join(configDir, "orchestrator.json"), "utf8"));
   assert.equal(Object.hasOwn(updated, "maxModelCalls"), false);
+  assert.equal(Object.hasOwn(updated, "maxWorkers"), false);
   assert.equal(updated.deadlineSeconds, 240);
   await command("prompt", {message: "/orchestrator config repair 2 timeout 300 lang en"});
   const configured = JSON.parse(readFileSync(join(configDir, "orchestrator.json"), "utf8"));

@@ -90,7 +90,7 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 
 ### 怎样分配任务
 
-`/orchestrator config workers 4` 设置同时运行的按需执行者数量上限，默认 4，可设 1–32。任务数可为零，超过并发上限的部分排队。此设置不限制 Pi 的并行只读工具，也不会强制凑满执行者。每个执行者有自己的上下文和临时会话，不能继续委派。
+主模型按任务需要自行决定使用零个、一个或多个执行者。同批独立任务通过检查后一起启动，扩展不限制执行者数量。每个执行者有独立的上下文和临时会话，不能继续委派。Pi 的只读工具并发保持不变。供应商的并发与速率限制仍适用，更多执行者可能增加用量。
 
 | 主模型调用 | 适用场景与边界 |
 | --- | --- |
@@ -104,6 +104,7 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 ### 问答与验收
 
 - 主模型用 `answer_directly` 完成问答或提交工程结果。直接操作和按需委派共用本轮证据。正式复核用 `finish_review`。简单命令或文件操作可直接生成带证据编号的回执。
+- **问候和查询**　日常问候可以直接回答。工作区扫描不完整时，审计会保留「工作区影响未知」。本轮没有文件写入、也没有检测到改动时，主模型可引用当前成功的查询或宿主确认的命令结果直接答复，无需额外测试。旧的文件观察与命令检查仍会失效。确实只读的扩展工具可以声明 `readOnlyHint: true`，跳过工作区扫描并使用 Pi 的只读调度。
 - **在同一会话中追问代码。** 规划者读过 `paginate.ts` 后，你可以接着问「列表为空时会怎样？」规划者会先核对文件版本。如果文件没变，且上次的读取结果仍完整保留在上下文中，就可以直接复用。文件有改动时要重新读取。要确认当前目录有哪些文件或哪些位置匹配搜索条件，也要重新列目录或搜索。[文件版本检查实测](docs/orchestrator/verification.md#规划者的文件版本检查)
 - **文件与证据**　Pi 工具结果带有证据 ID（`E1` 等）与修订号。直接写入可校验目标、版本和实际字节，编辑需要确认文件发生变化。明确要求精确内容时还会核对最终字节。读错文件、引用失效记录、只提供执行者总结均不足以证明这类改动。
 - **指定命令**　命令按完整参数和 Shell 匹配，须引用最终修订上最近一次运行的记录，且宿主确认退出码为零。新失败会覆盖旧成功。运行命令通过只证明执行结果，无法保证生成文件的业务正确性。
@@ -182,9 +183,8 @@ Bash、构建、测试、自定义和 MCP 工具通过 Pi 上报进度时，卡�
 | `/orchestrator stats` | 查看首轮通过、返工后通过、最终未通过及必跑命令结果，汇总耗时、重试、工具调用、费用和输入缓存命中率 |
 | `/orchestrator stats pairs` | 按任务当时的「规划与验收 → 执行」模型组合，比较执行结果、耗时、用量和费用 |
 | `/orchestrator swap` | 互换已保存的规划与执行模型。临时启动参数在当前进程继续生效，不会写入保存的组合 |
-| `/orchestrator config` | 交互式设置模式、并发执行者、正文流式、语言、返工上限和时限 |
+| `/orchestrator config` | 交互式设置模式、正文流式、语言、返工上限和时限 |
 | `/orchestrator config mode <auto\|ask\|plan\|reviewed>` | 保存执行模式，可与其他行内设置组合 |
-| `/orchestrator config workers <n>` | 设置同时运行的按需执行者上限，范围 1–32 |
 | `/orchestrator config stream <on\|off>` | 开启或关闭负责生成正式正文的额外规划者请求。用 `/orchestrator status` 查看当前设置 |
 | `/orchestrator config repair <n> timeout <s> lang <l>` | 行内直接更新最大返工次数、超时秒数（`0` 关闭时限）或界面语言 |
 
@@ -255,7 +255,6 @@ pi --model orchestrator \
 {
   "version": 1,
   "executionMode": "auto",
-  "maxWorkers": 4,
   "streamFinal": true,
   "planner": {
     "provider": "anthropic",
@@ -277,7 +276,6 @@ pi --model orchestrator \
 | --- | --- | --- | --- |
 | `planner` / `executor` | `{ provider, id, thinkingLevel }` | — | 实体模型引用与推理级别（复用 Pi 已有凭证） |
 | `executionMode` | `"auto"` \| `"ask"` \| `"plan"` \| `"reviewed"` | `"auto"` | 自主调度、确认后执行、仅计划或委派并复核 |
-| `maxWorkers` | 整数 `1–32` | `4` | 按需执行者的并发上限。已有配置无需迁移 |
 | `streamFinal` | 布尔值 | `true` | 在支持的模式中额外调用一次规划者，流式生成正式正文。旧配置默认开启。 |
 | `maxRepairRounds` | 整数 `0–5` | `3` | 验收返回 `revise` 后的最大返工轮次 |
 | `deadlineSeconds` | 整数 `0` 或 `1–3600` | `0` | 单次编排任务的超时时间（秒）。`0` 表示不限时，探索性长任务会一直运行到完成、手动取消或转向 |
@@ -348,7 +346,7 @@ flowchart TD
 | [`src/steering.ts`](src/steering.ts) | 仅供规划者使用的中断提醒及命令、路径、网址分段读取 |
 | [`src/planner-thread.ts`](src/planner-thread.ts) | 规划者跨轮对话复用及文件版本核对 |
 | [`src/run.ts`](src/run.ts) | 任务生命周期、阶段交接、验收返工、规划者跨轮上下文与最终结果 |
-| [`src/delegation.ts`](src/delegation.ts) | 按需执行者调度、排队、汇合、取消和发布 |
+| [`src/delegation.ts`](src/delegation.ts) | 按需执行者的并发启动、汇合、取消和发布 |
 | [`src/worker-workspace.ts`](src/worker-workspace.ts) | 单个执行者的文件草稿、路径和冲突检测 |
 | [`src/requirements.ts`](src/requirements.ts) | 用户明确要求和结构化验收条件的绑定 |
 | [`src/work-proof.ts`](src/work-proof.ts) | 校验最终文件、命令和引用，生成操作回执 |

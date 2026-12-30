@@ -5,7 +5,7 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 ## [Unreleased]
 
 ### Added
-- Run optional workers in isolated sessions, with background read batches, exclusive live work and private drafts for disjoint text files. Set concurrency with `/orchestrator config workers 4`. Pi read batches retain native scheduling.
+- Run optional workers in isolated sessions, with background read batches, exclusive live work and private drafts for disjoint text files. The Planner decides how many workers to start. All independent assignments in a batch start together. Pi read batches retain native scheduling.
 - Request a fresh independent review, including a review-only path with no automatic edits. Track routes, worker counts and worker IDs in progress, receipts and local reports.
 - Report P50, P95 and sample sizes for first activity, first public text, longest silence and active time. Separate direct answers from delegated tasks and exclude manual approval waits. Track Planner reuse, rebuilds, read grouping, Executor truncation by window and recovery in local branch statistics.
 - Show tokens per accepted task in `/orchestrator stats pairs`, counting unsuccessful attempts and public delivery. Add offline checks for dependency cycles, orchestration complexity, request grouping and progress payload size.
@@ -29,6 +29,7 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - Add `npm run typecheck` for strict TypeScript checks and `npm run benchmark` for offline progress serialization, workspace fingerprints, expanded terminal redraws and long conversations.
 
 ### Changed
+- Retire the `workers` setting. Older profiles ignore `maxWorkers` and drop it on the next save without changing other settings.
 - **Upgrade behavior**　Existing `auto` profiles now let the Planner use Pi tools directly, delegate or request review. Select `reviewed` for mandatory delegation and review of engineering actions. The `ask` and `plan` permission boundaries remain in place.
 - Accept verified local writes and exact command results without an extra model review. Simple operations can request a host-generated receipt. Accepted work retains exact streaming and file freshness checks.
 - Keep the system prompt and approved answer for exact engineering delivery. Omit the conversation from this additional request. Direct answers may still use the public conversation to expand explanations.
@@ -46,6 +47,7 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - **Blank interactive input keeps the stored setting (`src/commands.ts`, `src/settings.ts`)**: the interactive `/orchestrator config` prompt now parses numeric answers with `parseInteractiveNumber`, so an empty or whitespace-only timeout answer keeps the current deadline instead of coercing `""` to `0` and silently disabling the limit; only an explicit `0` does. Non-integer input still raises the validation error.
 
 ### Fixed
+- Let `answer_directly` use a current lookup or a host-confirmed command when the workspace scan is inconclusive and there was no file write or detected change. Keep unknown effects in the audit, expire old checks and avoid asking the Planner to test conversational replies.
 - Reject stale or unrelated evidence for exact file targets, mismatched bytes, false command successes and missing checks on retry. Keep direct work out of delegated model-pair totals.
 - Prevent public generation from changing an accepted review. Forward matching text immediately. On clean divergence, deliver only the missing approved text. Steering during the handoff also cancels the queued request.
 - Keep successful required commands current across the former 2,000-path boundary. Scan all reported Git paths in bounded pages. Incomplete snapshots still invalidate evidence.

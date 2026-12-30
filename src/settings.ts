@@ -5,14 +5,13 @@ export type ExecutionMode = typeof executionModes[number];
 export type StoredSettings = {
   version: 1; maxRepairRounds: number; deadlineSeconds: number; locale: LocaleSetting; executionMode: ExecutionMode;
   streamFinal: boolean;
-  maxWorkers: number;
 };
 export type SettingsPatch = Partial<Omit<StoredSettings, "version">>;
-export const SETTINGS_BOUNDS = { maxRepairRounds: [0, 5], deadlineSeconds: [0, 3600], maxWorkers: [1, 32] } as const;
+export const SETTINGS_BOUNDS = { maxRepairRounds: [0, 5], deadlineSeconds: [0, 3600] } as const;
 /** `deadlineSeconds: 0` means no task-level timeout; any positive value keeps the timer. */
 export const UNLIMITED_DEADLINE = 0;
 export const defaults: StoredSettings = {
-  version: 1, maxRepairRounds: 3, maxWorkers: 4, deadlineSeconds: UNLIMITED_DEADLINE, locale: "en", executionMode: "auto", streamFinal: true,
+  version: 1, maxRepairRounds: 3, deadlineSeconds: UNLIMITED_DEADLINE, locale: "en", executionMode: "auto", streamFinal: true,
 };
 
 export function parseExecutionMode(value: unknown, lang?: Language): ExecutionMode {
@@ -27,12 +26,12 @@ export function parseStreamMode(value: unknown, lang?: Language): boolean {
 }
 
 export function validateSettings(profile: {
-  maxRepairRounds: number; maxWorkers?: number; deadlineSeconds: number; locale?: unknown; executionMode?: unknown; streamFinal?: unknown;
+  maxRepairRounds: number; deadlineSeconds: number; locale?: unknown; executionMode?: unknown; streamFinal?: unknown;
 }, lang?: Language) {
   const m = t(lang);
   for (const [key, [min, max]] of Object.entries(SETTINGS_BOUNDS) as Array<[keyof typeof SETTINGS_BOUNDS, readonly [number, number]]>) {
-    const value = key === "maxWorkers" && profile[key] === undefined ? defaults.maxWorkers : profile[key];
-    if (value === undefined || !Number.isInteger(value) || value < min || value > max) {
+    const value = profile[key];
+    if (!Number.isInteger(value) || value < min || value > max) {
       throw new Error(key === "deadlineSeconds" ? m.profile.deadlineRange(min, max) : m.profile.settingRange(key, min, max));
     }
   }
@@ -80,7 +79,6 @@ export function parseConfigArgs(tokens: string[]): SettingsPatch | undefined {
     const num = Number(raw);
     if (!Number.isInteger(num)) throw new Error(m.ext.configIntError(key, raw));
     if (key === "repair") patch.maxRepairRounds = num;
-    else if (key === "workers") patch.maxWorkers = num;
     else if (key === "timeout") patch.deadlineSeconds = num;
     else throw new Error(m.ext.configUnknownKey(key));
   }

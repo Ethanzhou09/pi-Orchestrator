@@ -167,6 +167,11 @@ export class EvidenceLedger {
 
   get hasActions() { return this.#dispatchedActions.size > 0; }
 
+  /** Unknown fingerprints invalidate prior observations, but do not establish that anything was modified. */
+  get hasWriteOrObservedChange() {
+    return this.#operations.some(op => WRITE_TOOLS.has(op.tool) || op.workspaceEffect === "changed");
+  }
+
   get revision(): number {
     return this.#revision;
   }
@@ -477,7 +482,7 @@ export class EvidenceLedger {
   }
 
   modifiedSummary(): string {
-    const modified = this.#entries.filter(e => e.mutated);
+    const modified = this.#operations.filter(op => op.workspaceEffect === "write" || op.workspaceEffect === "changed");
     const uniqueTargets = [...new Set(modified.map(e => [e.tool, e.target].filter(Boolean).join(" ")).filter(Boolean))];
     if (!uniqueTargets.length) return "(none)";
     return uniqueTargets.join(", ");

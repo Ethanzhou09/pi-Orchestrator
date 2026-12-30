@@ -12,6 +12,7 @@ export type Evidence = {
   result: string;
   error: boolean;
   revision: number;
+  /** Conservative invalidation, including when the workspace could not be inspected. */
   mutated: boolean;
   interrupted?: true;
   /** Private dispatch metadata. Never serialized into operation receipts. */

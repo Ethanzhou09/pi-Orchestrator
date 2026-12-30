@@ -6,6 +6,7 @@ import {
   type FauxResponseFactory,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 
 const call = (name: string, args: Parameters<typeof tool>[1]) => reply(tool(name, args), { stopReason: "toolUse" });
 const answer = (evidence: string[], body = "Verified.") => call("answer_directly", { answer: body, evidence });
@@ -18,6 +19,45 @@ export function adaptiveModels(
   planner: FauxProviderHandle,
   worker: FauxProviderHandle
 ) {
+  if (scenario === "lookup" || scenario === "lookup-command" || scenario === "lookup-readonly") {
+    const text = "你好！今天有什么我能帮你的吗？";
+    const command = "printf '%s\\n' '" + text + "' | grep -F '你好'";
+    const check = scenario === "lookup-command";
+    pi.registerTool({
+      name: "wiki_recall",
+      label: "Wiki lookup",
+      description: "Find wiki entries.",
+      ...(scenario === "lookup-readonly" ? { annotations: { readOnlyHint: true } } : {}),
+      parameters: Type.Object({ query: Type.String() }),
+      async execute(_id, { query }) {
+        return { content: [{ type: "text", text: query }], details: undefined };
+      },
+    });
+    const finish = () =>
+      call("answer_directly", {
+        answer: text,
+        evidence: check ? ["E1", "E2"] : ["E1"],
+        ...(check ? { commands: [command] } : {}),
+      });
+    // A regression will exhaust the two correction turns and surface the original validation error.
+    planner.setResponses([
+      call("wiki_recall", { query: "你好" }),
+      ...(check ? [call("bash", { command })] : []),
+      finish(),
+      finish(),
+      finish(),
+    ]);
+    return;
+  }
+  if (scenario === "edit-check") {
+    const command = "grep -Fx OK note.txt";
+    planner.setResponses([
+      call("edit", { path: "note.txt", edits: [{ oldText: "BEFORE", newText: "OK" }] }),
+      call("bash", { command }),
+      call("answer_directly", { answer: "Updated and tested.", evidence: ["E1", "E2"], commands: [command] }),
+    ]);
+    return;
+  }
   if (scenario === "edit") {
     planner.setResponses([
       call("edit", { path: "note.txt", edits: [{ oldText: "BEFORE", newText: "OK" }] }),
