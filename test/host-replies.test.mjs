@@ -70,6 +70,19 @@ test("an abandoned handoff invalidates the planner once and starts no provider r
   assert.deepEqual([f.entries, f.bills, f.remembered, f.statuses], [[], [], [], []]);
 });
 
+test("steering between the tool receipt and the provider turn cannot deliver the queued answer", async () => {
+  const f = fixture();
+  f.source.push({type: "done", message: fauxAssistantMessage(approved), reason: "stop"});
+  f.source.end();
+  f.replies.abort();
+  const message = await f.start().result();
+  assert.equal(message.stopReason, "error");
+  assert.deepEqual(message.content, []);
+  assert.deepEqual([f.bills, f.remembered], [[], []]);
+  assert.equal(f.entries[0].data.status, "interrupted");
+  assert.equal(f.entries[0].data.planner.calls, 0);
+});
+
 for (const reason of ["branch change", "shutdown", "steering"]) {
   test(reason + " stops a stalled reply without committing the draft", {timeout: 4000}, async () => {
     let owns = true;

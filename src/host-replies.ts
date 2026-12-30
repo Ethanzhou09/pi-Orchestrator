@@ -34,7 +34,9 @@ export class HostReplies {
   }
 
   discardUndelivered() {
-    if (this.pending.size) this.#thread.invalidate("interrupted");
+    if (!this.pending.size) return;
+    this.#thread.invalidate("interrupted");
+    this.#active = undefined;
     this.pending.clear();
   }
 
@@ -47,19 +49,27 @@ export class HostReplies {
 
   enqueue(ctx: ExtensionToolContext, handoff: Handoff) {
     const { runId, status, fallback } = handoff;
+    // Steering can arrive after tool completion but before Pi starts the next
+    // assistant. Keep the cancelled entry so the provider cannot echo its fallback.
+    this.abort();
+    const active = new AbortController();
+    this.#active = active;
     this.pending.set(runId, {
       status, fallback,
-      generate: (emit, signal) => this.#deliver(ctx, handoff, emit, signal),
+      generate: (emit, signal) => this.#deliver(ctx, handoff, active, emit, signal),
     });
   }
 
-  async #deliver(ctx: ExtensionToolContext, handoff: Handoff, emit: (delta: string) => void, outerSignal?: AbortSignal) {
+  async #deliver(ctx: ExtensionToolContext, handoff: Handoff, active: AbortController,
+    emit: (delta: string) => void, outerSignal?: AbortSignal) {
     const { deadlineSeconds, ownsRun, ...request } = handoff;
     const pi = this.#pi;
     const m = t();
-    if (!ownsRun()) throw new Error(m.provider.interrupted);
-    const active = new AbortController();
-    this.#active = active;
+    if (this.#active !== active) throw new Error(m.provider.interrupted);
+    if (!ownsRun()) {
+      this.#active = undefined;
+      throw new Error(m.provider.interrupted);
+    }
     const signal = AbortSignal.any([request.signal, active.signal, ...(outerSignal ? [outerSignal] : [])]);
     // The original deadline still applies. Keep a stalled headless host alive until it fires.
     const keepAlive = deadlineSeconds > 0 ? setTimeout(() => {}, deadlineSeconds * 1000) : undefined;
