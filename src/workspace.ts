@@ -1,17 +1,20 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, readdir, readFile, readlink, stat } from "node:fs/promises";
+import { lstat, opendir, readFile, readlink, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { mapConcurrent } from "./concurrency.ts";
+import { waitForReadOnly } from "./deadline.ts";
 
 const execFileAsync = promisify(execFile);
 const IGNORED_DIRS = new Set([".git", "node_modules", ".pytest_cache", "__pycache__", ".vitest", ".nyc_output", "dist", "build", ".next", ".cache", "coverage"]);
 const SMALL_FILE_BYTES = 256 * 1024;
 const MAX_HASHED_FILES = 500;
-export const MAX_TRACKED_PATHS = 2000;
+const MAX_LIST_BYTES = 4 * 1024 * 1024;
+const SCAN_TIMEOUT_MS = 5000;
+const STAT_PAGE_SIZE = 512;
 const HASH_CONCURRENCY = 16;
 
 export type PorcelainEntry = { path: string; untracked: boolean };
@@ -28,28 +31,29 @@ function sliceAfterFields(entry: string, fieldCount: number): string | undefined
   return entry.slice(pos);
 }
 
-/** Parse NUL-delimited `git status --porcelain=v2 --branch -uall -z` output into tracked/untracked entries. */
-export function parsePorcelainV2Entries(statusOut: string): PorcelainEntry[] {
-  const tokens = statusOut.split("\0");
-  const entries: PorcelainEntry[] = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const entry = tokens[i];
-    if (!entry || entry[0] === "#" || entry[0] === "!") continue;
-    if (entry.startsWith("? ")) {
-      entries.push({ path: entry.slice(2), untracked: true });
-    } else if (entry.startsWith("1 ")) {
-      const p = sliceAfterFields(entry, 8);
-      if (p) entries.push({ path: p, untracked: false });
-    } else if (entry.startsWith("2 ")) {
-      const p = sliceAfterFields(entry, 9);
-      if (p) entries.push({ path: p, untracked: false });
-      i++; // Skip <origPath> token that follows rename/copy entries in -z mode.
-    } else if (entry.startsWith("u ")) {
-      const p = sliceAfterFields(entry, 10);
-      if (p) entries.push({ path: p, untracked: false });
-    }
+/** Iterate the bounded Git buffer without allocating an object for every path at once. */
+function* porcelainEntries(status: string): Generator<PorcelainEntry> {
+  let cursor = 0;
+  function next() {
+    const end = status.indexOf("\0", cursor);
+    const token = status.slice(cursor, end === -1 ? status.length : end);
+    cursor += token.length + 1;
+    return token;
   }
-  return entries;
+  while (cursor < status.length) {
+    const entry = next();
+    if (!entry || entry[0] === "#" || entry[0] === "!") continue;
+    const untracked = entry.startsWith("? ");
+    const rename = entry.startsWith("2 ");
+    const fields = rename ? 9 : entry.startsWith("1 ") ? 8 : entry.startsWith("u ") ? 10 : 0;
+    const path = untracked ? entry.slice(2) : fields ? sliceAfterFields(entry, fields) : undefined;
+    if (!path || (rename && !next())) throw new Error("Incomplete Git status record");
+    yield { path, untracked };
+  }
+}
+
+export function parsePorcelainV2Entries(statusOut: string): PorcelainEntry[] {
+  return [...porcelainEntries(statusOut)];
 }
 
 /** Parse NUL-delimited `git status --porcelain=v2 --branch -uall -z` output into affected paths. */
@@ -94,19 +98,25 @@ async function computeFileOrStatToken(
   }
 }
 
-async function hashEntriesConcurrently(
-  items: readonly { key: string; fullPath: string }[],
-  hashSmallContent: boolean,
-  hash: ReturnType<typeof createHash>,
-  signal?: AbortSignal,
-  cache?: WorkspaceFileCache,
-): Promise<void> {
-  const results = await mapConcurrent(items, HASH_CONCURRENCY, signal, item =>
-    computeFileOrStatToken(item.fullPath, hashSmallContent, signal, cache));
-  for (let i = 0; i < items.length; i++) {
-    hash.update(items[i].key + "\0");
-    hash.update(results[i]);
+type FingerprintItem = { path: string; hashContent: boolean };
+
+/** Bound temporary paths/results independently of worktree size. Never sample a page. */
+async function hashPaths(
+  root: string, paths: Iterable<FingerprintItem>, hash: ReturnType<typeof createHash>,
+  signal: AbortSignal, cache?: WorkspaceFileCache,
+) {
+  const page: FingerprintItem[] = [];
+  async function flush() {
+    const tokens = await mapConcurrent(page, HASH_CONCURRENCY, signal, item =>
+      computeFileOrStatToken(join(root, item.path), item.hashContent, signal, cache));
+    for (let i = 0; i < page.length; i++) hash.update(page[i].path + "\0" + tokens[i] + "\0");
+    page.length = 0;
   }
+  for (const item of paths) {
+    page.push(item);
+    if (page.length === STAT_PAGE_SIZE) await flush();
+  }
+  if (page.length) await flush();
 }
 
 /** Resolve the path forms accepted by Pi's built-in file tools. */
@@ -174,58 +184,77 @@ async function resolveGitTopLevel(cwd: string, signal?: AbortSignal): Promise<st
   return stdout.trim();
 }
 
-/** Compute a bounded, abortable SHA-256 fingerprint of workspace state to detect mutations by arbitrary tools. */
+async function gitFingerprint(cwd: string, signal: AbortSignal, cache?: WorkspaceFileCache) {
+  const { stdout } = await execFileAsync("git", ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-uall", "-z"], {
+    cwd, timeout: 2000, maxBuffer: MAX_LIST_BYTES, encoding: "buffer", signal, env: { ...process.env, LC_ALL: "C" },
+  });
+  signal.throwIfAborted();
+  // A lossy path conversion could stat a different file and silently miss an edit.
+  const status = new TextDecoder("utf-8", { fatal: true }).decode(stdout);
+  const hash = createHash("sha256").update("git:").update(stdout);
+  let count = 0, tracked = 0;
+  for (const entry of porcelainEntries(status)) {
+    count++;
+    if (!entry.untracked) tracked++;
+  }
+  function* paths() {
+    for (const {path, untracked} of porcelainEntries(status)) {
+      yield { path, hashContent: (untracked ? count : tracked) <= MAX_HASHED_FILES };
+    }
+  }
+  if (count) await hashPaths(await resolveGitTopLevel(cwd, signal), paths(), hash, signal, cache);
+  return hash.digest("hex");
+}
+
+async function directoryFingerprint(cwd: string, signal: AbortSignal, cache?: WorkspaceFileCache) {
+  const files: string[] = [];
+  const directories: string[] = [];
+  let remaining = MAX_LIST_BYTES;
+  async function walk(dir: string, depth: number): Promise<boolean> {
+    if (depth > 10) return false;
+    for await (const entry of await opendir(dir)) {
+      signal.throwIfAborted();
+      if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
+      const fullPath = join(dir, entry.name);
+      const path = relative(cwd, fullPath);
+      // Charge per-entry overhead too, even in trees with many very short names.
+      remaining -= Buffer.byteLength(path) + 32;
+      if (remaining < 0 || entry.name.includes("\ufffd")) return false;
+      if (entry.isDirectory()) {
+        directories.push(path);
+        if (!await walk(fullPath, depth + 1)) return false;
+      } else files.push(path);
+    }
+    return true;
+  }
+  if (!await walk(cwd, 0)) return null;
+  const hash = createHash("sha256").update(JSON.stringify(directories.sort()) + "\0");
+  function* paths() {
+    for (const path of files.sort()) yield { path, hashContent: files.length <= MAX_HASHED_FILES };
+  }
+  await hashPaths(cwd, paths(), hash, signal, cache);
+  return hash.digest("hex");
+}
+
+/** Unknown scans must invalidate earlier evidence. Only a missing Git installation or
+ * an actual non-repository may use the directory fallback, never a partial Git scan. */
 export async function workspaceFingerprint(cwd: string, signal?: AbortSignal, cache?: WorkspaceFileCache): Promise<string | null> {
   signal?.throwIfAborted();
-  const hash = createHash("sha256");
+  const timeout = AbortSignal.timeout(SCAN_TIMEOUT_MS);
+  const scan = signal ? AbortSignal.any([signal, timeout]) : timeout;
   try {
-    const { stdout: statusOut } = await execFileAsync("git", ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-uall", "-z"], {
-      cwd, timeout: 2000, maxBuffer: 4 * 1024 * 1024, signal, env: { ...process.env, LC_ALL: "C" },
-    });
-    signal?.throwIfAborted();
-    const entries = parsePorcelainV2Entries(statusOut);
-    if (entries.length > MAX_TRACKED_PATHS) return null;
-    hash.update("git:" + statusOut);
-    if (entries.length > 0) {
-      const gitRoot = await resolveGitTopLevel(cwd, signal);
-      const tracked = entries.filter(e => !e.untracked).map(e => ({ key: e.path, fullPath: join(gitRoot, e.path) }));
-      const untracked = entries.filter(e => e.untracked).map(e => ({ key: e.path, fullPath: join(gitRoot, e.path) }));
-      await hashEntriesConcurrently(tracked, tracked.length <= MAX_HASHED_FILES, hash, signal, cache);
-      await hashEntriesConcurrently(untracked, entries.length <= MAX_HASHED_FILES, hash, signal, cache);
-    }
-    return hash.digest("hex");
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    const failure = err as NodeJS.ErrnoException & { stderr?: string };
-    if (failure.code !== "ENOENT" && !failure.stderr?.includes("not a git repository")) return null;
-  }
-  try {
-    const files: string[] = [];
-    const directories: string[] = [];
-    async function walk(dir: string, depth: number): Promise<boolean> {
-      signal?.throwIfAborted();
-      if (depth > 10) return false;
-      const entries = await readdir(dir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (entry.isDirectory()) {
-          if (IGNORED_DIRS.has(entry.name)) continue;
-          directories.push(relative(cwd, join(dir, entry.name)));
-          if (files.length + directories.length > MAX_TRACKED_PATHS || !await walk(join(dir, entry.name), depth + 1)) return false;
-        } else {
-          files.push(join(dir, entry.name));
-          if (files.length + directories.length > MAX_TRACKED_PATHS) return false;
-        }
+    return await waitForReadOnly(scan, async () => {
+      try {
+        return await gitFingerprint(cwd, scan, cache);
+      } catch (err) {
+        scan.throwIfAborted();
+        const failure = err as NodeJS.ErrnoException & { stderr?: Buffer };
+        if (failure.code !== "ENOENT" && !failure.stderr?.includes("not a git repository")) return null;
+        return directoryFingerprint(cwd, scan, cache);
       }
-      return true;
-    }
-    if (!await walk(cwd, 0)) return null;
-    hash.update(JSON.stringify(directories.sort()) + "\0");
-    files.sort();
-    const items = files.map(fullPath => ({ key: relative(cwd, fullPath), fullPath }));
-    await hashEntriesConcurrently(items, files.length <= MAX_HASHED_FILES, hash, signal, cache);
-    return hash.digest("hex");
-  } catch (err) {
-    if (signal?.aborted) throw err;
+    });
+  } catch {
+    signal?.throwIfAborted();
     return null;
   }
 }

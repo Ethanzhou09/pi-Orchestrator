@@ -61,10 +61,26 @@ export default function(pi: ExtensionAPI) {
       }
       return reply([fauxThinking("PRIVATE_THINKING"), fauxText(output)]);
     };
+    if (scenario === "public-guarded") {
+      const requiredCommands = ["printf test", "printf build"].map((command, i) =>
+        ({criterion: "C" + (i + 1), tool: "bash", command}));
+      const approved = "Checks: 2 passed. No files changed.";
+      planner.setResponses([
+        call("submit_plan", {kind: "work", steps: ["Run both commands"], criteria: ["Test", "Build"], requiredCommands}),
+        call("finish_review", {verdict: "accept", message: approved,
+          checks: requiredCommands.map(({criterion}, i) => ({criterion, evidence: ["E" + (i + 1)]}))}),
+        publicReply(approved, "Checks: 3 passed. Modified README.md."),
+      ]);
+      worker.setResponses([
+        reply(requiredCommands.map(({command}) => fauxToolCall("bash", {command})), {stopReason: "toolUse"}),
+        report("Both commands passed, E1 and E2."),
+      ]);
+      return;
+    }
     if (scenario === "public-progress") {
       planner.setResponses([
         call("submit_plan", {kind: "work", steps: ["写入 sample.ts", "运行检查并核对结果"], criteria: ["验证脚本运行成功"]}),
-        accept("E2", "已完成文件检查。"),
+        accept("E2", "检查完成，脚本成功退出。"),
         reply([fauxThinking("PRIVATE_THINKING".repeat(18)), fauxText("检查完成，脚本成功退出。")]),
       ]);
       worker.setResponses([
@@ -88,8 +104,8 @@ export default function(pi: ExtensionAPI) {
         call("submit_plan", {kind: "work", steps: ["Check sample"], criteria: ["Read sample"]}),
         accept("E99", "UNVERIFIED"),
         call("finish_review", {verdict: "revise", checks: [], message: "REVISE: check again."}),
-        accept("E3", "Verified the entry point."),
-        publicReply("Verified the entry point.", "Verified the entry point in sample.txt after a second check."),
+        accept("E3", "Verified the entry point in sample.txt after a second check."),
+        publicReply("Verified the entry point in sample.txt after a second check.", "Verified the entry point in sample.txt after a second check."),
         call("submit_plan", {kind: "work", steps: ["Check sample"], criteria: ["Read sample"]}),
         call("finish_review", {verdict: "blocked", checks: [], message: "Missing permission."}),
         answer("After a blocked request."),
@@ -106,10 +122,11 @@ export default function(pi: ExtensionAPI) {
       planner.setResponses([
         call("submit_plan", {kind: "work", steps: ["Update sample.txt"], criteria: ["Check the written file"]}),
         accept("E2", "Verified the change to sample.txt."),
-        reply("Unfinished work reply.", {stopReason: "error", errorMessage: "503 PRIVATE_ERROR"}),
+        reply("Verified the change", {stopReason: "error", errorMessage: "503 PRIVATE_ERROR"}),
         context => {
           const history = JSON.stringify(context.messages);
-          if (!history.includes("WORK_REPORT_MARKER") || history.includes("Unfinished work reply.")) {
+          if (!history.includes("WORK_REPORT_MARKER") || context.messages.some(m => m.role === "assistant" &&
+            m.content.some(b => b.type === "text" && b.text === "Verified the change"))) {
             throw new Error("Lost the reviewed work or replayed a draft.");
           }
           return answer("Existing work acknowledged.");

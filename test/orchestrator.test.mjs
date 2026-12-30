@@ -1628,6 +1628,34 @@ function assertFinalStream(events, text) {
   assert.doesNotMatch(JSON.stringify(events), /"answerPreview"|"streamingPreview"|PRIVATE_NOTE|PRIVATE_THINKING|UNVERIFIED/);
 }
 
+test("Pi verifies both commands on a 2,001-path worktree and stores only the approved reply after drift", t => {
+  const {args, cwd, env} = modeFixture(t, "public-guarded");
+  const repo = join(cwd, "repo");
+  mkdirSync(repo);
+  assert.equal(spawnSync("git", ["init", "-q"], {cwd: repo}).status, 0);
+  for (let i = 0; i < 2001; i++) writeFileSync(join(repo, "file-" + i), "x");
+  const file = join(cwd, "session.jsonl");
+  args.splice(args.indexOf("--no-session"), 1, "--session", file);
+  const run = spawnSync("pi", [...args, "--mode", "json", "-p", "Run both checks."], {
+    cwd: repo, env, encoding: "utf8", timeout: 20000,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const events = run.stdout.trim().split("\n").map(JSON.parse);
+  const [receipt] = modeReceipt(events);
+  assert.equal(receipt.status, "accepted");
+  assert.deepEqual(receipt.operations.map(op => [op.tool, op.exitCode]), [["bash", 0], ["bash", 0]]);
+  assert.deepEqual(receipt.commandChecks.map(check => check.state), ["passed", "passed"]);
+  assertFinalStream(events, "Checks: 2 passed. No files changed.");
+  const session = readFileSync(file, "utf8");
+  assert.doesNotMatch(session, /3 passed|Modified README/);
+  const saved = session.trim().split("\n").map(JSON.parse);
+  const delivery = saved.find(e => e.customType === "pi-orchestrator.delivery").data;
+  assert.equal(delivery.status, "fallback");
+  assert.equal(delivery.approvedText, true);
+  assert.ok(delivery.metric.textDeltas > 0);
+  assert.equal(delivery.planner.calls, 1);
+});
+
 test("JSON streams an actual post-receipt reply by default and bills it once", t => {
   const {args, cwd, env} = modeFixture(t, "public-direct");
   const file = join(cwd, "session.jsonl");
@@ -1756,10 +1784,10 @@ test("RPC retains reviewed work after mid-reply failure without repeating the wr
   assert.equal(first.stopReason, "error");
   assert.deepEqual(first.content, []);
   assert.equal(readFileSync(sample, "utf8"), "OK");
-  assert.equal(publicText(events), "Unfinished work reply.");
+  assert.equal(publicText(events), "Verified the change");
   await command("prompt", {message: "/orchestrator audit"});
   assert.match(notice(events), /Accepted.*Draft discarded.*sample.txt/s);
-  assert.doesNotMatch(JSON.stringify(await command("get_messages")), /Unfinished work reply|PRIVATE_ERROR/);
+  assert.doesNotMatch(JSON.stringify(await command("get_messages")), /"Verified the change"|PRIVATE_ERROR/);
   const [,next] = await promptAndSettle("Did the change go through?");
   assert.equal(next.content[0].text, "The previous change was verified once.");
   assert.equal(modeReceipt(events).flatMap(d => d.operations).filter(op => op.tool === "write").length, 1);

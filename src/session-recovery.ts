@@ -47,6 +47,7 @@ export function readDelivery(entry: SessionEntry) {
       ![0, 1].includes(item.planner.calls) || !Number.isFinite(item.durationMs) || item.durationMs < 0 ||
       !["streamed", "single", "fallback", "interrupted"].includes(item.status)) return;
   const metric = item.metric;
+  if (item.approvedText !== undefined && (item.approvedText !== true || (metric && metric.stage !== "review"))) return;
   const deltas = metric?.textDeltas;
   if (item.planner.calls === 0 && (metric || item.planner.usage.totalTokens ||
       item.status === "streamed" || item.status === "single")) return;
@@ -55,7 +56,7 @@ export function readDelivery(entry: SessionEntry) {
       metric.totalTokens !== item.planner.usage.totalTokens ||
       typeof deltas !== "number" || !Number.isSafeInteger(deltas) || deltas < 0 ||
       (item.status === "streamed" && deltas < 2) || (item.status === "single" && deltas > 1) ||
-      (item.status === "fallback" && deltas !== 0) ||
+      (item.status === "fallback" && deltas !== 0 && !item.approvedText) ||
       (deltas > 0 && (metric.firstTextMs === undefined || !Number.isFinite(metric.firstTextMs) ||
         metric.firstTextMs < 0 || metric.firstTextMs > item.durationMs)) ||
       ![metric.durationMs, metric.contextWindow, metric.totalTokens, metric.input, metric.output, metric.cacheRead, metric.cacheWrite]
@@ -65,6 +66,7 @@ export function readDelivery(entry: SessionEntry) {
 
 export function includeDelivery(details: FinishedDetails, item: DeliveryRecord): FinishedDetails {
   if (details.delivery !== "pending" || item.planner.model !== details.totals.planner.model ||
+      (item.approvedText && details.status !== "accepted") ||
       (item.metric && item.metric.stage !== details.stage)) return details;
   const totals = cloneTotals(details.totals);
   totals.planner.calls += item.planner.calls;
@@ -119,7 +121,9 @@ export function replayResult(entries: readonly SessionEntry[], userEntryId: stri
         if (sent && sent.status !== "interrupted" && message.role === "assistant" && message.provider === ENTRY &&
             message.stopReason === "stop" && message.content.length === 1 && message.content[0].type === "text" &&
             message.content[0].text.trim()) {
-          return { content: [message.content[0]], details: includeDelivery(result.details, sent) };
+          const content = sent.approvedText && result.details.status === "accepted"
+            ? entry.message.content : [message.content[0]];
+          return { content, details: includeDelivery(result.details, sent) };
         }
         break;
       }

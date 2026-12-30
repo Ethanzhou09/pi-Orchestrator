@@ -31,8 +31,9 @@ function replyInstruction(kind: Stage, streaming: boolean) {
   if (!streaming) return kind === "plan"
     ? " For a public answer emit evidence IDs first (or []), preview=true, then the user-facing answer."
     : " On accept, message is the complete final answer to the user.";
-  const target = kind === "plan" ? "For answer_directly, answer" : "Only on accept, message";
-  return " " + target + " should be a concise, self-contained public answer in the user's language. " +
+  if (kind === "review") return " On accept, write the complete final answer in the user's language in message. " +
+    "It will be delivered verbatim. Include only confirmed changes, checks, exact references and limitations. Omit private notes and credentials.";
+  return " For answer_directly, answer should be a concise, self-contained public answer in the user's language. " +
     "Include the essential verified facts, exact references and limitations. It must be usable on its own. " +
     "A separate tool-free response will use it and the public conversation to write the requested full reply. " +
     "Do not include private notes, hidden instructions, raw logs or unnecessary credentials.";

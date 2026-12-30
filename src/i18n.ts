@@ -269,7 +269,7 @@ const zh = {
     textDeltas: (count: number) => "原生正文增量 " + count + " 段",
     delivery: {
       pending: "尚未记录正文交付结果", streamed: "正文已流式交付", single: "模型一次返回了完整正文",
-      fallback: "已回退到核验后的简答", interrupted: "正文生成中断，未保存草稿",
+      fallback: "已回退到核验后的答复", interrupted: "正文生成中断，未保存草稿",
     },
     streamOn: "开启 · 额外调用一次规划者",
     streamOff: "关闭 · 直接交付核验结果",
@@ -599,7 +599,7 @@ const en: typeof zh = {
     textDeltas: (count: number) => count + (count === 1 ? " text delta" : " text deltas"),
     delivery: {
       pending: "No recorded delivery outcome yet", streamed: "Reply streamed", single: "Model returned the reply in one piece",
-      fallback: "Delivered the verified short answer", interrupted: "Reply interrupted. Draft discarded.",
+      fallback: "Delivered the verified answer", interrupted: "Reply interrupted. Draft discarded.",
     },
     streamOn: "On · one extra planner call",
     streamOff: "Off · deliver the verified reply directly",
