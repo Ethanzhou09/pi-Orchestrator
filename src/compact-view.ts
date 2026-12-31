@@ -13,6 +13,7 @@ import {
   visibleWorkers,
 } from "./task-presentation.ts";
 import { fitMiddle, plain } from "./terminal-text.ts";
+import { renderStepSummaryLines } from "./steps-view.ts";
 import { formatLiveElapsed } from "./tui-chrome.ts";
 import type {
   Activity,
@@ -164,6 +165,12 @@ function liveRows(activity: Activity, layout: Layout) {
     if (command && !command.error) lines.push(operationRow(command, layout));
     if (last && last !== command && last !== file && (!lines.length || last.error))
       lines.push(operationRow(last, layout));
+    if (activity.steps?.length && lines.length < FOLDED_ROWS) {
+      const done = activity.steps.filter(s => s.status === "done" || s.status === "skipped").length;
+      const active = activity.steps.find(s => s.status === "in_progress");
+      const tail = active ? " · " + plain(active.title) : "";
+      lines.push(dotLine(layout, done === activity.steps.length ? "✓ " : "◐ ", done === activity.steps.length ? "success" : "accent", m.steps.counter(done, activity.steps.length) + tail, "muted"));
+    }
   }
   if (operation) {
     const count = batchProgress ? " · " + m.workflow.batchCount(batchProgress.completed, batchProgress.total) : "";
@@ -217,33 +224,48 @@ function finishedRows(details: FinishedDetails, layout: Layout) {
     return last ? [summary, row(last)] : [summary];
   }
   const last = operations.at(-1);
-  if (status === "answered" && !last) return [];
-  if (last && !file && !command && operations.length === 1 && !details.commandChecks?.length) return [row(last)];
+  if (status === "answered" && !last) {
+    return details.steps?.length ? renderStepSummaryLines(width, theme, details.steps, details.durationMs, m) : [];
+  }
   const lines: string[] = [];
-  if (file) lines.push(row(file));
-  if (command) lines.push(row(command));
-  if (status === "accepted" && delivery === "pending") {
-    const badge = " · " + m.ext.acceptedDelivering.replace(/^✓\s*/, "");
-    if (lines.length === 2 && visibleWidth(lines[0]) + visibleWidth(badge) <= width) {
-      lines[0] += theme.fg("dim", badge);
-      return lines;
+  if (last && !file && !command && operations.length === 1 && !details.commandChecks?.length) {
+    lines.push(row(last));
+  } else {
+    if (file) lines.push(row(file));
+    if (command) lines.push(row(command));
+    let badgeAdded = false;
+    if (status === "accepted" && delivery === "pending") {
+      const badge = " · " + m.ext.acceptedDelivering.replace(/^✓\s*/, "");
+      if (lines.length === 2 && visibleWidth(lines[0]) + visibleWidth(badge) <= width) {
+        lines[0] += theme.fg("dim", badge);
+        badgeAdded = true;
+      } else if (lines.length < 2) {
+        lines.push(dotLine(layout, "✓ ", "success", m.ext.acceptedDelivering.replace(/^✓\s*/, ""), "muted"));
+        badgeAdded = true;
+      }
     }
-    if (lines.length < 2) {
-      lines.push(dotLine(layout, "✓ ", "success", m.ext.acceptedDelivering.replace(/^✓\s*/, ""), "muted"));
-      return lines;
+    if (!badgeAdded && status === "accepted" && lines.length === 2) {
+      const accepted = " · " + m.ext.statusNames.accepted;
+      if (visibleWidth(lines[0]) + visibleWidth(accepted) <= width) lines[0] += theme.fg("success", accepted);
+    }
+    if (!lines.length || (status === "accepted" && lines.length < 2 && !badgeAdded)) {
+      if (status === "answered") {
+        const target = last?.target ? " · " + plain(last.target) : "";
+        const dur = details.durationMs !== undefined ? " · " + formatDuration(details.durationMs) : "";
+        lines.push(dotLine(layout, "✓ ", "success", w.toolCallsCount(operations.length), "text", target + dur, "dim"));
+      } else {
+        lines.push(theme.fg("success", "✓ ") + theme.fg("text", label(w.statusLabels[status].replace(/^✓\s*/, ""))));
+      }
     }
   }
-  if (status === "accepted" && lines.length === 2) {
-    const accepted = " · " + m.ext.statusNames.accepted;
-    if (visibleWidth(lines[0]) + visibleWidth(accepted) <= width) lines[0] += theme.fg("success", accepted);
+  if (details.steps?.length) {
+    lines.push(...renderStepSummaryLines(width, theme, details.steps, details.durationMs, m));
   }
-  if (!lines.length || (status === "accepted" && lines.length < 2)) {
-    if (status === "answered") {
-      const target = last?.target ? " · " + plain(last.target) : "";
-      const dur = details.durationMs !== undefined ? " · " + formatDuration(details.durationMs) : "";
-      lines.push(dotLine(layout, "✓ ", "success", w.toolCallsCount(operations.length), "text", target + dur, "dim"));
-    } else {
-      lines.push(theme.fg("success", "✓ ") + theme.fg("text", label(w.statusLabels[status].replace(/^✓\s*/, ""))));
+  if (details.fileChanges?.length && file) {
+    const stat = details.fileChanges.find(fc => plain(fc.path) === plain(file.target ?? ""));
+    if (stat && (stat.added > 0 || stat.removed > 0)) {
+      const badge = "  " + theme.fg("success", `+${stat.added}`) + " " + theme.fg("error", `-${stat.removed}`);
+      if (visibleWidth(lines[0]) + visibleWidth(badge) <= width) lines[0] += badge;
     }
   }
   return lines;

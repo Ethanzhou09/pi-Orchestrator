@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ImageContent, TextContent, ToolCall } from "@earendil-works/pi-ai";
+import { ChangeTracker } from "./change-tracker.ts";
 import type { Plan, Review } from "./contracts.ts";
 import type { CommandRequirement } from "./criteria.ts";
 import {
@@ -137,6 +138,7 @@ export type RecordedResult = {
 
 /** Owns the evidence, revision, and operation ledger so mutations and revision bumps stay atomic. */
 export class EvidenceLedger {
+  readonly changes = new ChangeTracker();
   readonly #startEvidenceId: number;
   #revision = 0;
   #entries: Evidence[] = [];
@@ -369,6 +371,9 @@ export class EvidenceLedger {
       }
     };
     const beforeFingerprint = mayMutate ? await captureFingerprint() : null;
+    if (WRITE_TOOLS.has(toolCall.name) && writeTarget) {
+      await this.changes.captureBefore(ctx.cwd, writeTarget, signal);
+    }
     const expectedBytes = toolCall.name === "write" && typeof toolCall.arguments.content === "string"
       ? digest(toolCall.arguments.content) : undefined;
     if (params.beforeDispatch) await params.beforeDispatch();
@@ -426,6 +431,11 @@ export class EvidenceLedger {
       acceptsImages, readTracker, visibleEvidenceIds, dedupMinChars,
     });
     if (mayMutate) result.record.action = true;
+    if (WRITE_TOOLS.has(toolCall.name) && !result.isError && writeTarget) {
+      const argsContent = typeof toolCall.arguments.content === "string" ? toolCall.arguments.content : undefined;
+      const editDiff = typeof host.outcome?.result.details?.diff === "string" ? host.outcome.result.details.diff : undefined;
+      await this.changes.recordAfter(ctx.cwd, writeTarget, argsContent, editDiff, signal);
+    }
     if (fileVersion && !result.isError) {
       result.record.fileVersion = fileVersion;
       if (expectedBytes) result.record.expectedBytes = expectedBytes;

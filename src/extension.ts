@@ -1,7 +1,9 @@
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { FileChangeRecord, FileChangeStat } from "./change-tracker.ts";
 import { chooseRoles, registerOrchestratorCommand } from "./commands.ts";
 import { taskSignal } from "./deadline.ts";
+import { openDiffReviewer, renderChangesWidget } from "./diff-view.ts";
 import { HostReplies } from "./host-replies.ts";
 import { setLocaleSetting, t } from "./i18n.ts";
 import { PlannerThread } from "./planner-thread.ts";
@@ -11,8 +13,9 @@ import {
 } from "./profile.ts";
 import { localProvider, type ModelLimits } from "./provider.ts";
 import { runTask, type ReplyHandoff } from "./run.ts";
-import { applyRecovery, cancellationEntry, cancellationRecord, replayResult, restoredPlannerHistory, startEntry } from "./session-recovery.ts";
+import { applyRecovery, cancellationEntry, cancellationRecord, latestTask, replayResult, restoredPlannerHistory, startEntry } from "./session-recovery.ts";
 import { branchTokens } from "./session-stats.ts";
+import { renderStepsWidget } from "./steps-view.ts";
 import { RUN_TOOL, type TaskSnapshot } from "./task-input.ts";
 import { resolveHostStreamOptionsForContext, RoleSessionPool } from "./transport.ts";
 import { modelPairLabels, tuiWorkingMessage, workingMessage, workflowCallView, workflowView, type WorkflowDetails } from "./workflow.ts";
@@ -33,7 +36,71 @@ export default function orchestrator(pi: ExtensionAPI) {
   let limits: ModelLimits = { contextWindow: 0, maxTokens: 0 };
   let lastConfig: Profile | undefined;
   let cachedCandidates: string[] = [];
+  let lastChanges: FileChangeRecord[] = [];
+  const STEPS_WIDGET = "orchestrator-steps";
+  const CHANGES_WIDGET = "orchestrator-changes";
   const replies = new HostReplies(pi, plannerThread, ctx => syncIdleStatus(ctx, lastConfig));
+
+  function updateStepsWidget(ctx: ExtensionContext, activity?: Activity) {
+    if (ctx.mode !== "tui" || typeof ctx.ui.setWidget !== "function") return;
+    if (!activity?.steps?.length) {
+      ctx.ui.setWidget(STEPS_WIDGET, undefined);
+      return;
+    }
+    const snapshot = activity;
+    ctx.ui.setWidget(STEPS_WIDGET, (_tui, theme) => ({
+      invalidate() {},
+      render(width) {
+        return renderStepsWidget(width, theme, snapshot);
+      },
+    }), { placement: "aboveEditor" });
+  }
+
+  function updateChangesWidget(ctx: ExtensionContext, stats?: readonly FileChangeStat[]) {
+    if (ctx.mode !== "tui" || typeof ctx.ui.setWidget !== "function") return;
+    if (!stats?.length) {
+      ctx.ui.setWidget(CHANGES_WIDGET, undefined);
+      return;
+    }
+    const snapshot = stats;
+    ctx.ui.setWidget(CHANGES_WIDGET, (_tui, theme) => ({
+      invalidate() {},
+      render(width) {
+        return renderChangesWidget(width, theme, snapshot);
+      },
+    }), { placement: "aboveEditor" });
+  }
+
+  function clearWidgets(ctx: ExtensionContext) {
+    updateStepsWidget(ctx, undefined);
+    updateChangesWidget(ctx, undefined);
+  }
+
+  async function openChangesReview(ctx: ExtensionContext) {
+    const m = t();
+    let records: FileChangeRecord[] = lastChanges;
+    if (!records.length && ctx.sessionManager?.getBranch) {
+      const latest = latestTask(ctx.sessionManager.getBranch());
+      if (latest?.kind === "finished" && latest.details.fileChanges?.length) {
+        records = latest.details.fileChanges;
+      }
+    }
+    if (!records.length) {
+      ctx.ui.notify(m.changes.empty, "info");
+      return;
+    }
+    if (ctx.mode === "tui") {
+      await openDiffReviewer(ctx, records);
+      return;
+    }
+    const summary = records.map(r => `${r.path} (+${r.added} -${r.removed})`).join("\n");
+    ctx.ui.notify(`${m.changes.summary(records.length)}\n${summary}`, "info");
+  }
+
+  pi.registerShortcut("alt+r", {
+    description: t().changes.reviewHint,
+    handler: ctx => openChangesReview(ctx),
+  });
 
   for (const role of ["planner", "executor"] as const) {
     pi.registerFlag("orchestrator-" + role, { type: "string", description: "Use provider/model for the " + role + " in this process" });
@@ -152,9 +219,11 @@ export default function orchestrator(pi: ExtensionAPI) {
   }
 
   pi.on("session_compact", event => plannerThread.invalidate(event.reason ?? "manual"));
-  pi.on("session_tree", () => {
+  pi.on("session_tree", (_, ctx) => {
     replies.abort();
     plannerThread.invalidate("branch");
+    lastChanges = [];
+    clearWidgets(ctx);
   });
   pi.on("session_start", async (event, ctx) => {
     if (event.reason === "resume" || event.reason === "reload") plannerThread.invalidate("restore");
@@ -197,6 +266,8 @@ export default function orchestrator(pi: ExtensionAPI) {
     activate(chosen);
     if (!chosen) {
       if (plannerThread.isActive) plannerThread.invalidate("model");
+      lastChanges = [];
+      clearWidgets(ctx);
       syncIdleStatus(ctx);
       return;
     }
@@ -217,9 +288,11 @@ export default function orchestrator(pi: ExtensionAPI) {
     }
     return { action: "continue" };
   });
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (_, ctx) => {
     active?.abort();
     currentActivity = undefined;
+    lastChanges = [];
+    clearWidgets(ctx);
     pending.clear();
     replies.shutdown();
     roleSessions.cleanup();
@@ -249,6 +322,7 @@ export default function orchestrator(pi: ExtensionAPI) {
       .filter(name => pi.getFlag(name)).map(name => "--" + name),
     getCachedCandidates: () => cachedCandidates,
     setCachedCandidates: names => { cachedCandidates = names; },
+    openDiff: openChangesReview,
   });
 
   const runParameters = Type.Object({ runId: Type.String() });
@@ -280,6 +354,8 @@ export default function orchestrator(pi: ExtensionAPI) {
       const readOnlyTools = new Set(pi.getAllTools().filter(tool => tool.annotations?.readOnlyHint === true).map(tool => tool.name));
       const interrupt = new AbortController();
       active = interrupt;
+      lastChanges = [];
+      clearWidgets(ctx);
       const deadlineAt = config.deadlineSeconds > 0 ? Date.now() + config.deadlineSeconds * 1000 : undefined;
       const signal = taskSignal(interrupt.signal, config.deadlineSeconds, hostSignal);
       try {
@@ -308,12 +384,15 @@ export default function orchestrator(pi: ExtensionAPI) {
             lastWorking = nextWorking;
             const publicOutput = activity.answerPreview ?? activity.toolProgress?.output;
             const text = publicOutput ? nextWorking + "\n" + publicOutput : nextWorking;
+            updateStepsWidget(ctx, activity);
+            if (activity.fileChanges?.length) updateChangesWidget(ctx, activity.fileChanges);
             update?.({ content: [{ type: "text", text }], details: activity });
           },
           readOnlyTools,
           {
             hostStreamOptions, deadlineAt,
             onReplyReady: reply => { handoff = reply; },
+            onFileChanges: records => { lastChanges = records; },
             resolveSessionId: (role, model) => roleSessions.sessionIdFor(role, model, hostSessionId),
             plannerThread,
             hostSessionId,
@@ -340,6 +419,8 @@ export default function orchestrator(pi: ExtensionAPI) {
       } finally {
         active = undefined;
         currentActivity = undefined;
+        updateStepsWidget(ctx, undefined);
+        updateChangesWidget(ctx, lastChanges);
         ctx.ui.setWorkingMessage();
         syncIdleStatus(ctx, lastConfig);
       }

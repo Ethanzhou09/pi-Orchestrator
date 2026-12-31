@@ -261,6 +261,7 @@ export async function runStage(runtime: StageRuntime, stage: Stage) {
   const tools = new StageTools({
     ctx, signal, config, ledger, nodeIndex: () => runtime.events.nodeIndex,
     workerId: runtime.workerId, delegate: runtime.delegate, stageFile: runtime.stageFile,
+    onSteps: runtime.onSteps, askUser: runtime.askUser,
     planReads, fileReads: runtime.fileReads,
     publish: activity => runtime.events.publish(runtime.workerId ? {...activity, workerId: runtime.workerId} : activity),
     recordReads: count => { if (role === "planner") runtime.events.recordReads(count); },

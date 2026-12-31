@@ -1,5 +1,7 @@
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import type { Plan } from "./contracts.ts";
+import { promptUserQuestions } from "./ask-user.ts";
+import type { FileChangeRecord } from "./change-tracker.ts";
+import type { AskQuestion, Plan } from "./contracts.ts";
 import { appendControlExchange } from "./context.ts";
 import { delegation as createDelegate } from "./delegation.ts";
 import { diagnosticText, displayText } from "./diagnostics.ts";
@@ -34,6 +36,7 @@ export type RunTaskOptions = Pick<StageRuntime, "hostStreamOptions" | "resolveSe
   restoreHistory?: () => TaskSnapshot["history"];
   deadlineAt?: number;
   onReplyReady?: (reply: ReplyHandoff) => void;
+  onFileChanges?: (records: FileChangeRecord[]) => void;
   onCancelled?: (stage: Stage, operations: readonly Operation[]) => void;
 };
 
@@ -156,6 +159,17 @@ async function executePlan(runtime: StageRuntime, events: TaskProgress, planner:
   }
 }
 
+function createUserPrompter(ctx: ExtensionToolContext, signal: AbortSignal, events: TaskProgress, deadlineAt?: number) {
+  return async (questions: AskQuestion[]) => {
+    events.waitForInput(Date.now());
+    try {
+      return await promptUserQuestions(ctx, questions, signal, deadlineAt);
+    } finally {
+      events.clock.resume();
+    }
+  };
+}
+
 export async function runTask(
   ctx: ExtensionToolContext,
   profile: Profile,
@@ -200,6 +214,7 @@ export async function runTask(
       options.onReplyReady({ stage: events.stage === "review" ? "review" : "plan", reads: reads.concat(runtime?.verifiedFiles ?? []), remember, clock: events.clock });
     } else remember?.(text);
     savedOrDeferred = !!remember;
+    options.onFileChanges?.(events.ledger.changes.records());
     return receipt;
   }
 
@@ -225,6 +240,8 @@ export async function runTask(
       ctx, profile, snapshot, signal, readOnlyTools, fileReads, progress, events, ledger: events.ledger,
       hostStreamOptions: options.hostStreamOptions, resolveSessionId: options.resolveSessionId,
       plannerHistory: preparedTurn && !preparedTurn.continued ? options.restoreHistory?.() : undefined,
+      onSteps: (steps, focus) => events.setSteps(steps, focus),
+      askUser: ctx.hasUI && ctx.mode !== "print" ? createUserPrompter(ctx, signal, events, options.deadlineAt) : undefined,
     };
     if (config.adaptive) {
       runtime.delegate = createDelegate(runtime);

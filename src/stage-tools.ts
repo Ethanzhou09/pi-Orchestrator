@@ -1,5 +1,6 @@
-import type { AssistantMessage, Message, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
-import { collectTool, delegateTool, stageFileTool } from "./contracts.ts";
+import { validateToolArguments, type AssistantMessage, type Message, type ToolCall, type ToolResultMessage } from "@earendil-works/pi-ai";
+import type { AskUserResponse } from "./ask-user.ts";
+import { askUserTool, collectTool, delegateTool, stageFileTool, updateStepsTool, type AskQuestion, type TaskStep } from "./contracts.ts";
 import { ReadLoopTracker, type EvidenceLedger, type RecordedResult } from "./evidence.ts";
 import { capturePlanReadVersions, hashText, type PlanReadRecord } from "./planner-thread.ts";
 import type { StageConfig } from "./stage-config.ts";
@@ -18,6 +19,8 @@ export type LocalTools = {
   workerId?: string;
   delegate?: Delegate;
   stageFile?: (call: ToolCall) => string;
+  onSteps?: (steps: TaskStep[], focus?: string) => void;
+  askUser?: (questions: AskQuestion[]) => Promise<AskUserResponse>;
 };
 type Setup = Pick<DispatchOptions, "ctx" | "signal"> & LocalTools & {
   config: StageConfig;
@@ -195,11 +198,21 @@ export class StageTools {
       }
       return {exchange};
     }
+    const mixedAsk = batch.some(call => call.name === askUserTool.name) &&
+      batch.some(call => call.name !== askUserTool.name && call.name !== updateStepsTool.name);
+    if (mixedAsk) {
+      const message = "Call ask_user alone (or with update_steps). No tools ran.";
+      exchange.issue = { name: askUserTool.name, message };
+      for (const item of batch) exchange.messages.push(toolResult(item, [{ type: "text", text: message }], true));
+      return { exchange };
+    }
     if (batch.some(call => call.name === delegateTool.name)) {
       if (config.kind === "plan" && !config.adaptive) this.#attemptedAction = true;
       return this.#delegate(batch, exchange, options.closeStage, options.guardReplay);
     }
     const delivered: [string, Message][] = [];
+    let onlyMeta = batch.length > 0;
+    let askAnswered = false;
     for (let i = 0; i < batch.length;) {
       signal.throwIfAborted();
       const start = i;
@@ -210,6 +223,22 @@ export class StageTools {
         if (malformed) throw new Error("This batch contained invalid arguments. No tools ran. Submit complete calls.");
         if (this.#completion.has(call.name)) return { completed: await options.complete(call) };
         if (options.closeStage) throw new Error("Conclude this stage with " + choices + ".");
+        if (call.name === updateStepsTool.name) {
+          const parsed = validateToolArguments(updateStepsTool, call);
+          this.#setup.onSteps?.(parsed.steps, parsed.focus);
+          exchange.messages.push(toolResult(call, [{ type: "text", text: "OK" }]));
+          continue;
+        }
+        if (call.name === askUserTool.name) {
+          if (!this.#setup.askUser) throw new Error("Interactive user prompts are unavailable in this mode.");
+          const parsed = validateToolArguments(askUserTool, call);
+          const response = await this.#setup.askUser(parsed.questions);
+          signal.throwIfAborted();
+          if (response.status === "answered") askAnswered = true;
+          exchange.messages.push(toolResult(call, [{ type: "text", text: JSON.stringify(response) }]));
+          continue;
+        }
+        onlyMeta = false;
         if (call.name === stageFileTool.name && config.worker === "patch" && this.#setup.stageFile) {
           exchange.messages.push(toolResult(call, [{type: "text", text: this.#setup.stageFile(call)}]));
           continue;
@@ -242,6 +271,8 @@ export class StageTools {
     if (!exchange.issue && batch.every(call => call.name === stageFileTool.name)) {
       exchange.localKey = hashText(JSON.stringify([batch.map(call => call.arguments),
         exchange.messages.slice(1).map(m => m.content)]));
+    } else if (!exchange.issue && onlyMeta && !askAnswered) {
+      exchange.localKey = hashText(JSON.stringify(batch.map(call => [call.name, call.arguments])));
     }
     // A read-only batch goes straight to the next request, whose waiting snapshot
     // already carries the settled ledger before any provider I/O. Publish write

@@ -88,6 +88,12 @@ When you approve, the extension rechecks files the Planner read. Changed files, 
 
 Use `/orchestrator stats` to see approval decisions and total waiting time on the current conversation branch. Approval and review outcomes are counted separately. An approved task can still fail review.
 
+### Dynamic progress, file change review, and interactive prompts
+
+- **Live step checklist (`update_steps`)**: On multi-step tasks, the Planner maintains a live checklist rendered as a rounded card above the Pi editor (`Worked 12s · ◐ 2/4 steps`) and preserved inside the task receipt (`Ctrl+O`).
+- **Changed-files bar & diff reviewer (`Alt+R` / `/orchestrator diff`)**: File writes and edits automatically track net `+added -removed` line stats, shown above the editor and inside expanded receipts. Press `Alt+R` or run `/orchestrator diff` to browse color-coded unified diffs (`←→/Tab` switch files, `↑↓/jk` scroll, `Esc/q` close).
+- **Clarification cards (`ask_user`)**: In interactive TUI/RPC sessions, the Planner can ask 1–4 concise single- or multi-select questions (with optional custom input and recommended badges) before proceeding. In print or non-UI mode the tool is hidden.
+
 ### Assigning work
 
 The Planner chooses how many workers to use, including zero. All independent assignments in a validated batch start together. The extension sets no worker limit. Each worker has a separate context and temporary session and cannot start other workers. Pi's native read scheduling is unchanged. Provider rate limits still apply, and more workers may increase usage.

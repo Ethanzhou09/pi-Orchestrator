@@ -1,3 +1,4 @@
+import { stepStatuses } from "./contracts.ts";
 import { criterionIdMatches } from "./criteria.ts";
 import { commandStates } from "./evidence-checks.ts";
 import type { Role } from "./profile.ts";
@@ -84,9 +85,14 @@ export function usableReceipt(details: FinishedDetails): boolean {
     const req = ctx.request;
     if (req !== undefined && ![req?.input, req?.output, req?.cacheRead].every(nonnegative)) return false;
   }
-  const { operations, timeline, callMetrics, criteria, checks, failureReason } = details;
+  const { operations, timeline, callMetrics, criteria, checks, failureReason, steps, fileChanges } = details;
   if (failureReason !== undefined && typeof failureReason !== "string") return false;
-  return (operations == null || (Array.isArray(operations) && operations.every(op => typeof op?.tool === "string" && validWorker(op.workerId, details)
+  const validSteps = steps == null || (Array.isArray(steps) && steps.length <= 12 &&
+    steps.every(step => step && typeof step.title === "string" && stepStatuses.includes(step.status)));
+  const validFileChanges = fileChanges == null || (Array.isArray(fileChanges) && fileChanges.length <= 256 &&
+    fileChanges.every(fc => fc && typeof fc.path === "string" && nonnegative(fc.added) && nonnegative(fc.removed) &&
+      (fc.created === undefined || fc.created === true)));
+  return validSteps && validFileChanges && (operations == null || (Array.isArray(operations) && operations.every(op => typeof op?.tool === "string" && validWorker(op.workerId, details)
     && (op.state === undefined || op.state === "interrupted") && (op.error === undefined || typeof op.error === "boolean")
     && (op.workspaceEffect === undefined || ["write", "changed", "unknown"].includes(op.workspaceEffect))
     && (op.id == null || typeof op.id === "string") && (op.exitCode == null || Number.isInteger(op.exitCode))

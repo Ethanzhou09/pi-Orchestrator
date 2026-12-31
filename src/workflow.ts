@@ -6,6 +6,7 @@ import { commandLabel, diagnosticText } from "./diagnostics.ts";
 import { formatDuration, formatTokens, shortModelId } from "./format.ts";
 import { isShellTool } from "./host-tools.ts";
 import { resolveLanguage, t } from "./i18n.ts";
+import { renderStepSummaryLines } from "./steps-view.ts";
 import { commandCheckLines, deliveryLine } from "./task-audit.ts";
 import { completedFile, FOLDED_ROWS } from "./task-presentation.ts";
 import { fitMiddle, plain } from "./terminal-text.ts";
@@ -59,6 +60,7 @@ function operationSuffix(activity: Activity, m: ReturnType<typeof t>) {
 }
 
 export function workingMessage(activity: Activity, m = t()): string {
+  if (activity.inputWaitingStartedAt !== undefined) return m.ask.waiting + elapsedSuffix(activity.inputWaitingStartedAt);
   if (activity.approvalStartedAt !== undefined) return m.mode.waiting + elapsedSuffix(activity.approvalStartedAt);
   const {workerId, workers} = activity;
   const label = activity.route === "direct" ? m.workflow.routes.direct : m.workflow.working[activity.stage];
@@ -76,7 +78,7 @@ export function workingMessage(activity: Activity, m = t()): string {
 export function tuiWorkingMessage(activity: Activity, m = t()): string {
   const { workerBatch, modelState, operation, stage } = activity;
   const w = m.workflow;
-  if (activity.approvalStartedAt !== undefined || activity.recovery || activity.retrying) return workingMessage(activity, m);
+  if (activity.inputWaitingStartedAt !== undefined || activity.approvalStartedAt !== undefined || activity.recovery || activity.retrying) return workingMessage(activity, m);
   if (operation) return stage === "plan" ? w.runningTool : w.working[stage];
   if (workerBatch && (!modelState || modelState.tool === "collect_workers")) {
     if (workerBatch.finished < workerBatch.rows.length) return w.runningWorkers;
@@ -524,7 +526,7 @@ function renderLiveActivity(
   if (details.recentOutput && last?.id === details.recentOutput.id) {
     renderStreamingPreview(details.recentOutput.output, true, width, theme, lines, true);
   }
-  if (details.approvalStartedAt !== undefined) {
+  if (details.inputWaitingStartedAt !== undefined || details.approvalStartedAt !== undefined) {
     pushWrapped(theme.fg("accent", "    ⋯ " + workingMessage(details, m)));
   } else if (details.recovery) {
     pushWrapped(theme.fg("warning", "    ↻ " + m.workflow.resume[details.recovery]));
@@ -646,12 +648,24 @@ function expandedRows(
     for (const op of details.operations) {
       if (completedFile(op)) written.add(plain(op.target));
     }
-    const hasOutcomes = Boolean(details.failureReason || written.size || details.criteria?.length || details.commandChecks?.length);
+    const hasOutcomes = Boolean(details.failureReason || written.size || details.steps?.length || details.criteria?.length || details.commandChecks?.length);
     const hasTelemetry = Boolean(details.totals || details.historyChange || details.contexts || details.sessionTokens !== undefined);
     if (hasOutcomes) {
       lines.push(rule(theme, innerWidth));
       if (details.failureReason) pushWrapped(theme.fg("warning", "! " + diagnosticText(details.failureReason, 480)));
-      if (written.size) pushWrapped(theme.fg("muted", styleBold(theme, m.workflow.files)) + theme.fg("dim", " · ") + theme.fg("text", [...written].join(", ")));
+      if (written.size) {
+        const statsByPath = new Map((details.fileChanges ?? []).map(fc => [plain(fc.path), fc]));
+        const renderedFiles = [...written].map(file => {
+          const stat = statsByPath.get(file);
+          if (!stat || (!stat.added && !stat.removed)) return theme.fg("text", file);
+          const badge = " " + theme.fg("success", `+${stat.added}`) + " " + theme.fg("error", `-${stat.removed}`);
+          return theme.fg("text", file) + badge;
+        });
+        pushWrapped(theme.fg("muted", styleBold(theme, m.workflow.files)) + theme.fg("dim", " · ") + renderedFiles.join(theme.fg("dim", ", ")));
+      }
+      if (details.steps?.length) {
+        for (const row of renderStepSummaryLines(innerWidth, theme, details.steps, details.durationMs, m)) lines.push(row);
+      }
       renderCriteriaMatrix(details, theme, m, pushWrapped);
       renderCommandChecks(details, theme, m, pushWrapped);
     }
@@ -678,6 +692,9 @@ function expandedRows(
       if (completedFile(op)) written.add(plain(op.target));
     }
     if (written.size) pushWrapped(theme.fg("muted", m.workflow.files + " · " + [...written].join(", ")));
+    if (details.steps?.length) {
+      for (const row of renderStepSummaryLines(innerWidth, theme, details.steps, Math.max(0, Date.now() - details.startedAt), m)) lines.push(row);
+    }
     for (const line of contextLines(details, m)) pushWrapped(theme.fg("dim", "  " + line));
     renderLiveActivity(details, innerWidth, theme, m, lines);
   }

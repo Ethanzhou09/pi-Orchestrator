@@ -90,3 +90,26 @@ export function formatLiveElapsed(ms: number): string {
   if (hours > 0) return `${hours}h ${minutes}m ${seconds}s`;
   return `${minutes}m ${seconds}s`;
 }
+
+/** Wrap lines in a subtle Unicode rounded box when terminal width allows. */
+export function renderCard(
+  bodyLines: readonly string[],
+  width: number,
+  theme: TuiTheme,
+  options: { borderColor?: ThemeColor; padX?: number } = {},
+): string[] {
+  const safeWidth = Math.max(1, width);
+  if (safeWidth < 20) {
+    return bodyLines.map(line => truncateToWidth(line, safeWidth, "…"));
+  }
+  const color = options.borderColor ?? "borderMuted";
+  const padX = Math.max(0, Math.min(options.padX ?? 1, Math.floor((safeWidth - 6) / 2)));
+  const inner = Math.max(1, safeWidth - 2 - padX * 2);
+  const padStr = " ".repeat(padX);
+  const left = theme.fg(color, "│") + padStr;
+  const right = padStr + theme.fg(color, "│");
+  const top = theme.fg(color, "╭" + "─".repeat(safeWidth - 2) + "╮");
+  const bottom = theme.fg(color, "╰" + "─".repeat(safeWidth - 2) + "╯");
+  const middle = bodyLines.map(line => left + padToWidth(line, inner) + right);
+  return [top, ...middle, bottom];
+}

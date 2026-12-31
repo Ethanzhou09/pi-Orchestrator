@@ -1,7 +1,8 @@
 import type { AssistantMessageDiagnostic } from "@earendil-works/pi-ai";
 import type { ReductionReason } from "./context.ts";
 import type { HistoryChange } from "./planner-thread.ts";
-import type { Assignment, Review, Stage, TaskStatus } from "./contracts.ts";
+import type { Assignment, Review, Stage, TaskStatus, TaskStep } from "./contracts.ts";
+import type { FileChangeStat } from "./change-tracker.ts";
 import { diagnosticText } from "./diagnostics.ts";
 import type { CommandCheck } from "./evidence-checks.ts";
 import { sliceText } from "./format.ts";
@@ -142,6 +143,10 @@ export type Activity = ContextStatus & {
   status: "running";
   executionMode?: ExecutionMode;
   approvalStartedAt?: number;
+  inputWaitingStartedAt?: number;
+  focus?: string;
+  steps?: readonly TaskStep[];
+  fileChanges?: readonly FileChangeStat[];
   stage: Stage;
   timeline: Milestone[];
   /** Headless updates can abbreviate repeated messages/criteria after the complete stage transition. */
@@ -172,7 +177,7 @@ export type Activity = ContextStatus & {
   streamingPreview?: string;
 };
 
-export type LiveActivity = Pick<Activity, "workerId" | "operation" | "operationDetail" | "operationStartedAt" | "batchProgress" | "modelState" | "answerPreview" | "toolProgress" | "retrying" | "recovery" | "summarizing" | "streamingPreview" | "approvalStartedAt">;
+export type LiveActivity = Pick<Activity, "workerId" | "operation" | "operationDetail" | "operationStartedAt" | "batchProgress" | "modelState" | "answerPreview" | "toolProgress" | "retrying" | "recovery" | "summarizing" | "streamingPreview" | "approvalStartedAt" | "inputWaitingStartedAt">;
 
 export type FinishedDetails = ContextStatus & {
   route?: Route;
@@ -191,6 +196,8 @@ export type FinishedDetails = ContextStatus & {
   startedAt: number;
   durationMs: number;
   criteria?: string[];
+  steps?: TaskStep[];
+  fileChanges?: FileChangeStat[];
   checks?: Review["checks"];
   /** Display-only snapshot of host-confirmed checks at the end of this task. */
   commandChecks?: CommandCheck[];

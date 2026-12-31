@@ -74,13 +74,14 @@ export async function chooseRoles(
   return { roles, restoreLocale: () => setLocaleSetting(prevLocale) };
 }
 
-const standaloneCommands = new Set(["status", "audit", "stats", "swap", "help"]);
+const standaloneCommands = new Set(["status", "audit", "stats", "swap", "help", "diff"]);
 
 export function getOrchestratorCompletions(argumentPrefix: string, cachedCandidates: string[]) {
   const m = t();
   const subcommands = [
     { value: "status", label: "status", description: m.ext.autocomplete.status },
     { value: "audit", label: "audit", description: m.ext.autocomplete.audit },
+    { value: "diff", label: "diff", description: m.ext.autocomplete.diff },
     { value: "stats", label: "stats", description: m.ext.autocomplete.stats },
     { value: "swap", label: "swap", description: m.ext.autocomplete.swap },
     { value: "config ", label: "config", description: m.ext.autocomplete.config },
@@ -151,6 +152,7 @@ export type OrchestratorCommandDeps = {
   getRoleOverrides: () => string[];
   getCachedCandidates: () => string[];
   setCachedCandidates: (names: string[]) => void;
+  openDiff?: (ctx: ExtensionContext) => Promise<void> | void;
 };
 
 function languageNotice(saved?: LocaleSetting) {
@@ -173,7 +175,7 @@ function helpText(m = t()) {
   return [
     "/orchestrator · " + m.picker.blockedMessage,
     "/orchestrator <provider/model> <provider/model> · " + m.picker.plannerRole + " → " + m.picker.executorRole,
-    ...(["status", "audit", "stats", "pairs", "swap", "config"] as const).map(name =>
+    ...(["status", "audit", "diff", "stats", "pairs", "swap", "config"] as const).map(name =>
       "/orchestrator " + (name === "pairs" ? "stats pairs" : name) + " · " + labels[name]),
     m.ext.configUsage,
     "stream on · " + m.ext.streamOn,
@@ -408,6 +410,10 @@ export function registerOrchestratorCommand(pi: ExtensionAPI, deps: Orchestrator
           return ctx.ui.notify(helpText(), "info");
         }
         if (tokens[0] === "status") return await handleStatus(ctx, deps);
+        if (tokens[0] === "diff") {
+          if (deps.openDiff) return await deps.openDiff(ctx);
+          return ctx.ui.notify(t().changes.empty, "info");
+        }
         if (tokens[0] === "stats") {
           if (ctx.mode === "tui") return await openTuiInspector(ctx, deps, "stats");
           return ctx.ui.notify(branchStatsText(ctx.sessionManager.getBranch()), "info");

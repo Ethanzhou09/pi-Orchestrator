@@ -72,7 +72,40 @@ export const stageFileTool = {
   description: "Set a private file draft. Omit content to inspect the draft. Read existing originals before replacing. Only the host publishes after all workers finish.",
   parameters: Type.Object({path: text, content: Type.Optional(Type.String())}),
 };
-export const controlToolNames = new Set([answerTool.name, planTool.name, reportTool.name, reviewTool.name, delegateTool.name, collectTool.name, stageFileTool.name]);
+export const stepStatuses = ["pending", "in_progress", "done", "skipped", "failed"] as const;
+export type StepStatus = typeof stepStatuses[number];
+export const updateStepsTool = {
+  name: "update_steps",
+  description: "Update the live task checklist shown to the user (3–8 concise imperative steps for multi-step work; skip for simple replies). Send the full list each time. May be batched with other tools.",
+  parameters: Type.Object({
+    focus: Type.Optional(Type.String({minLength: 1, maxLength: 120, description: "Optional concise live activity summary."})),
+    steps: Type.Array(Type.Object({
+      title: Type.String({minLength: 1, maxLength: 120}),
+      status: Type.Union(stepStatuses.map(s => Type.Literal(s))),
+    }), {minItems: 1, maxItems: 12}),
+  }),
+};
+export type TaskStep = { title: string; status: StepStatus };
+
+export const askUserTool = {
+  name: "ask_user",
+  description: "Ask the user 1–4 concise multiple-choice clarification questions and wait for answers. Use only when requirements are genuinely ambiguous; do not use for trivial questions or final approvals. Call alone (or with update_steps).",
+  parameters: Type.Object({
+    questions: Type.Array(Type.Object({
+      question: Type.String({minLength: 1, maxLength: 400}),
+      options: Type.Array(Type.String({minLength: 1, maxLength: 160}), {minItems: 2, maxItems: 6}),
+      multiSelect: Type.Optional(Type.Boolean()),
+    }), {minItems: 1, maxItems: 4}),
+  }),
+};
+export type AskQuestion = Static<typeof askUserTool.parameters>["questions"][number];
+export type AskUserParams = Static<typeof askUserTool.parameters>;
+
+export const controlToolNames = new Set([
+  answerTool.name, planTool.name, reportTool.name, reviewTool.name,
+  delegateTool.name, collectTool.name, stageFileTool.name,
+  updateStepsTool.name, askUserTool.name,
+]);
 export type Plan = Static<typeof planTool.parameters>;
 export type DirectAnswer = Static<typeof answerTool.parameters>;
 export type WorkReport = Static<typeof reportTool.parameters>;

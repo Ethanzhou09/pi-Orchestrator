@@ -1,5 +1,6 @@
+import type { TaskStep } from "./contracts.ts";
 import type { CommandRequirement } from "./criteria.ts";
-import { displayText } from "./diagnostics.ts";
+import { diagnosticText, displayText } from "./diagnostics.ts";
 import { EvidenceLedger } from "./evidence.ts";
 import type { Approval } from "./plan-approval.ts";
 import type { PreparedPlanTurn } from "./planner-thread.ts";
@@ -42,6 +43,8 @@ export class TaskProgress {
   #historyChange?: ContextStatus["historyChange"];
   #continued?: boolean;
   #lastSettled?: string;
+  #steps?: TaskStep[];
+  #focus?: string;
   stage: Stage = "plan";
   route?: Route;
   workers?: WorkerCounts;
@@ -154,6 +157,7 @@ export class TaskProgress {
     const operations = this.ledger.operationsSnapshot(local ? undefined : LIVE_OPERATION_LIMIT);
     const operationOffset = this.ledger.operations.length - operations.length;
     const criteria = this.#preview?.criteria ?? this.criteria;
+    const fileChanges = this.ledger.changes.stats();
     const { recentOutput } = this.ledger;
     onActivity({
       status: "running", executionMode: profile.executionMode ?? "auto", stage: this.stage,
@@ -168,9 +172,27 @@ export class TaskProgress {
       ...(local && this.#batch ? {workerBatch: this.#batch.snapshot()} : {}),
       startedAt: this.#startedAt, totals: cloneTotals(this.totals),
       criteria: criteria ? [...criteria] : undefined,
+      ...(this.#steps?.length ? { steps: this.#steps.map(s => ({ ...s })) } : {}),
+      ...(this.#focus ? { focus: this.#focus } : {}),
+      ...(fileChanges.length ? { fileChanges } : {}),
       repairRound: this.repairRound, currentBudget: this.#budget,
       ...this.#contextStatus(), ...this.#dispatchState(),
     });
+  }
+
+  setSteps(steps: readonly TaskStep[], focus?: string) {
+    this.#steps = steps.slice(0, 12).map(step => ({
+      title: diagnosticText(step.title, 120),
+      status: step.status,
+    }));
+    this.#focus = focus?.trim() ? diagnosticText(focus.trim(), 120) : undefined;
+    this.clock.activity();
+    this.#render();
+  }
+
+  waitForInput(startedAt: number) {
+    this.publish({ inputWaitingStartedAt: startedAt });
+    this.clock.pause();
   }
 
   publish = (activity: LiveActivity = {}) => {
@@ -221,8 +243,8 @@ export class TaskProgress {
   heartbeat(signal: AbortSignal) {
     const timer = setInterval(() => {
       const live = this.#main;
-      const since = live.approvalStartedAt ?? live.modelState?.startedAt ?? live.operationStartedAt;
-      if (!signal.aborted && (this.#batch || live.retrying?.retryAt || (since !== undefined && Date.now() - since >= 3000))) this.#render();
+      const since = live.approvalStartedAt ?? live.inputWaitingStartedAt ?? live.modelState?.startedAt ?? live.operationStartedAt;
+      if (!signal.aborted && (this.#batch || this.#steps?.length || live.retrying?.retryAt || (since !== undefined && Date.now() - since >= 3000))) this.#render();
     }, 2000);
     const stop = () => clearInterval(timer);
     // Keep timed headless runs alive when only AbortSignal.timeout() remains.
@@ -245,6 +267,7 @@ export class TaskProgress {
       modelState: { phase: "generating", startedAt: this.#main.modelState?.startedAt ?? Date.now() },
       streamingPreview: capStreamPreview(displayText(text)),
     });
+    const fileChanges = this.ledger.changes.stats();
     const details: FinishedDetails = {
       status, executionMode: profile.executionMode ?? "auto",
       ...(this.approval ? { approval: this.approval } : {}),
@@ -253,6 +276,8 @@ export class TaskProgress {
       operations: [...this.ledger.operations], nodeOperationCounts: [...this.ledger.nodeOperationCountsSnapshot()],
       startedAt: this.#startedAt, durationMs: Math.max(0, Date.now() - this.#startedAt),
       criteria: this.criteria,
+      ...(this.#steps?.length ? { steps: this.#steps.map(s => ({ ...s })) } : {}),
+      ...(fileChanges.length ? { fileChanges } : {}),
       ...(this.bindings.length ? { commandChecks: this.ledger.commandChecks(this.bindings) } : {}),
       repairRounds: this.repairRound,
       ...(this.#reduced ? { contextReduced: true } : {}),
