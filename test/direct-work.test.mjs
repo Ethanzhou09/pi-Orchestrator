@@ -508,3 +508,57 @@ test("a successful live edit is checked against the changed file without requiri
   assert.equal(r.details.totals.executor.calls, 0);
   assert.match(r.content[0].text, /edit a.*E1/);
 });
+
+test("prior custom read-only tool outputs remain usable when a later custom action triggers an uncertain scan", async t => {
+  const f = unscannable(t, {
+    prompt: "Find recent AI news",
+    names: ["read", "write", "bash", "web_search", "fetch_content", "memory_search", "memory_add"],
+    readOnlyTools: new Set(["web_search", "fetch_content", "memory_search"]),
+    planner: [
+      [
+        call("web_search", { query: "AI news" }),
+        call("fetch_content", { url: "https://example.com" }),
+        call("web_search", { query: "AI news 2" }),
+        call("memory_search", { query: "past notes" }),
+      ],
+      call("memory_add", { note: "fetch blocked" }),
+      answer(["E1", "E3", "E4", "E5"], "Here are the latest AI updates."),
+    ],
+    execute: (name, args) =>
+      name === "fetch_content"
+        ? outcome(name, args, "Blocked internal address 198.18.0.0/15", undefined, true)
+        : outcome(name, args, "OK"),
+  });
+  const r = await f.run();
+  assert.equal(r.details.status, "accepted", r.content[0].text);
+  assert.equal(r.content[0].text, "Here are the latest AI updates.");
+  assert.deepEqual(r.details.checks, [{ criterion: "C1", evidence: ["E5"] }]);
+});
+
+test("answer_directly reports flat evidence hints instead of finish_review checks on invalid or failed IDs", async t => {
+  const f = unscannable(t, {
+    prompt: "Find recent AI news",
+    names: ["read", "write", "bash", "web_search", "fetch_content", "memory_search", "memory_add"],
+    readOnlyTools: new Set(["web_search", "fetch_content", "memory_search"]),
+    planner: [
+      [
+        call("web_search", { query: "AI news" }),
+        call("fetch_content", { url: "https://example.com" }),
+      ],
+      call("memory_add", { note: "fetch blocked" }),
+      answer(["E1", "E2", "E3"], "Should fail because E2 failed."),
+      answer(["E1", "E3"], "Here are the latest AI updates."),
+    ],
+    execute: (name, args) =>
+      name === "fetch_content"
+        ? outcome(name, args, "Blocked internal address 198.18.0.0/15", undefined, true)
+        : outcome(name, args, "OK"),
+  });
+  const r = await f.run();
+  assert.equal(r.details.status, "accepted", r.content[0].text);
+  const errorReply = outputs(f.requests.at(-1).context).at(-1);
+  assert.match(errorReply, /Missing valid evidence for answer_directly/);
+  assert.match(errorReply, /Invalid or stale IDs: E2/);
+  assert.match(errorReply, /\{"evidence":\["E3"\]\}/);
+  assert.doesNotMatch(errorReply, /Your checks must look like|"criterion"|Otherwise revise/);
+});

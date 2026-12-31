@@ -496,7 +496,7 @@ export class EvidenceLedger {
     validateDirectAnswerEvidence(this.#entries, refs, isReadAllowed, priorValidReadIds);
   }
 
-  validateReview(review: Review, plan: Plan, verifiedActions?: ReadonlySet<string>): void {
-    checkReview(review, plan, this.#entries, this.#revision, verifiedActions);
+  validateReview(review: Review, plan: Plan, verifiedActions?: ReadonlySet<string>, direct = false): void {
+    checkReview(review, plan, this.#entries, this.#revision, verifiedActions, direct);
   }
 }

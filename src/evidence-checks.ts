@@ -96,8 +96,8 @@ export function prioritizeReviewEvidence(
 }
 
 export function checkReview(review: Review, plan: Plan, evidence: readonly Evidence[], revision: number,
-  verifiedActions: ReadonlySet<string> = new Set()): void {
-  if (!review.message.trim()) throw new Error("Provide a non-empty review message.");
+  verifiedActions: ReadonlySet<string> = new Set(), direct = false): void {
+  if (!review.message.trim()) throw new Error(direct ? "Provide a non-empty final answer." : "Provide a non-empty review message.");
   if (review.verdict !== "accept") return;
   const evidenceById = new Map(evidence.map(e => [e.id, e]));
   const current = (e: Evidence) => !e.error && !e.interrupted && (e.revision === revision || verifiedActions.has(e.id));
@@ -129,22 +129,39 @@ export function checkReview(review: Review, plan: Plan, evidence: readonly Evide
       const result = latestAttempt(binding, evidence, revision);
       if (result.state !== "passed" || !cited.some(e => e.id === result.evidenceId)) {
         throw new Error(`Missing successful ${binding.tool} command evidence for ${id}: ${JSON.stringify(binding.command)}. ` +
-          (result.state === "passed" ? `Cite ${result.evidenceId} in ${id}.` : commandReference(result) + ". Revise or block."));
+          (direct
+            ? (result.state === "passed" ? `Cite ${result.evidenceId} in evidence.` : commandReference(result) + ". Run it, submit_plan, or set blocked=true.")
+            : (result.state === "passed" ? `Cite ${result.evidenceId} in ${id}.` : commandReference(result) + ". Revise or block.")));
       }
     }
     if (!check || cited.length !== check.evidence.length || (needsEvidence && !cited.length)) {
+      const recent = currentSuccessfulEvidence.slice(-20).map(e => e.id);
+      if (direct) {
+        const citedIds = new Set(cited.map(e => e.id));
+        const invalid = (check?.evidence ?? []).filter(ref => !citedIds.has(ref));
+        const invalidNote = invalid.length ? ` Invalid or stale IDs: ${invalid.join(", ")}.` : "";
+        const exampleId = currentSuccessfulEvidence.at(-1)?.id ?? "E1";
+        throw new Error(
+          `Missing valid evidence for answer_directly.${invalidNote} Pass current successful IDs in evidence, e.g. ${JSON.stringify({ evidence: [exampleId] })}.` +
+          (recent.length ? ` Recent current successful IDs: ${recent.join(", ")}.` : "") +
+          " Otherwise investigate further or set blocked=true.",
+        );
+      }
       throw new Error(
         "Missing valid evidence for " + id + ". Your checks must look like " +
         JSON.stringify({ criterion: id, evidence: [currentSuccessfulEvidence.at(-1)?.id ?? "E1"] }) +
-        ". Recent current successful IDs: " + currentSuccessfulEvidence.slice(-20).map(e => e.id).join(", ") + ". Otherwise revise or block.",
+        ". Recent current successful IDs: " + recent.join(", ") + ". Otherwise revise or block.",
       );
     }
     used.add(check);
     if (cited.some(verifies)) citedVerification = true;
   }
   if (revision > 0 && !citedVerification) {
-    throw new Error("Cite a successful check of the final revision under the criterion it verifies. Available IDs: " +
-      verifications.slice(-20).map(e => e.id).join(", ") + ".");
+    throw new Error(
+      (direct ? "Cite a successful check of the final revision in evidence. Available IDs: "
+        : "Cite a successful check of the final revision under the criterion it verifies. Available IDs: ") +
+      verifications.slice(-20).map(e => e.id).join(", ") + ".",
+    );
   }
 }
 
@@ -159,11 +176,21 @@ export function validateDirectAnswerEvidence(
   const isValidRef = (ref: string) =>
     readEvidence.some(e => e.id === ref && (!hasSuccessfulRead || !e.error)) ||
     Boolean(priorValidReadIds?.has(ref));
+  const invalid = refs.filter(ref => !isValidRef(ref));
   if (
-    refs.some(ref => !isValidRef(ref)) ||
+    invalid.length ||
     (hasSuccessfulRead && !refs.length)
   ) {
-    throw new Error("Cite successful read-only evidence IDs for your analysis, or delegate with submit_plan for further work.");
+    const valid = [
+      ...readEvidence.filter(e => !hasSuccessfulRead || !e.error).map(e => e.id),
+      ...(priorValidReadIds ?? []),
+    ].slice(-20);
+    const invalidNote = invalid.length ? ` Invalid IDs: ${invalid.join(", ")}.` : "";
+    const validNote = valid.length ? ` Valid IDs: ${valid.join(", ")}.` : "";
+    throw new Error(
+      "Cite successful read-only evidence IDs for your analysis, or delegate with submit_plan for further work." +
+      invalidNote + validNote,
+    );
   }
 }
 

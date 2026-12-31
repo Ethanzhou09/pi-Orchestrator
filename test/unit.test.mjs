@@ -307,13 +307,29 @@ test("findCriterionCheck and checkReview share matching rules and enforce revisi
   // Stale revision check rejected when rev 2 has fresh verification E4, while C1 still cites rev-1 E2
   const withRev2 = [...evidence, { id: "E4", tool: "read", target: "b.ts", args: "{}", result: "ok", error: false, revision: 2, mutated: false }];
   assert.throws(() => checkReview({ verdict: "accept", checks, message: "Done" }, plan, withRev2, 2), /Missing valid evidence for C1/);
+  assert.throws(() => checkReview({ verdict: "accept", checks, message: "Done" }, plan, withRev2, 2), /Your checks must look like \{"criterion":"C1","evidence":\["E4"\]\}/);
+  assert.throws(() => checkReview({ verdict: "accept", checks, message: "Done" }, plan, withRev2, 2), /Otherwise revise or block\./);
+  // Direct answer path (direct = true) emits answer_directly-shaped guidance instead of finish_review checks
+  const directErr = () => checkReview(
+    { verdict: "accept", checks: [{ criterion: "C1", evidence: ["E2", "E4"] }], message: "Done" },
+    { kind: "work", steps: ["Answer"], criteria: ["Verified"] },
+    withRev2,
+    2,
+    new Set(),
+    true,
+  );
+  assert.throws(directErr, /Missing valid evidence for answer_directly\. Invalid or stale IDs: E2\./);
+  assert.throws(directErr, /\{"evidence":\["E4"\]\}/);
+  assert.throws(directErr, /blocked=true/);
+  assert.throws(() => checkReview({ verdict: "accept", checks: [], message: "   " }, plan, withRev2, 2, new Set(), true), /Provide a non-empty final answer\./);
   // Non-accept verdicts do not require checks
   assert.doesNotThrow(() => checkReview({ verdict: "revise", checks: [], message: "Fix C1" }, plan, evidence, 1));
   assert.doesNotThrow(() => checkReview({ verdict: "blocked", checks: [], message: "Blocked" }, plan, evidence, 1));
 
   // Direct answer evidence validation
   assert.doesNotThrow(() => validateDirectAnswerEvidence(evidence, ["E2"], t => t === "read"));
-  assert.throws(() => validateDirectAnswerEvidence(evidence, [], t => t === "read"), /Cite successful read-only/);
+  assert.throws(() => validateDirectAnswerEvidence(evidence, [], t => t === "read"), /Cite successful read-only.*Valid IDs: E2\./);
+  assert.throws(() => validateDirectAnswerEvidence(evidence, ["E99"], t => t === "read"), /Invalid IDs: E99\. Valid IDs: E2\./);
 
   // Prioritization places current-revision evidence last and exposes validIndex
   const prioritized = prioritizeReviewEvidence(

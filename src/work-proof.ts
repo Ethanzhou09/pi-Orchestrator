@@ -5,7 +5,7 @@ import { criterionIdMatches, type CommandRequirement } from "./criteria.ts";
 import { diagnosticText, commandLabel } from "./diagnostics.ts";
 import type { Evidence } from "./evidence-checks.ts";
 import type { EvidenceLedger } from "./evidence.ts";
-import { isShellTool, WRITE_TOOLS } from "./host-tools.ts";
+import { isShellTool, READ_TOOLS, WRITE_TOOLS } from "./host-tools.ts";
 import { t } from "./i18n.ts";
 import type { PlanReadRecord } from "./planner-thread.ts";
 import { readFileVersion, resolveToolPath } from "./workspace.ts";
@@ -74,13 +74,15 @@ async function currentFiles({ cwd, signal, ledger }: Context, plan: Plan, review
   return { verified, writes, citedEntries, pathOf };
 }
 
-/** Prior custom tool output can provide context for a reply. Exclude it from
- * the actual proof across an uncertain scan. Never drop bad IDs or stale checks. */
+/** Prior successful custom tool outputs (whether read-only or action) can provide
+ * context across an uncertain scan. Never drop built-in workspace reads, shell checks,
+ * errors, or bad IDs. */
 export function directChecks(ledger: EvidenceLedger, refs: string[]): Review["checks"] {
   if (!ledger.revision || ledger.hasWriteOrObservedChange) return [{ criterion: "C1", evidence: refs }];
   const prior = new Set(
     ledger.entries
-      .filter(e => e.action && !isShellTool(e.tool) && !e.error && !e.interrupted && e.revision !== ledger.revision)
+      .filter(e => !READ_TOOLS.has(e.tool) && !WRITE_TOOLS.has(e.tool) && !isShellTool(e.tool) &&
+        !e.error && !e.interrupted && e.revision !== ledger.revision)
       .map(e => e.id)
   );
   return [{ criterion: "C1", evidence: refs.filter(id => !prior.has(id)) }];
@@ -110,7 +112,7 @@ function verifyDirectActions(ledger: EvidenceLedger, cited: Evidence[], verified
 /** A successful unrelated lookup cannot substantiate a file change. A named test can. */
 export async function verifyWork(ctx: Context, plan: Plan, review: Review, direct: boolean) {
   if (review.verdict !== "accept") {
-    ctx.ledger.validateReview(review, plan);
+    ctx.ledger.validateReview(review, plan, undefined, direct);
     return [];
   }
   const { ledger, signal } = ctx;
@@ -133,7 +135,7 @@ export async function verifyWork(ctx: Context, plan: Plan, review: Review, direc
   ) {
     for (const id of passed) verifiedActions.add(id);
   }
-  ledger.validateReview(review, plan, verifiedActions);
+  ledger.validateReview(review, plan, verifiedActions, direct);
   const command = citedEntries.some(e => passed.has(e.id));
   const checkedByCommand = command && (!direct || Boolean(requested));
   const readTargets = new Set(

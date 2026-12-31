@@ -37,7 +37,7 @@ export const outcome = (name, args, text, exit, error = false) => ({
 
 export function adaptive(
   t,
-  { planner = [], worker = [], execute, config, names, prompt = "Update workspace", context, options } = {}
+  { planner = [], worker = [], execute, config, names, prompt = "Update workspace", context, options, readOnlyTools = new Set() } = {}
 ) {
   const cwd = mkdtempSync(resolve(tmpdir(), "pi-adaptive-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -126,7 +126,7 @@ export function adaptive(
       controller.signal,
       () => {},
       u => updates.push(u),
-      new Set(),
+      readOnlyTools,
       { ...options, ...extra }
     );
     if (errors.length) throw errors[0];
