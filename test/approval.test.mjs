@@ -97,6 +97,39 @@ for (const language of ["zh", "en"]) {
   });
 }
 
+test("terminal plan confirmation supports Tab toggle, j/k scroll, countdown, and two-step button click", async () => {
+  const m = t("en");
+  const tui = { terminal: { rows: 18 }, requestRender() {} };
+  const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: text => text };
+  let view;
+  const ctx = {
+    mode: "tui",
+    hasUI: true,
+    ui: {
+      custom: builder => new Promise(resolve => {
+        view = builder(tui, theme, getKeybindings(), result => { view.dispose(); resolve(result); });
+      }),
+    },
+  };
+  const preview = "line\n".repeat(25) + "BOTTOM";
+  const ctrl = new AbortController();
+  const promise = confirmPlan(ctx, profile, preview, ctrl.signal, m, Date.now() + 30000);
+  let lines = view.render(80).map(stripTerminalSequences);
+  assert.match(lines.join("\n"), /\d+s left/);
+  view.handleInput("\t"); // keep -> run
+  lines = view.render(80).map(stripTerminalSequences);
+  assert.ok(lines.join("\n").includes("▸ " + m.mode.run));
+  view.handleInput("j");
+  view.handleInput("k");
+  // Click "Keep plan only" once selects it; second click confirms false.
+  const choiceY = lines.findIndex(l => l.includes("▸ " + m.mode.run));
+  view.handleMouse({ type: "click", button: "left", x: 2, y: choiceY });
+  lines = view.render(80).map(stripTerminalSequences);
+  assert.ok(lines.join("\n").includes("▸ " + m.mode.keep));
+  view.handleMouse({ type: "click", button: "left", x: 2, y: choiceY });
+  assert.equal(await promise, false);
+});
+
 test("the workflow separates human wait time from planning and handles damaged approval records", () => {
   const record = {
     status: "planned", stage: "plan", executionMode: "ask",

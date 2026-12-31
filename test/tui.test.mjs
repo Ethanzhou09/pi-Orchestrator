@@ -456,3 +456,47 @@ test("workers show draft metadata without claiming that an edit has landed", (t)
   assert.doesNotMatch(text, /✓|private draft|已修改|Updated|Wrote/);
   assert.equal(live.operations.length, 0);
 });
+
+test("compact view reserves space for Ctrl+O on long paths and expanded view orders outcomes before verdict", () => {
+  const styledTheme = { fg: (color, text) => `<${color}>${text}</${color}>`, bold: text => text };
+  const ctx = {
+    isPartial: false,
+    state: {},
+    outputPad: 0,
+    expanded: false,
+    keyHint: () => "Ctrl+O expand",
+    keyText: () => "Ctrl+O",
+  };
+  const longOp = {
+    id: "E1",
+    tool: "edit",
+    target: "src/very/deeply/nested/feature/implementation/module-with-long-name.ts",
+    error: false,
+    workspaceEffect: "changed",
+    node: 0,
+  };
+  const compact = workflowView({ ...completed, operations: [longOp] }, ctx, styledTheme, ctx).render(50);
+  const plainCompact = stripTerminalSequences(compact[0]);
+  assert.match(plainCompact, /Ctrl\+O/);
+  // Dot-colored icon: only ✓ is wrapped in <success>, not the entire path.
+  assert.match(compact[0], /<success>✓ <\/success><text>/);
+
+  const expandedData = {
+    ...completed,
+    status: "accepted",
+    criteria: ["Fix bug"],
+    checks: [{ criterion: "C1", evidence: ["E2"] }],
+    totals: {
+      planner: { model: "p/p", calls: 1, usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } },
+      executor: { model: "e/e", calls: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } },
+    },
+  };
+  const expanded = workflowView(expandedData, { expanded: true }, styledTheme, { ...ctx, expanded: true })
+    .render(90)
+    .map(l => l.replace(/<[^>]+>/g, ""))
+    .join("\n");
+  const filesIdx = expanded.indexOf(tuiLabels().workflow.files);
+  const usageIdx = expanded.indexOf(tuiLabels().workflow.usageHeader);
+  const verdictIdx = expanded.lastIndexOf(tuiLabels().workflow.statusLabels.accepted);
+  assert.ok(filesIdx >= 0 && usageIdx > filesIdx && verdictIdx > usageIdx, expanded);
+});

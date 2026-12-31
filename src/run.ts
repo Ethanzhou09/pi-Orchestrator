@@ -82,7 +82,7 @@ async function authorizePlan(ctx: ExtensionToolContext, runtime: StageRuntime, e
       events.waitForApproval(start);
       let decision: Approval["decision"] = "interrupted";
       try {
-        decision = await confirmPlan(ctx, profile, preview.text, signal, m) ? "approved" : "declined";
+        decision = await confirmPlan(ctx, profile, preview.text, signal, m, runtime.deadlineAt) ? "approved" : "declined";
       } finally {
         events.clock.resume();
         events.approval = { decision, waitMs: Math.max(0, Date.now() - start) };
@@ -245,7 +245,10 @@ export async function runTask(
     if (access.text !== undefined) return finish("planned", access.text);
     const { verdict, message, checks } = await executePlan(runtime, events, decision, access.steps, delegation);
     if (verdict === "accept") return finish("accepted", message, { checks, verdict });
-    return partial(verdict === "revise" ? m.run.maxRepairsReached + " " + message : message, { checks, verdict });
+    return partial(
+      verdict === "revise" ? [m.run.maxRepairsReached, message, m.run.maxRepairsHint].filter(Boolean).join(" ") : message,
+      { checks, verdict },
+    );
   } catch (e) {
     if (!signal.aborted) return partial(e instanceof Error ? e.message : String(e));
     const reason = signal.reason;

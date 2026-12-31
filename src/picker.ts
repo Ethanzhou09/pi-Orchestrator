@@ -28,6 +28,10 @@ export function pickRoleModels(
   if (!entries.length) throw new Error(t().ext.noAvailableModels);
   const entryById = new Map(entries.map(e => [e.id, e]));
   const drafts: Record<Role, Map<string, ModelThinkingLevel>> = { planner: new Map(), executor: new Map() };
+  const savedIds: Partial<Record<Role, string>> = {
+    planner: previous?.planner ? modelName(previous.planner) : undefined,
+    executor: previous?.executor ? modelName(previous.executor) : undefined,
+  };
   let lang = resolveLanguage();
 
   function select(role: Role, entry: ModelEntry) {
@@ -82,6 +86,29 @@ export function pickRoleModels(
       }
     }
 
+    function syncPartnerModel() {
+      const col = columns[active];
+      if (!col.items.length) return;
+      const partner: Role = active === "planner" ? "executor" : "planner";
+      const other = columns[partner];
+      const target = col.selected;
+      other.filter = "";
+      other.items = entries;
+      other.index = entries.indexOf(target);
+      other.selected = target;
+      other.spec = select(partner, target);
+    }
+
+    function cycleThinking(role: Role, step: 1 | -1) {
+      const col = columns[role];
+      const options = col.selected.levels;
+      if (col.items.length && options.length > 1) {
+        const next = (options.indexOf(col.spec.thinkingLevel) + step + options.length) % options.length;
+        col.spec.thinkingLevel = options[next];
+        drafts[role].set(col.selected.id, options[next]);
+      }
+    }
+
     function handleInput(data: string): void {
       const col = columns[active];
       if (data.startsWith(pasteStart)) {
@@ -120,14 +147,9 @@ export function pickRoleModels(
       else if (matchesKey(data, "home")) moveSelection(active, 0);
       else if (matchesKey(data, "end")) moveSelection(active, col.items.length - 1);
       else if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
-        const options = col.selected.levels;
-        if (col.items.length && options.length > 1) {
-          const step = matchesKey(data, "shift+tab") ? -1 : 1;
-          const next = (options.indexOf(col.spec.thinkingLevel) + step + options.length) % options.length;
-          col.spec.thinkingLevel = options[next];
-          drafts[active].set(col.selected.id, options[next]);
-        }
+        cycleThinking(active, matchesKey(data, "shift+tab") ? -1 : 1);
       } else if (matchesKey(data, "ctrl+x")) swapRoles();
+      else if (matchesKey(data, "ctrl+s")) syncPartnerModel();
       else if (matchesKey(data, "ctrl+l")) {
         lang = lang === "zh" ? "en" : "zh";
         onLocaleChange?.(lang);
@@ -160,13 +182,13 @@ export function pickRoleModels(
           lastLayout = undefined;
           return [truncateToWidth(columns[active].selected.id, width, "")];
         }
-        const { lines, layout } = renderPicker(width, tui.terminal.rows, theme, lang, active, columns, confirmBlocked);
+        const { lines, layout } = renderPicker(width, tui.terminal.rows, theme, lang, active, columns, confirmBlocked, savedIds);
         lastLayout = layout;
         return lines;
       },
       handleMouse(event: TuiMouseEvent) {
         if (!lastLayout) return undefined;
-        const { dividerX, roleStartY, listStartY, visibleRows } = lastLayout;
+        const { dividerX, roleStartY, listStartY, thinkingRowY, visibleRows } = lastLayout;
         let role = active;
         if (dividerX !== undefined) role = event.x < dividerX ? "planner" : "executor";
         else if (roleStartY !== undefined && (event.y === roleStartY || event.y === roleStartY + 1)) {
@@ -180,6 +202,10 @@ export function pickRoleModels(
         }
         if (event.button === "left" && (event.type === "click" || event.type === "press")) {
           active = role;
+          if (event.y === thinkingRowY) {
+            cycleThinking(role, 1);
+            return { handled: true, render: true };
+          }
           const row = event.y - listStartY;
           if (row >= 0 && row < visibleRows) {
             const { start, end } = visibleRange(col, visibleRows);

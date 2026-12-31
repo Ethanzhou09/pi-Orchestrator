@@ -22,4 +22,7 @@ send -- "/orchestrator audit"
 after 80
 send -- "\r"
 see {Draft discarded}
+see {Esc/q close}
+send -- "\033"
+after 80
 send -- "\004"

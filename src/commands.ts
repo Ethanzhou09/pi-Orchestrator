@@ -1,8 +1,10 @@
 import { getSupportedThinkingLevels, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fuzzyFilter } from "@earendil-works/pi-tui";
+import { openConfigPanel } from "./config-view.ts";
 import { formatTokens } from "./format.ts";
 import { getLocaleSetting, normalizeLanguage, parseLocaleInput, resolveLanguage, setLocaleSetting, t, type LocaleSetting } from "./i18n.ts";
+import { openInspector, type InspectTab } from "./inspect-view.ts";
 import { pickRoleModels } from "./picker.ts";
 import {
   candidates, choice, loadProfile, loadStoredSettings, modelName, readStoredLocale, swapRoleChoices,
@@ -88,8 +90,10 @@ export function getOrchestratorCompletions(argumentPrefix: string, cachedCandida
   if (parts.length <= 1) {
     const q = parts[0] ?? "";
     const modelItems = cachedCandidates.map(name => ({ value: name + " ", label: name, description: m.ext.autocomplete.pickPlanner }));
-    const all = [...subcommands, ...modelItems];
-    return q ? fuzzyFilter(all, q, item => item.label) : all;
+    if (!q) return [...subcommands, ...modelItems];
+    const matchedSubs = fuzzyFilter(subcommands, q, item => item.label);
+    const matchedModels = fuzzyFilter(modelItems, q, item => item.label);
+    return q.includes("/") ? [...matchedModels, ...matchedSubs] : [...matchedSubs, ...matchedModels];
   }
   if (parts[0] === "stats" && parts.length === 2) {
     const opts = [{ value: "stats pairs", label: "pairs", description: m.ext.autocomplete.pairs }];
@@ -177,7 +181,7 @@ function helpText(m = t()) {
   ].join("\n");
 }
 
-async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps) {
+async function collectStatusLines(ctx: ExtensionContext, deps: OrchestratorCommandDeps) {
   let current: Profile | undefined;
   let issue: string | undefined;
   try {
@@ -186,8 +190,9 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
     issue = error instanceof Error ? error.message : String(error);
   }
   const m = t();
+  const branch = ctx.sessionManager.getBranch();
   const activity = deps.getActivity();
-  const latest = activity ? undefined : latestTask(ctx.sessionManager.getBranch());
+  const latest = activity ? undefined : latestTask(branch);
   const details = activity ?? (latest?.kind === "finished" ? latest.details : undefined);
   const lines: string[] = [];
   if (current) {
@@ -220,6 +225,29 @@ async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps
   if (language) lines.push(language);
   if (latest && latest.kind !== "finished") lines.push(...recoveryLines(latest, m));
   if (details?.totals) lines.push(...taskStatusLines(details, deps.getReplyStatus(), m));
+  if (current?.streamFinal) lines.push(m.ext.streamTip);
+  return { lines, current, branch, isRunning: Boolean(activity) };
+}
+
+async function openTuiInspector(
+  ctx: ExtensionContext,
+  deps: OrchestratorCommandDeps,
+  tab: InspectTab,
+  auditPosition = 1,
+) {
+  const status = await collectStatusLines(ctx, deps);
+  await openInspector(ctx, { tab, auditPosition }, {
+    branch: status.branch,
+    statusLines: status.lines,
+    statusWarning: !status.current,
+    isRunning: status.isRunning,
+    helpLines: helpText().split("\n"),
+  });
+}
+
+async function handleStatus(ctx: ExtensionContext, deps: OrchestratorCommandDeps) {
+  if (ctx.mode === "tui") return openTuiInspector(ctx, deps, "status");
+  const { lines, current } = await collectStatusLines(ctx, deps);
   ctx.ui.notify(lines.join("\n"), current ? "info" : "warning");
 }
 
@@ -232,7 +260,10 @@ function pairingNotice(deps: OrchestratorCommandDeps, updated: Profile, message:
 
 async function handleSwap(ctx: ExtensionContext, deps: OrchestratorCommandDeps) {
   const m = t();
-  if (!ctx.isIdle()) throw new Error(m.ext.waitIdleSwap);
+  if (!ctx.isIdle()) {
+    ctx.ui.notify(m.ext.waitIdleSwap, "warning");
+    return;
+  }
   // /swap updates the saved pair. Process-only overrides must never replace a stored role.
   const current = await loadProfile(ctx);
   const swapped = swapRoleChoices(ctx, current);
@@ -286,10 +317,22 @@ async function promptInteractiveConfig(ctx: ExtensionContext): Promise<SettingsP
 
 async function handleConfig(tokens: string[], ctx: ExtensionContext, deps: OrchestratorCommandDeps) {
   let m = t();
-  if (!ctx.isIdle()) throw new Error(m.ext.waitIdleConfig);
+  if (!ctx.isIdle()) {
+    ctx.ui.notify(m.ext.waitIdleConfig, "warning");
+    return;
+  }
   let patch = parseConfigArgs(tokens.slice(1));
   if (!patch) {
-    patch = await promptInteractiveConfig(ctx);
+    if (ctx.mode === "tui") {
+      const current = await loadStoredSettings();
+      patch = await openConfigPanel(ctx, current, {
+        mode: deps.getModeOverride(),
+        stream: deps.getStreamOverride(),
+        lang: normalizeLanguage(process.env.PI_ORCHESTRATOR_LANG),
+      });
+    } else {
+      patch = await promptInteractiveConfig(ctx);
+    }
     if (!patch) return;
   }
   await deps.saveAndApplySettings(patch);
@@ -310,7 +353,10 @@ async function handleConfig(tokens: string[], ctx: ExtensionContext, deps: Orche
 
 async function handleSelectRoles(pi: ExtensionAPI, tokens: string[], ctx: ExtensionContext, deps: OrchestratorCommandDeps) {
   let m = t();
-  if (!ctx.isIdle()) throw new Error(m.ext.waitIdleChange);
+  if (!ctx.isIdle()) {
+    ctx.ui.notify(m.ext.waitIdleChange, "warning");
+    return;
+  }
   const picked = await chooseRoles(ctx, tokens, loadProfile, deps.setCachedCandidates);
   if (!picked) return;
   try {
@@ -347,16 +393,25 @@ export function registerOrchestratorCommand(pi: ExtensionAPI, deps: Orchestrator
         if (tokens[0] === "audit") {
           const number = tokens[1] ?? "1";
           if (tokens.length > 2 || !/^[1-9]\d*$/.test(number) || !Number.isSafeInteger(Number(number))) throw new Error(t().audit.usage);
+          const position = Number(number);
+          if (ctx.mode === "tui") return await openTuiInspector(ctx, deps, "audit", position);
           if (number === "1" && deps.getActivity()) return ctx.ui.notify(t().audit.running, "info");
-          return ctx.ui.notify(taskAuditText(ctx.sessionManager.getBranch(), Number(number)), "info");
+          return ctx.ui.notify(taskAuditText(ctx.sessionManager.getBranch(), position), "info");
         }
         if (tokens[0] === "stats" && tokens.length === 2 && tokens[1] === "pairs") {
+          if (ctx.mode === "tui") return await openTuiInspector(ctx, deps, "pairs");
           return ctx.ui.notify(pairStatsText(ctx.sessionManager.getBranch()), "info");
         }
         if (tokens.length > 1 && standaloneCommands.has(tokens[0])) throw new Error(t().ext.usageError);
-        if (tokens[0] === "help") return ctx.ui.notify(helpText(), "info");
+        if (tokens[0] === "help") {
+          if (ctx.mode === "tui") return await openTuiInspector(ctx, deps, "help");
+          return ctx.ui.notify(helpText(), "info");
+        }
         if (tokens[0] === "status") return await handleStatus(ctx, deps);
-        if (tokens[0] === "stats") return ctx.ui.notify(branchStatsText(ctx.sessionManager.getBranch()), "info");
+        if (tokens[0] === "stats") {
+          if (ctx.mode === "tui") return await openTuiInspector(ctx, deps, "stats");
+          return ctx.ui.notify(branchStatsText(ctx.sessionManager.getBranch()), "info");
+        }
         if (tokens[0] === "swap") return await handleSwap(ctx, deps);
         if (tokens[0] === "config") return await handleConfig(tokens, ctx, deps);
         return await handleSelectRoles(pi, tokens, ctx, deps);

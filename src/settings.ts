@@ -11,7 +11,7 @@ export const SETTINGS_BOUNDS = { maxRepairRounds: [0, 5], deadlineSeconds: [0, 3
 /** `deadlineSeconds: 0` means no task-level timeout; any positive value keeps the timer. */
 export const UNLIMITED_DEADLINE = 0;
 export const defaults: StoredSettings = {
-  version: 1, maxRepairRounds: 3, deadlineSeconds: UNLIMITED_DEADLINE, locale: "en", executionMode: "auto", streamFinal: true,
+  version: 1, maxRepairRounds: 3, deadlineSeconds: UNLIMITED_DEADLINE, locale: "auto", executionMode: "auto", streamFinal: true,
 };
 
 export function parseExecutionMode(value: unknown, lang?: Language): ExecutionMode {

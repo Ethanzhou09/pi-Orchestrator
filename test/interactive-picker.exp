@@ -18,7 +18,7 @@ set root [lindex $argv 0]
 spawn -noecho pi -na -ne -ns -np -nc --no-mcp --no-session -e $root -e [file join $root test models.ts] --model fixture-p/p
 see {\(fixture-p\) p}
 submit "/orchestrator"
-see {▸ Orchestrator Model}
+see {▸ 主控模型}
 send -- "-e"
 see {筛选:}
 see {→ fixture-e/e}
@@ -26,7 +26,7 @@ send -- "\033"
 see {输入筛选}
 after 80
 send -- "\033\[C"
-see {▸ Executor Model}
+see {▸ 执行模型}
 send -- "\030"
 see {组合}
 see {fixture-p/p}

@@ -71,10 +71,16 @@ for (const [scenario, streaming] of [...scenarios.map(name => [name, false]), ..
       assert.deepEqual(transitions.map(u => u.stage), scenario === "repair" ? ["plan", "execute", "review", "execute", "review"] : ["plan", "execute", "review"]);
       assert.deepEqual(transitions[1].timeline.at(-1).messages, ["Update sample.txt", "Check its contents"]);
       assert.deepEqual(transitions[2].timeline.at(-1).messages, ["Updated sample.txt."]);
-      if (scenario === "en-success" || scenario === "auto-locale-en") {
+      if (scenario === "en-success") {
         assert.deepEqual(
           transitions.map(u => u.timeline.at(-1).title),
           ["Orchestrator · Analyze request", "Orchestrator → Executor · Assign task", "Executor → Orchestrator · Submit for review"],
+        );
+      }
+      if (scenario === "auto-locale-en") {
+        assert.deepEqual(
+          transitions.map(u => u.timeline.at(-1).title),
+          ["主控 · 分析请求", "主控 → 执行者 · 指派任务", "执行者 → 主控 · 提交验收"],
         );
       }
       if (scenario === "repair") {

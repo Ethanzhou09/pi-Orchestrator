@@ -18,13 +18,13 @@ set root [lindex $argv 0]
 spawn -noecho pi -na -ne -ns -np -nc --no-mcp --no-session -e $root -e [file join $root test models.ts] --model fixture-p/p
 see {\(fixture-p\) p}
 submit "/orchestrator"
-see {▸ Orchestrator Model[^\r\n]*Executor Model}
+see {▸ 主控模型[^\r\n]*执行模型}
 send -- "\033\[C"
-see {▸ Executor Model}
+see {▸ 执行模型}
 send -- "\033\[A"
 see {→ fixture-e/e}
 send -- "\033\[D"
-see {▸ Orchestrator Model}
+see {▸ 主控模型}
 send -- "\t"
 see {思考 off}
 send -- "\t"
@@ -32,15 +32,17 @@ see {思考 minimal}
 send -- "\r"
 see {已启用 Orchestrator}
 submit "/orchestrator"
-see {▸ Orchestrator Model}
+see {▸ 主控模型}
+see {Esc 取消}
 send -- "\033\[B"
 see {→ fixture-e/e}
+see {组合[^\r\n]*fixture-e/e[^\r\n]*fixture-e/e}
 send -- "\033"
 after 200
 submit "Update sample.txt to OK and verify it."
 see {执行者正在工作}
 send -- "\017"
-see {Orchestrator.*指派任务}
+see {主控.*指派任务}
 see {Check its contents}
 see {E1 write sample.txt}
 see {提交验收}

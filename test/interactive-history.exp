@@ -16,19 +16,25 @@ if {$reply ne "Reviewed fixture."} {puts stderr "Unexpected reply: $reply"; exit
 spawn -noecho pi {*}$args --orchestrator-planner fixture-e/e --orchestrator-executor fixture-p/p
 see {Reviewed fixture\.}
 send -- "\017"
-see {p ⟶ e}
+see {p → e}
 see {E2 read sample.txt}
 send -- "/orchestrator stats"
 after 100
 send -- "\r"
 see {Current branch · 1 task}
 see {Total · 5 calls}
+see {Esc/q close}
+send -- "\033"
+after 80
 send -- "/orchestrator stats pairs"
 after 100
 send -- "\r"
 see {1 model pair · Planner & Reviewer → Executor}
 see {fixture-p/p → fixture-e/e}
 see {Delegated 1 · First-pass accepts 1}
+see {Esc/q close}
+send -- "\033"
+after 80
 send -- "/orchestrator audit"
 after 100
 send -- "\r"
@@ -39,4 +45,7 @@ see {C1 sample.txt contains OK}
 see {E1 write sample.txt}
 see {Write completed}
 see {E2 read sample.txt}
+see {Esc/q close}
+send -- "\033"
+after 80
 send -- "\004"

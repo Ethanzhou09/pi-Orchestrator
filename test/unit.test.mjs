@@ -60,13 +60,13 @@ test("expanded titles use the recorded models after a switch and stay isolated b
   roles.planner.model = "old/\x1b[31myesterday\x1b[0m";
   roles.executor.model = "old/worker";
   workflowView({ status: "answered", totals: roles, operations: [] }, { expanded: true }, theme, { state });
-  assert.deepEqual(call.render(90), ["Orchestrator · yesterday ⟶ worker"]);
+  assert.deepEqual(call.render(90), ["Orchestrator · yesterday → worker"]);
   assert.deepEqual(workflowCallView(theme, { state: {}, expanded: true }).render(90), ["Orchestrator"]);
   assert.deepEqual(workflowCallView(theme, { state, expanded: false }).render(90), []);
   roles.planner.model = "local/model-1";
   roles.executor.model = "cloud/\x1b[33mmodel-1\x1b[0m";
   workflowView({ status: "running", totals: roles, operations: [] }, { expanded: true }, theme, { state });
-  assert.deepEqual(call.render(90), ["Orchestrator · local/model-1 ⟶ cloud/model-1"]);
+  assert.deepEqual(call.render(90), ["Orchestrator · local/model-1 → cloud/model-1"]);
 });
 
 test("cost labels distinguish billed zero, partial pricing, unpriced roles, and unused models", () => {
@@ -1424,11 +1424,11 @@ test("collapsed workflow fits narrow terminals and keeps the current slow tool v
     const lines = workflowView(activity, { expanded: false }, theme, ctx).render(width);
     assert.ok(lines.every(l => visibleWidth(l) <= width), lines.join("\n"));
     assert.ok(lines.length < 35);
-    assert.match(lines.join("\n"), /5\.\ds/);
+    assert.match(lines.join("\n"), /[56]s/);
   }
   const expanded = workflowView(activity, { expanded: true }, theme, ctx).render(80).join("\n");
   assert.match(expanded, /检查步骤 24/);
-  assert.match(workingMessage(activity, t("zh")), /执行者正在工作 · bash npm test · 5\.\ds/);
+  assert.match(workingMessage(activity, t("zh")), /执行者正在工作 · bash npm test · [56]s/);
   const error = workflowView({}, { expanded: true }, theme, { ...ctx, isError: true }, "Missing executor model").render(80);
   assert.deepEqual(error, ["Missing executor model"]);
 });

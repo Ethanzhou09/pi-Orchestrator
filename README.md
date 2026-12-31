@@ -127,7 +127,7 @@ The Planner chooses how many workers to use, including zero. All independent ass
 
 ## Interactive TUI
 
-The footer shows the main model and its thinking level. Use `/orchestrator status` to inspect the full configuration. The UI defaults to English. Run `/orchestrator config lang auto` to follow the system locale or set `PI_ORCHESTRATOR_LANG` for a temporary override. Input cache hit rate is calculated as `cacheRead / (input + cacheRead + cacheWrite)`.
+The footer shows the active model pair and thinking levels (plus mode and `CLI` tag when overridden). In TUI mode, `/orchestrator status`, `audit`, `stats`, `stats pairs`, and `help` open a tabbed read-only inspector (`Tab`/`1–5` to switch, `←`/`→` to page audit tasks). The UI defaults to `"auto"` (follows the system locale); run `/orchestrator config lang en|zh|auto` or set `PI_ORCHESTRATOR_LANG` to override. Input cache hit rate is calculated as `cacheRead / (input + cacheRead + cacheWrite)`.
 
 ### Model picker
 
@@ -144,6 +144,7 @@ Run `/orchestrator` to configure both roles. Below 62 columns, the picker shows 
 | `↑` / `↓` / `PageUp` / `PageDown` / `Home` / `End` | Move through matches, jump to either end, click or scroll |
 | `Tab` / `Shift+Tab` | Cycle supported thinking levels forward or backward. A level fixed by Pi’s model scope stays fixed |
 | `Ctrl+X` | Swap the models, thinking levels and filters |
+| `Ctrl+S` | Match the other role to the currently selected model |
 | `Ctrl+L` | Live-toggle UI language between English and Chinese (`en` ↔ `zh`) |
 | `Enter` | Save both roles to `orchestrator.json` and activate `orchestrator` (blocked while either column has an active zero-match filter) |
 | `Esc` | Clear the active filter, or cancel without saving if it is already empty |
@@ -277,7 +278,7 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
   },
   "maxRepairRounds": 3,
   "deadlineSeconds": 0,
-  "locale": "en"
+  "locale": "auto"
 }
 ```
 
@@ -288,7 +289,7 @@ Role pairings and runtime settings are stored atomically (`0600`) in Pi's agent 
 | `streamFinal` | Boolean | `true` | Stream final answers with one extra Planner call in supported modes. Existing profiles default to on. |
 | `maxRepairRounds` | Integer `0–5` | `3` | Maximum rework rounds after `verdict: "revise"` |
 | `deadlineSeconds` | Integer `0` or `1–3600` | `0` | Total task timeout in seconds. `0` means no time limit, so long exploratory tasks keep running until they finish, are cancelled, or are steered |
-| `locale` | `"en" \| "zh" \| "auto"` | `"en"` | UI display language (`"auto"` detects OS locale; `PI_ORCHESTRATOR_LANG=zh\|en` overrides for a single process) |
+| `locale` | `"en" \| "zh" \| "auto"` | `"auto"` | UI display language (`"auto"` detects OS locale; `PI_ORCHESTRATOR_LANG=zh\|en` overrides for a single process) |
 
 The extension reads and writes schema version `1`, preserves files with an unsupported version, and strips the legacy `maxModelCalls` field from v1 settings.
 

@@ -15,11 +15,11 @@ see {fixture-p}
 send -- "/orchestrator"
 after 80
 send -- "\r"
-see {▸ 规划/验收}
+see {▸ 主控模型}
 send -- "\033\[Z"
 see {思考 medium}
 send -- "\033\[C"
-see {▸ 执行}
+see {▸ 执行模型}
 send -- "\033\[200~fixture-e/e\033\[201~"
 see {→ fixture-e/e}
 send -- "\r"

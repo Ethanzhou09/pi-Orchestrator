@@ -75,8 +75,11 @@ export default function orchestrator(pi: ExtensionAPI) {
       lastConfig = config;
       const pair = modelPairLabels({ planner: modelName(config.planner), executor: modelName(config.executor) });
       const mode = config.executionMode === "auto" ? "" : " · " + t().mode.names[config.executionMode];
-      const main = `Orchestrator${mode} · ${pair.planner} (${config.planner.thinkingLevel})`;
-      const label = ctx.mode === "tui" ? main : main + ` → ${pair.executor} (${config.executor.thinkingLevel})`;
+      const hasCliOverride = Boolean(
+        pi.getFlag("orchestrator-planner") || pi.getFlag("orchestrator-executor") || getModeOverride() || getStreamOverride(),
+      );
+      const tag = hasCliOverride ? " · CLI" : "";
+      const label = `Orchestrator${mode} · ${pair.planner} (${config.planner.thinkingLevel}) → ${pair.executor} (${config.executor.thinkingLevel})${tag}`;
       ctx.ui.setStatus(ENTRY, label);
     } else {
       if (config) lastConfig = config;

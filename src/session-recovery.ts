@@ -182,6 +182,34 @@ export function latestTask(entries: readonly SessionEntry[], position = 1): Late
   }
 }
 
+/** Count inspectable tasks on this branch using the same per-turn deduplication as `latestTask`. */
+export function countBranchTasks(entries: readonly SessionEntry[]): number {
+  let count = 0;
+  let delivery: DeliveryRecord | undefined;
+  let skipTurn = false;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.type === "message" && entry.message.role === "user") {
+      skipTurn = false;
+      delivery = undefined;
+      continue;
+    }
+    if (skipTurn) continue;
+    delivery ??= readDelivery(entry);
+    if (receipt(entry, delivery)) {
+      count++;
+      skipTurn = true;
+      continue;
+    }
+    if (entry.type !== "custom" || entry.customType !== startEntry) continue;
+    const marker = entry.data as { runId?: unknown; userEntryId?: unknown } | undefined;
+    if (typeof marker?.runId !== "string" || !marker.runId || typeof marker.userEntryId !== "string" || !marker.userEntryId) continue;
+    count++;
+    skipTurn = true;
+  }
+  return count;
+}
+
 export function recoveryLines(run: IncompleteRun, m = t(), position = 1): string[] {
   const task = m.audit.title(position);
   if (run.kind === "incomplete") return [task + " · " + m.ext.missingReceipt, m.run.verifyInterrupted];

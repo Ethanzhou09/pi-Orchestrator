@@ -127,7 +127,7 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 
 ## 交互式 TUI 展示
 
-底栏显示主模型和思考级别。用 `/orchestrator status` 查看完整配置。界面默认使用英语。可通过 `/orchestrator config lang auto` 跟随系统语言，或用 `PI_ORCHESTRATOR_LANG` 临时指定语言。输入缓存命中率按 `cacheRead / (input + cacheRead + cacheWrite)` 计算。
+底栏显示当前模型组合与思考级别（以及非默认模式与 `CLI` 覆盖标识）。在 TUI 模式下，`/orchestrator status`、`audit`、`stats`、`stats pairs` 与 `help` 会打开可切换的只读检查器面板（`Tab`/`1–5` 切换视图，`←`/`→` 翻看历史审计记录），`/orchestrator config` 会打开单页设置面板。界面语言默认为 `"auto"`（跟随系统环境），也可通过 `/orchestrator config lang zh|en|auto` 或 `PI_ORCHESTRATOR_LANG` 覆盖。输入缓存命中率按 `cacheRead / (input + cacheRead + cacheWrite)` 计算。
 
 ### 模型选择器
 
@@ -144,6 +144,7 @@ pi update --extension git:github.com/Ethanzhou09/pi-Orchestrator
 | `↑` / `↓` / `PageUp` / `PageDown` / `Home` / `End` | 上下移动、翻页或跳到首尾，也支持鼠标点击与滚轮 |
 | `Tab` / `Shift+Tab` | 向前或向后循环切换思考级别。Pi 已在模型范围中指定的级别保持固定 |
 | `Ctrl+X` | 一起互换模型、思考级别和筛选词 |
+| `Ctrl+S` | 将另一角色同步为当前选中的模型 |
 | `Ctrl+L` | 在选择器内实时切换界面语言（中文 ↔ English） |
 | `Enter` | 保存配置至 `orchestrator.json` 并立即启用 `orchestrator`（任一列存在零匹配筛选词时阻止保存并提示先清空） |
 | `Esc` | 清空当前筛选。筛选已空时放弃修改并关闭选择器 |
@@ -276,7 +277,7 @@ pi --model orchestrator \
   },
   "maxRepairRounds": 3,
   "deadlineSeconds": 0,
-  "locale": "en"
+  "locale": "auto"
 }
 ```
 
@@ -287,7 +288,7 @@ pi --model orchestrator \
 | `streamFinal` | 布尔值 | `true` | 在支持的模式中额外调用一次规划者，流式生成正式正文。旧配置默认开启。 |
 | `maxRepairRounds` | 整数 `0–5` | `3` | 验收返回 `revise` 后的最大返工轮次 |
 | `deadlineSeconds` | 整数 `0` 或 `1–3600` | `0` | 单次编排任务的超时时间（秒）。`0` 表示不限时，探索性长任务会一直运行到完成、手动取消或转向 |
-| `locale` | `"en" \| "zh" \| "auto"` | `"en"` | 界面显示语言（`"auto"` 跟随系统环境；也可用 `PI_ORCHESTRATOR_LANG=zh\|en` 单次覆盖） |
+| `locale` | `"en" \| "zh" \| "auto"` | `"auto"` | 界面显示语言（`"auto"` 跟随系统环境；也可用 `PI_ORCHESTRATOR_LANG=zh\|en` 单次覆盖） |
 
 扩展读写版本为 `1` 的配置，遇到其他版本会保留原文件。读写旧版 v1 配置时会清理遗留的 `maxModelCalls` 字段。
 

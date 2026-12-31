@@ -219,7 +219,7 @@ test("Pi terminal picker: English UI and Ctrl+L live language toggle", t => {
     env: {...process.env, PI_CODING_AGENT_DIR: config, PI_OFFLINE: "1", PI_TELEMETRY: "0", PI_ORCHESTRATOR_LANG: "en", TERM: "xterm-256color", ORCHESTRATOR_TEST: "terminal"}});
   assert.equal(run.status, 0, run.stderr || run.error?.message);
   const roles = JSON.parse(readFileSync(join(config, "orchestrator.json"), "utf8"));
-  assert.equal(roles.locale, "en");
+  assert.equal(roles.locale, "auto");
 });
 
 test("RPC steering aborts active execution gracefully and replans with steered input", async t => {

@@ -9,6 +9,7 @@ import { resolveLanguage, t } from "./i18n.ts";
 import { commandCheckLines, deliveryLine } from "./task-audit.ts";
 import { completedFile, FOLDED_ROWS } from "./task-presentation.ts";
 import { fitMiddle, plain } from "./terminal-text.ts";
+import { formatLiveElapsed, rule, styleBold } from "./tui-chrome.ts";
 import { hasUnknownCost, summarizeInputCacheHit, summarizeTotalsCacheHit, usageCostText, type Totals } from "./usage.ts";
 import { resolveStageStates, summarizeCallDiagnostics, summarizePerformance, type Activity, type FinishedDetails, type Operation, type StageChipState, type WorkflowDetails } from "./workflow-state.ts";
 import { usableReceipt } from "./receipt.ts";
@@ -42,7 +43,7 @@ function modelPhaseLabel(activity: Activity, m: ReturnType<typeof t>) {
 
 function elapsedSuffix(startedAt?: number) {
   const elapsed = startedAt === undefined ? 0 : Date.now() - startedAt;
-  return elapsed >= 3000 ? " · " + formatDuration(elapsed) : "";
+  return elapsed >= 3000 ? " · " + formatLiveElapsed(elapsed) : "";
 }
 
 function retryWait(activity: Activity, m: ReturnType<typeof t>) {
@@ -195,7 +196,7 @@ export function workflowCallView(
       const pair = context.state?.pair;
       if (pair) {
         const labels = modelPairLabels(pair);
-        line += theme.fg("dim", " · ") + theme.fg("muted", [labels.planner, labels.executor].filter(Boolean).join(" ⟶ "));
+        line += theme.fg("dim", " · ") + theme.fg("muted", [labels.planner, labels.executor].filter(Boolean).join(" → "));
       }
       return [truncateToWidth(" ".repeat(padding(width, context.outputPad)) + line, width, "…")];
     },
@@ -240,10 +241,18 @@ function stageStepper(details: WorkflowDetails, theme: Theme, m: ReturnType<type
 }
 
 function renderOperationLine(op: Operation, width: number, theme: Theme): string {
-  const [color, icon] = op.state === "interrupted" ? ["warning", "?"] as const
-    : op.state === "running" ? ["accent", "…"] as const : op.error ? ["error", "×"] as const : ["muted", "✓"] as const;
-  const prefix = (width < 40 ? "  " : "    ") + icon + " " + plain([op.workerId, op.id, op.tool].filter(Boolean).join(" "));
-  const room = width - visibleWidth(prefix);
+  const [iconColor, icon] = op.state === "interrupted" ? ["warning", "?"] as const
+    : op.state === "running" ? ["accent", "…"] as const
+      : op.error ? ["error", "×"] as const
+        : ["success", "✓"] as const;
+  const textColor = op.state === "interrupted" ? "warning"
+    : op.error ? "error"
+      : op.workspaceEffect === "write" || op.workspaceEffect === "changed" || isShellTool(op.tool) ? "text"
+        : "muted";
+  const lead = width < 40 ? "  " : "    ";
+  const labelHead = plain([op.workerId, op.id, op.tool].filter(Boolean).join(" "));
+  const prefixWidth = visibleWidth(lead + icon + " " + labelHead);
+  const room = Math.max(0, width - prefixWidth);
   let info = op.detail ? plain(op.detail) : "";
   if (op.state === "interrupted") {
     const label = t().run.actionInterrupted.trim();
@@ -266,8 +275,9 @@ function renderOperationLine(op: Operation, width: number, theme: Theme): string
   // Previous versions persisted unsanitized shell and URL labels.
   const display = op.target && isShellTool(op.tool) ? commandLabel(op.target, op.tool, 300)
     : op.target && /^https?:\/\//i.test(op.target) ? diagnosticText(op.target, 300) : op.target;
-  const target = display ? fitMiddle(display, room - visibleWidth(suffix) - 1) : "";
-  const label = theme.fg(color, prefix + (target ? " " + target : ""));
+  const target = display ? fitMiddle(display, Math.max(0, room - visibleWidth(suffix) - 1)) : "";
+  // Keep target inside exactly one theme.fg call to preserve redraw-count caching invariants.
+  const label = theme.fg(iconColor, lead + icon + " ") + theme.fg(textColor, labelHead + (target ? " " + target : ""));
   return truncateToWidth(label + (suffix ? theme.fg("dim", suffix) : ""), width, "…");
 }
 
@@ -367,6 +377,7 @@ function renderTimeline(
   const running = details.status === "running";
   const timeline = details.timeline ?? [];
   for (let index = 0; index < timeline.length; index++) {
+    if (index > 0) lines.push("");
     const node = timeline[index];
     const current = index === timeline.length - 1;
     const mark = current && running
@@ -376,16 +387,23 @@ function renderTimeline(
         : current && details.status === "steered"
           ? "↻ "
           : "✓ ";
+    const markColor = current && running
+      ? "accent"
+      : current && details.status === "partial"
+        ? "warning"
+        : current && details.status === "steered"
+          ? "accent"
+          : "success";
+    const titleColor = current && running
+      ? "accent"
+      : current && details.status === "partial"
+        ? "warning"
+        : "text";
     const operations = opsByNode.get(index) ?? [];
     const opCount = details.nodeOperationCounts?.[index] ?? operations.length;
     const count = opCount ? theme.fg("dim", " · " + m.workflow.toolCallsCount(opCount)) : "";
     const modelLabel = theme.fg("dim", "  " + plain(node.model));
-    const color = current && running
-      ? "accent"
-      : current && details.status === "partial"
-        ? "warning"
-        : "muted";
-    pushWrapped(theme.fg(color, mark + plain(node.title)) + count + modelLabel);
+    pushWrapped(theme.fg(markColor, mark) + theme.fg(titleColor, plain(node.title)) + count + modelLabel);
 
     let handoff = cachedRows?.handoffs.get(node.messages);
     if (!handoff) {
@@ -414,7 +432,7 @@ function renderCriteriaMatrix(
   pushWrapped: (text: string) => void,
 ) {
   if (!details.criteria?.length) return;
-  pushWrapped(theme.fg("muted", theme.bold(m.workflow.criteriaHeader)));
+  pushWrapped(theme.fg("muted", styleBold(theme, m.workflow.criteriaHeader)));
   for (const [index, text] of details.criteria.entries()) {
     const item = resolveCriterionDisplay(details.checks, details.status, index, text);
     const mark = item.passed ? theme.fg("success", "✓ ") : details.status === "partial" ? theme.fg("warning", "! ") : theme.fg("dim", "○ ");
@@ -430,7 +448,7 @@ function renderUsageBreakdown(
   pushWrapped: (text: string) => void,
 ) {
   if (!details.totals) return;
-  pushWrapped(theme.fg("muted", theme.bold(m.workflow.usageHeader)));
+  pushWrapped(theme.fg("muted", styleBold(theme, m.workflow.usageHeader)));
   for (const [label, role] of [[m.ext.statusRolePlanner, details.totals.planner], [m.ext.statusRoleExecutor, details.totals.executor]] as const) {
     if (!role.calls) continue;
     const cost = usageCostText([role], m);
@@ -471,8 +489,9 @@ function renderFinishedStatus(
 ) {
   const label = details.status === "partial" && details.verdict === "blocked" ? m.workflow.blocked
     : details.status === "partial" && details.verdict === "revise" ? m.workflow.repairsExhausted
-    : (details.delivery === "pending" || details.delivery === "interrupted") && details.status === "answered" ? m.ext.verified
-    : m.workflow.statusLabels[details.status];
+      : details.delivery === "pending" && details.status === "accepted" ? m.ext.acceptedDelivering
+        : (details.delivery === "pending" || details.delivery === "interrupted") && details.status === "answered" ? m.ext.verified
+          : m.workflow.statusLabels[details.status];
   const statusColor = details.status === "partial" ? "warning" : details.status === "steered" || details.status === "planned" ? "accent" : "success";
   const { tokens } = summarizeTotals(details.totals);
   const duration = details.durationMs ?? context.durationMs;
@@ -595,40 +614,75 @@ export function workflowView(
   };
 }
 
+function renderCommandChecks(details: FinishedDetails, theme: Theme, m: ReturnType<typeof t>, pushWrapped: (text: string) => void) {
+  const checks = commandCheckLines(details, m);
+  if (!checks.length || !details.commandChecks?.length) return;
+  pushWrapped(theme.fg("muted", styleBold(theme, m.mode.commands)));
+  for (const [i, text] of checks.entries()) {
+    const state = details.status === "planned" ? "pending" : details.commandChecks[i].state;
+    const [icon, color] = state === "passed" ? ["✓ ", "success"] as const
+      : state === "failed" ? ["× ", "error"] as const
+        : state === "pending" ? ["○ ", "dim"] as const
+          : ["! ", "warning"] as const;
+    pushWrapped("  " + theme.fg(color, icon) + theme.fg(state === "failed" ? "warning" : "muted", plain(text)));
+  }
+}
+
 function expandedRows(
   details: WorkflowDetails, context: { durationMs?: number }, width: number,
   theme: Theme, m: ReturnType<typeof t>, rows?: LiveRows,
 ) {
+  const useRail = width >= 38;
+  const innerWidth = useRail ? width - 2 : width;
   const lines: string[] = [];
-  const pushWrapped = (text: string) => appendWrapped(lines, text, width);
+  const pushWrapped = (text: string) => appendWrapped(lines, text, innerWidth);
   renderHeader(details, theme, m, pushWrapped);
-  renderTimeline(details, getGroupedOperations(details.operations), theme, m, width, lines, pushWrapped, rows);
+  renderTimeline(details, getGroupedOperations(details.operations), theme, m, innerWidth, lines, pushWrapped, rows);
   if (details.status !== "running") {
     if (!details.timeline?.length) {
-      for (const op of details.operations) lines.push(renderOperationLine(op, width, theme));
+      for (const op of details.operations) lines.push(renderOperationLine(op, innerWidth, theme));
     }
-    if (details.failureReason) pushWrapped(theme.fg("warning", diagnosticText(details.failureReason, 480)));
-    renderCriteriaMatrix(details, theme, m, pushWrapped);
-    const checks = commandCheckLines(details, m);
-    if (checks.length) {
-      pushWrapped(theme.fg("muted", theme.bold(m.mode.commands)));
-      for (const check of checks) pushWrapped("  " + plain(check));
+    const written = new Set<string>();
+    for (const op of details.operations) {
+      if (completedFile(op)) written.add(plain(op.target));
     }
-    renderUsageBreakdown(details, theme, m, pushWrapped);
+    const hasOutcomes = Boolean(details.failureReason || written.size || details.criteria?.length || details.commandChecks?.length);
+    const hasTelemetry = Boolean(details.totals || details.historyChange || details.contexts || details.sessionTokens !== undefined);
+    if (hasOutcomes) {
+      lines.push(rule(theme, innerWidth));
+      if (details.failureReason) pushWrapped(theme.fg("warning", "! " + diagnosticText(details.failureReason, 480)));
+      if (written.size) pushWrapped(theme.fg("muted", styleBold(theme, m.workflow.files)) + theme.fg("dim", " · ") + theme.fg("text", [...written].join(", ")));
+      renderCriteriaMatrix(details, theme, m, pushWrapped);
+      renderCommandChecks(details, theme, m, pushWrapped);
+    }
+    if (hasTelemetry) {
+      lines.push(hasOutcomes ? "" : rule(theme, innerWidth));
+      renderUsageBreakdown(details, theme, m, pushWrapped);
+      if (details.historyChange && Object.hasOwn(m.workflow.rebuild, details.historyChange)) {
+        pushWrapped(theme.fg("dim", "  " + m.workflow.rebuilt + " · " + m.workflow.rebuild[details.historyChange]));
+      }
+      for (const line of contextLines(details, m)) pushWrapped(theme.fg("dim", "  " + line));
+    }
+    if (hasOutcomes || hasTelemetry) lines.push(rule(theme, innerWidth));
     renderFinishedStatus(details, context, theme, m, pushWrapped);
-  } else if (details.stage === "review" && details.criteria?.length) {
-    pushWrapped(theme.fg("muted", m.workflow.reviewing));
-    for (const [i, criterion] of details.criteria.entries()) pushWrapped("  ○ C" + (i + 1) + " " + plain(criterion));
+  } else {
+    if (details.stage === "review" && details.criteria?.length) {
+      pushWrapped(theme.fg("muted", m.workflow.reviewing));
+      for (const [i, criterion] of details.criteria.entries()) pushWrapped("  ○ C" + (i + 1) + " " + plain(criterion));
+    }
+    if (details.historyChange && Object.hasOwn(m.workflow.rebuild, details.historyChange)) {
+      pushWrapped(theme.fg("dim", m.workflow.rebuilt + " · " + m.workflow.rebuild[details.historyChange]));
+    }
+    const written = new Set<string>();
+    for (const op of details.operations) {
+      if (completedFile(op)) written.add(plain(op.target));
+    }
+    if (written.size) pushWrapped(theme.fg("muted", m.workflow.files + " · " + [...written].join(", ")));
+    for (const line of contextLines(details, m)) pushWrapped(theme.fg("dim", "  " + line));
+    renderLiveActivity(details, innerWidth, theme, m, lines);
   }
-  if (details.historyChange && Object.hasOwn(m.workflow.rebuild, details.historyChange)) {
-    pushWrapped(theme.fg("dim", m.workflow.rebuilt + " · " + m.workflow.rebuild[details.historyChange]));
-  }
-  const written = new Set<string>();
-  for (const op of details.operations) {
-    if (completedFile(op)) written.add(plain(op.target));
-  }
-  if (written.size) pushWrapped(theme.fg("muted", m.workflow.files + " · " + [...written].join(", ")));
-  for (const line of contextLines(details, m)) pushWrapped(theme.fg("dim", "  " + line));
-  if (details.status === "running") renderLiveActivity(details, width, theme, m, lines);
-  return lines;
+  if (!useRail) return lines;
+  const railColor = details.status === "running" ? "borderAccent" : details.status === "partial" ? "warning" : "borderMuted";
+  const rail = theme.fg(railColor, "│ ");
+  return lines.map(line => rail + line);
 }

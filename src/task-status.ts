@@ -3,7 +3,7 @@ import { t } from "./i18n.ts";
 import { timingLine } from "./metric-report.ts";
 import { actionLabel } from "./session-recovery.ts";
 import { taskStatusLabel } from "./task-audit.ts";
-import { summarizeTotalsCacheHit, usageCostText, type Totals } from "./usage.ts";
+import { summarizeInputCacheHit, summarizeTotalsCacheHit, usageCostText, type Totals } from "./usage.ts";
 import { summarizeCallDiagnostics, type Activity, type FinishedDetails, type WorkflowDetails } from "./workflow-state.ts";
 import { contextLines, liveUsage, performanceLines, workingMessage } from "./workflow.ts";
 
@@ -36,8 +36,10 @@ function usageLines(totals: Totals, m: Labels) {
   const lines = [];
   for (const [label, role] of [[m.ext.statusRolePlanner, totals.planner], [m.ext.statusRoleExecutor, totals.executor]] as const) {
     const { model, calls, usage } = role;
-    lines.push(calls ? m.ext.statusRoleRow(label, model, calls, usage.totalTokens, usage.input, usage.output,
-      usage.cacheRead, usageCostText([role], m)) : "  " + label + " " + model + " · " + m.workflow.unused);
+    const totalInput = summarizeInputCacheHit(usage)?.totalInput ?? usage.input;
+    lines.push(calls ? m.ext.statusRoleRow(label, model, calls, formatTokens(usage.totalTokens), formatTokens(totalInput),
+      formatTokens(usage.output), usage.cacheRead ? formatTokens(usage.cacheRead) : "", usageCostText([role], m))
+      : "  " + label + " " + model + " · " + m.workflow.unused);
   }
   const cache = summarizeTotalsCacheHit(totals);
   if (cache) lines.push("  " + m.workflow.cacheHitRate(cache.percent, formatTokens(cache.cacheRead), formatTokens(cache.totalInput)));

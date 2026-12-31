@@ -132,7 +132,7 @@ test("compact role tabs, page navigation, wheel, and wide column clicks target t
   const { send, finished, render, click, view } = picker();
   let lines = render(40, 16);
   const row = lines.findIndex(line => line.includes("→ "));
-  const visible = lines.filter(line => /高级版-\d\d 33K/.test(line)).length;
+  const visible = lines.filter(line => /高级版-\d\d\s+33K/.test(line)).length;
   assert.ok(visible >= 2);
   click(5, 2); // compact executor tab
   click(1, row + 1);
@@ -144,4 +144,58 @@ test("compact role tabs, page navigation, wheel, and wide column clicks target t
   send("enter");
   assert.equal(finished[0].planner.id, models[2].id);
   assert.equal(finished[0].executor.id, models[visible].id);
+});
+
+test("picker fixes unfocused selection contrast, supports Ctrl+S match, thinking click, and >8 rows with scrollbar", () => {
+  const styledTheme = {
+    fg: (color, text) => `\x1b[38;5;${color.length}m${text}\x1b[39m`,
+    bg: (color, text) => `\x1b[48;5;${color.length}m${text}\x1b[49m`,
+    bold: text => `\x1b[1m${text}\x1b[22m`,
+    getThinkingBorderColor: () => text => text,
+  };
+  const tui = { terminal: { rows: 32 }, requestRender() {} };
+  const finished = [];
+  const ctx = {
+    model: models[0],
+    scopedModels: [],
+    ui: { custom: builder => builder(tui, styledTheme, getKeybindings(), result => finished.push(result)) },
+  };
+  const view = pickRoleModels(ctx, models, {
+    planner: { provider: "fixture", id: models[2].id, thinkingLevel: "high" },
+    executor: { provider: "fixture", id: models[5].id, thinkingLevel: "low" },
+  });
+  const lines = view.render(100);
+  const text = lines.join("\n");
+  // Unfocused selected row uses text (len 4) + bold; unselected rows use muted (len 5).
+  assert.match(text, /\x1b\[38;5;4m\x1b\[1m• fixture\/model-family-高级版-05\x1b\[22m\x1b\[39m/);
+  assert.match(text, /\x1b\[38;5;5mfixture\/model-family-高级版-00\x1b\[39m/);
+  // Focused selected row uses selectedBg (len 10) highlight.
+  assert.match(text, /\x1b\[48;5;10m\x1b\[38;5;6m\x1b\[1m→ fixture\/model-family-高级版-02/);
+  // Tall terminal shows scrollbar and more than 8 visible rows.
+  const plainLines = lines.map(stripTerminalSequences);
+  assert.match(plainLines.join("\n"), /┃/);
+  assert.ok(plainLines.filter(l => /高级版-\d\d/.test(l)).length > 8);
+  // Click thinking row on focused column to cycle thinking level (high -> next).
+  const thinkingY = plainLines.findIndex(l => l.includes("Thinking high") || l.includes("思考 high"));
+  assert.ok(thinkingY >= 0);
+  view.handleMouse({ type: "click", button: "left", x: 6, y: thinkingY });
+  // Ctrl+S syncs executor to planner's selected model.
+  view.handleInput("\x13");
+  view.handleInput("\r");
+  assert.equal(finished[0].planner.id, models[2].id);
+  assert.equal(finished[0].executor.id, models[2].id);
+  assert.notEqual(finished[0].planner.thinkingLevel, "high");
+});
+
+test("picker keeps constant line height when selecting the same model as the partner", () => {
+  const two = models.slice(0, 2);
+  const { render, send } = picker(two, [], {
+    planner: { provider: "fixture", id: two[1].id, thinkingLevel: "off" },
+    executor: { provider: "fixture", id: two[0].id, thinkingLevel: "off" },
+  });
+  const before = render(90, 30);
+  send("up"); // planner moves to two[0], matching executor (sameSelection becomes true)
+  const after = render(90, 30);
+  assert.equal(after.length, before.length);
+  assert.match(after.join("\n"), /00[^\n]*→[^\n]*00/);
 });
