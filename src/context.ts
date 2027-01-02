@@ -447,9 +447,11 @@ function compactRole(
   const replacement = packetFor(space - (last?.cost ?? 0));
   space -= replacement.cost;
   if (last && last.cost > space && last.messages[0].role === "assistant" && last.recheck.length) {
-    // Large write arguments can exceed the next request on their own. The host receipt is sufficient.
-    last = groupFor([{ role: "user", timestamp: last.messages[0].timestamp,
+    // Omit oversized arguments. A receipt can cost more than a short read, unless
+    // replacing the exchange also removes an over-budget provider usage anchor.
+    const receipt = groupFor([{ role: "user", timestamp: last.messages[0].timestamp,
       content: "Recorded tool outcomes (arguments omitted). Do not repeat actions:\n" + last.recheck.join("\n") }]);
+    if (receipt.cost < last.cost || hasUsage(last.messages[0])) last = receipt;
   }
   space -= last?.cost ?? 0;
   const boundary = keepRecentTokens < available ? recentBoundary(groups, keepRecentTokens) : 0;
@@ -585,20 +587,21 @@ export function prepareRoleRequest(request: RoleRequest) {
   const reason = recover ?? budget.pressure(estimatedInput);
   if (reason) {
     let target = budget.inputLimit;
+    const latest = state.groups.at(-1);
+    const required = systemCost + state.current!.cost + packetFor(0).cost + (latest?.cost ?? 0);
     if (recover) {
       // With a confirmed mismatch the provider counted more than the SDK. Make room for
       // the continuation and omit older optional data even when the local estimate fits.
-      const latest = state.groups.at(-1);
-      const required = systemCost + state.current!.cost + packetFor(0).cost + (latest?.cost ?? 0);
       const beforeHint = systemCost + trail.cost - (latest?.cost ?? 0);
       target = Math.min(target, Math.max(required, Math.min(beforeHint - 1, budget.keepRecentTokens)));
     }
-    if (budget.tiny) {
-      const last = state.groups.at(-1);
-      if (last && last !== state.current && last !== state.packet) {
-        const needed = systemCost + state.current!.cost + packetFor(0).cost + last.cost;
-        if (needed < window) target = Math.max(target, needed);
-      }
+    if (latest && latest !== state.current && latest !== state.packet &&
+        (budget.tiny || (reason === "capacity" && latest.intactEvidenceIds.size > 0))) {
+      // Without a prefix cut the provider's usage still counts, even if higher.
+      const unchanged = required === systemCost + trail.cost;
+      const used = unchanged && !budget.tiny ? Math.max(required, estimatedInput) : required;
+      // Allow only the pinned input and latest evidence to use spare answer room.
+      if (budget.fitsWithReply(used, latest.cost)) target = Math.max(target, required);
     }
     compactRole(state, target - systemCost, budget.keepRecentTokens, reason, packetFor, request.onHistoryCut);
     trail = buildTrail(state);

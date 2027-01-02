@@ -25,6 +25,12 @@ export function roleBudget(model: Model<Api>, window: number, settings = DEFAULT
     if (compactAt !== undefined && shouldCompact(used, window, settings)) return "threshold" as const;
     if (used > available) return "capacity" as const;
   }
+  function fitsWithReply(used: number, exchangeCost: number) {
+    if (tiny) return used < window;
+    // The preferred answer reserve may not fit alongside the tools. Keep a short
+    // exchange only if Pi still has at least as much room for the next reply.
+    return (compactAt === undefined || used <= compactAt) && capacity - used >= exchangeCost;
+  }
   function outputLimit(context: Context, estimatedInput: number) {
     const maximum = tiny || !limits ? Math.min(model.maxTokens, window - estimatedInput)
       : model.maxTokens <= answerRoom && estimatedInput <= available ? model.maxTokens
@@ -32,5 +38,5 @@ export function roleBudget(model: Model<Api>, window: number, settings = DEFAULT
     if (maximum <= 1) throw tooLarge(estimatedInput);
     return maximum;
   }
-  return { inputLimit, tiny, tooLarge, pressure, outputLimit, keepRecentTokens: settings.keepRecentTokens };
+  return { inputLimit, tiny, tooLarge, pressure, fitsWithReply, outputLimit, keepRecentTokens: settings.keepRecentTokens };
 }

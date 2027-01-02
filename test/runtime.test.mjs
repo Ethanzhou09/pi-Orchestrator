@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
-import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
+import { clampMaxTokensToContext, MIN_ANSWER_TOKENS } from "@earendil-works/pi-ai/api/simple-options";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { DEFAULT_COMPACTION_SETTINGS } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
@@ -716,6 +716,71 @@ test("the visible output ceiling follows the real SDK margin on a large reasonin
   assert.ok(request.maxTokens < m.maxTokens);
   assert.equal(request.maxTokens, clampMaxTokensToContext(m, normalizeContext(request.context), m.maxTokens));
   assert.equal(await payloadLimit(m, request.context, request.maxTokens), request.maxTokens);
+});
+
+function smallPlannerRequest() {
+  const m = { ...model("planner", 8000), maxTokens: 2048 };
+  const state = createStageContextState();
+  const tools = [{ ...tool("read"), description: "schema ".repeat(1600) }, tool("write")];
+  const build = () => prepareRoleRequest({
+    model: m, systemPrompt: "Inspect", tools, history: [user("Verify the file", 0)], handoff: "Check the target", state,
+  });
+  // Required instructions and tools alone cross the packing target, but Pi can still answer.
+  const initial = build();
+  assert.ok(initial.maxTokens > 1 && initial.maxTokens < MIN_ANSWER_TOKENS);
+  function record(tc, evidenceId, output, { extra = [], reported = emptyUsage() } = {}) {
+    const text = JSON.stringify({ evidenceId, isError: false, output });
+    appendStageExchange(state, [reply(m, tc, { usage: reported }), {
+      role: "toolResult", toolName: tc.name, toolCallId: tc.id, isError: false, timestamp: Date.now(),
+      content: [{ type: "text", text }, ...extra],
+    }], [`[${evidenceId}] ${tc.name} note.txt (rev 1, ok)`]);
+    const request = build();
+    paired(request.context.messages);
+    assert.equal(request.estimatedInput, estimateContextTokens(normalizeContext(request.context)).tokens);
+    assert.equal(request.maxTokens, clampMaxTokensToContext(m, normalizeContext(request.context), m.maxTokens));
+    return request;
+  }
+  return { m, initial, record };
+}
+
+test("8K: keep a fresh read with or without deadline metadata, but omit oversized write arguments", async () => {
+  const { m, record } = smallPlannerRequest();
+  const write = record(call("write", { path: "note.txt", content: "big".repeat(4000) }), "E1", "ok");
+  assert.match(write.context.messages.at(-1).content, /Do not repeat actions.*\[E1\] write/s);
+  assert.equal(write.intactEvidenceIds.size, 0);
+  const checked = record(read(), "E2", "written\n");
+  const last = checked.context.messages.at(-1);
+  assert.equal(last.role, "toolResult");
+  assert.equal(JSON.parse(last.content[0].text).output, "written\n");
+  assert.deepEqual([...checked.intactEvidenceIds], ["E2"]);
+  assert.equal(await payloadLimit(m, checked.context, checked.maxTokens), checked.maxTokens);
+  const timed = record(read(), "E3", "written\n", { extra: [
+    { type: "text", text: "[Host: elapsed 1500 ms, remaining 118500 ms, reported usage 89000 tokens]" },
+  ] });
+  assert.equal(timed.context.messages.at(-1).role, "toolResult");
+  assert.deepEqual([...timed.intactEvidenceIds], ["E3"]);
+  assert.ok(timed.maxTokens > 1 && timed.maxTokens < checked.maxTokens);
+  assert.equal(await payloadLimit(m, timed.context, timed.maxTokens), timed.maxTokens);
+  // This exchange fits the physical input window but would consume most of the reply space.
+  const large = record(call("write", { path: "note.txt", content: "big".repeat(500) }), "E4", "ok");
+  assert.match(large.context.messages.at(-1).content, /Do not repeat actions.*\[E4\] write/s);
+  assert.equal(large.intactEvidenceIds.size, 0);
+  assert.equal(large.maxTokens, write.maxTokens);
+});
+
+test("8K: respect reported usage until a cut removes the prefix it measured", async () => {
+  const { m, initial, record } = smallPlannerRequest();
+  const capacity = initial.estimatedInput + initial.maxTokens;
+  const reported = usage(capacity - 12, 12);
+  const full = record(read(), "E1", "written\n", { reported });
+  assert.match(full.context.messages.at(-1).content, /\[E1\] read/);
+  assert.equal(full.intactEvidenceIds.size, 0);
+  assert.ok(full.maxTokens > 1);
+  assert.equal(await payloadLimit(m, full.context, full.maxTokens), full.maxTokens);
+  const repacked = record(read(), "E2", "written\n", { reported });
+  assert.deepEqual([...repacked.intactEvidenceIds], ["E2"]);
+  assert.equal(repacked.context.messages.at(-2).usage.totalTokens, 0);
+  assert.equal(reported.totalTokens, capacity);
 });
 
 test("a tiny custom window may work, but Pi's actual one-token payload never reaches HTTP", async t => {
