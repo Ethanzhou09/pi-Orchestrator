@@ -5,6 +5,9 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Show live task steps and tracked file changes. Press `Alt+R` or run `/orchestrator diff` to review the latest task. Saved receipts retain file names and line counts.
+- Let the Planner ask for clarification in the terminal and RPC. The terminal supports multiple selections. RPC presents one choice per question and an option for custom text. Plan approval remains separate.
+- Open settings and task history in interactive terminal panels. In the model picker, `Ctrl+S` copies the selected model to the other role.
 - Keep the folded terminal view to five live rows and two result rows. Conversations leave only the reply. Prioritize failed checks, confirmed file changes and test summaries, with the full timeline behind Pi's expand shortcut.
 - Track foreground and background workers independently in the terminal. Keep outstanding targets in a stable order, distinguish staged drafts from confirmed writes, and attribute the latest Executor context sample to its worker.
 - Run optional workers in isolated sessions, with background read batches, exclusive live work and private drafts for disjoint text files. The Planner decides how many workers to start. All independent assignments in a batch start together. Pi read batches retain native scheduling.
@@ -49,6 +52,7 @@ All notable changes to **Pi Orchestrator** are documented in this file.
 - **Blank interactive input keeps the stored setting (`src/commands.ts`, `src/settings.ts`)**: the interactive `/orchestrator config` prompt now parses numeric answers with `parseInteractiveNumber`, so an empty or whitespace-only timeout answer keeps the current deadline instead of coercing `""` to `0` and silently disabling the limit; only an explicit `0` does. Non-integer input still raises the validation error.
 
 ### Fixed
+- Keep the most recent complete tool result in a small context when Pi has room to reply. This lets an 8K Planner check the effect of an interrupted shell command without repeating it.
 - Let `answer_directly` use a current lookup or a host-confirmed command when the workspace scan is inconclusive and there was no file write or detected change. Keep unknown effects in the audit, expire old checks and avoid asking the Planner to test conversational replies.
 - Reject stale or unrelated evidence for exact file targets, mismatched bytes, false command successes and missing checks on retry. Keep direct work out of delegated model-pair totals.
 - Prevent public generation from changing an accepted review. Forward matching text immediately. On clean divergence, deliver only the missing approved text. Steering during the handoff also cancels the queued request.
